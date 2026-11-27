@@ -6,30 +6,43 @@
 
 > 每次功能、架构或上游同步变动均按日期时间倒序置顶记录，方便快速掌握对 **macOS 桌面端（Tauri）**、**前端 UI**、**本地原生 Rust 后端（`wx`）** 等各层的影响范围与构建要求。
 
-### 2026-11-27 18:55 — 登录前本机聊天记录与密钥准备流、账号选择卡实时密钥状态与 macOS 桌面发布
+### 2026-11-28 00:57 — macOS 本地性能监控、回环媒体预览流、非阻塞密钥/历史就绪检测与本地缓存瘦身
 
 #### 架构分层影响范围
 
 | 架构层 | 影响程度 | 平台相关性 | 核心变化概要 |
 | --- | --- | --- | --- |
-| **macOS 桌面客户端（Tauri 外壳：`packages/desktop/src-tauri/`）** | **高** | **macOS 强相关** | 新增登录前官方微信启动/引导/密钥准备与本地独立槽位管理（`wechat_capture.rs`、`wechat_key_capture.py`），补充 `main.rs` 命令桥接并同步最新 ARM64 `wx 3.2.1` sidecar |
-| **前端 UI 层（`packages/client-ui/`、`interfaces/ui/scenes.txt`）** | **高** | macOS 桌面 WebView + Web 端 | 新增登录前历史与密钥准备引导页（`wechat-preparation.tsx`）、账号选择页卡片级数据库覆盖率与图片密钥实时状态（`account-key-status.tsx`、`account-key-readiness.ts`）、待验真自动轮询与新 UI 场景 |
-| **原生 Rust 后端 — WCDB 密钥与验真层（`wechat-wcdb-sync`）** | **中** | macOS 本机微信 4.x | 增强 `image_key.rs`、`keys.rs`、`readiness.rs` 的多槽位校验、独立账号绑定与样本验真能力 |
-| **OpenClaw 扩展 / npm CLI / 容器部署** | **无** | — | `packages/openclaw-extension`、`packages/cli`、`deploy/native` 均未改动 |
+| **macOS 桌面客户端（Tauri 外壳：`packages/desktop/src-tauri/`）** | **高** | **macOS 强相关** | 新增只读性能监控（进程树 CPU/RSS、启动耗时、桌面/Hub/WebKit 累计磁盘读写、按类型存储占比）、仅限 `127.0.0.1` 的无凭据媒体流式预览代理（`preview_http.rs` + `tauri.macos.conf.json`）及密钥就绪并发限流与超时保护 |
+| **前端 UI 层（`packages/client-ui/`、`interfaces/ui/scenes.txt`）** | **高** | macOS 桌面 WebView + Web 端 | 侧边栏与设置新增性能监控入口（`performance-monitor.tsx`）；图片/视频预览直连本地回环流；媒体缓存访问时间与文件内容分离避免读触发回写；有界超时读队列（`bounded-read.ts`）；修复联系人/视频号预览与头像缓存内存驻留；展示 Chatlog 配置发现状态 |
+| **原生 Rust 后端 — WCDB 同步与 API 层（`wechat-wcdb-sync`、`wechat-api`）** | **中-高** | 跨平台守护进程（WCDB 面向 macOS） | 镜像库新增 `wcdb_mirror_state`（`user_version = 9`）与 `source_generation` 防跨源串扰；条件 `WHERE` 更新减少无效写入与 FTS5 重触发；`reconcile_now` 手动全量对账；只读就绪检查并发槽位与 `spawn_blocking` 异步解耦 |
+| **共享 SDK / CLI 测试（`packages/shared/`、`packages/cli/`）** | **低** | 跨平台 | 补充 `ChatlogConfigDiscovery` 状态字段与 `native-runtime` 测试同步 |
+| **OpenClaw 扩展 / 容器部署** | **无** | — | `packages/openclaw-extension`、`deploy/native` 均未改动 |
 
 #### 各层具体改动与影响拆解
 
-- **macOS 桌面客户端（`packages/desktop/src-tauri/`、`packages/desktop/README.md`、`test/wechat-key-capture.test.py`）**
-  - 新增 `src/wechat_capture.rs`、`src/wechat_key_capture.py` 并在 `src/main.rs` 注册桌面端引导命令：支持在登录新账号前按独立本机槽位检查并准备本地聊天记录密钥，实时向界面流式反馈脱敏进度，完成后退出辅助实例并在原生账号身份匹配后绑定密钥。
-- **前端 UI 层（`packages/client-ui/`）**
-  - **登录前准备引导**（`src/wechat-preparation.tsx`、`src/onboarding.css`、`src/main.tsx`、`src/desktop.ts`、`src/login-attempt.ts`）：在本地 macOS Hub 登录流程前置本机历史与密钥准备步骤，展示只读就绪状态、设置/重新获取/复用选项，不混用账号身份。
-  - **账号卡片实时状态与自动重试**（`src/account-key-status.tsx`、`src/account-key-readiness.ts`、`test/account-key-readiness.test.mjs`）：在账号选择页的每张账号卡上直接展示数据库密钥覆盖率与图片密钥验真状态；当图片密钥处于待样本验真时自动轮询并在验真成功或离开页面时自动停止。
-  - **文案与场景**（`locales/{en,zh-CN}.json`、`locales/zh-CN.meta.json`、`scenes/*`、`interfaces/ui/scenes.txt`）：同步更新中英文文案并通过 `pnpm i18n check`，补充对应 UI 场景。
-- **本地原生 Rust 后端（`packages/native-client-rust/crates/wechat-wcdb-sync/`）**
-  - 更新 `src/image_key.rs`、`src/keys.rs`、`src/readiness.rs`，完善多配置槽位只读检查、逐库校验及缩略图样本验真逻辑。
+- **macOS 桌面客户端（`packages/desktop/src-tauri/`）**
+  - **本地只读性能监控**（`src/performance.rs`、`src/main.rs`）：持续采样桌面主进程、本地 Hub 与经归属校验的 WebKit 网络进程累计磁盘读写，记录首屏就绪与本地 Hub 启动耗时，支持按类别统计逻辑体积与实际块占用并暴露给前端弹窗/设置面板。
+  - **回环媒体流式预览代理**（`src/preview_http.rs`、`tauri.macos.conf.json`、`Cargo.toml`、`build.rs`）：仅监听 `127.0.0.1:0`、按随机 UUID 租约流式代理本地 Hub 已校验图片与 MP4 Range 播放，严校 `Host`/无查询串/响应头，WebKit 端全程不接触本地路径与 Hub 密钥；切 Hub 或退出时自动吊销租约。
+  - **就绪检查防阻塞**（`src/wechat_capture.rs`）：为 `desktop_wechat_profile_readiness` 增加并发信号量与 Hub 探测 4 秒超时，防止就绪检测长时间卡死。
+- **前端 UI 层（`packages/client-ui/`、`packages/shared/`）**
+  - **性能面板与导航**（`src/performance-monitor.tsx`、`src/performance-monitor.css`、`src/desktop-ui.tsx`、`src/main.tsx`、`src/desktop.ts`）：支持从桌面侧边栏直接打开监控弹窗，实时展示启动耗时、磁盘 I/O、进程树与存储分布，并补齐中英文文案与 UI 场景。
+  - **缓存与媒体链路优化**（`src/browser-cache.ts`、`src/media-preview-cache.ts`、`src/media.tsx`、`src/avatar-cache.ts`、`src/bounded-read.ts`、`src/message-presentation.ts`）：媒体预览支持本地回环流并保留远端/不兼容降级；访问时间元数据与缓存正文分离减少写放大；头像失败可重试且不再无限常驻内存；恢复名片与视频号预览展示。
+  - **非阻塞就绪与 Chatlog 状态**（`src/wcdb-sync-panel.tsx`、`src/account-key-status.tsx`、`src/wechat-preparation.tsx`、`packages/shared/src/chatlog-extensions.ts`）：将密钥就绪检查与同步统计解耦，清晰展示本机 Chatlog 配置文件发现/可读/账号匹配状态，支持不重置表单原地重新检测。
+- **本地原生 Rust 后端（`packages/native-client-rust/crates/wechat-wcdb-sync/`、`wechat-api/`）**
+  - **防串源与低写放大**（`src/store.rs`、`src/sync.rs`、`src/lib.rs`、`src/keys.rs`）：引入 `wcdb_mirror_state`（`user_version = 9`）追踪数据源代数与索引修订，切换目录时隔离旧镜像与 checkpoint；仅在消息实质变更时写入与触发 FTS5；手动同步走 `reconcile_now` 复核历史就地编辑；线程单聊读取改为 `try_lock` 不阻塞活跃同步。
+  - **异步解耦与并发限流**（`wechat-api/src/chatlog_routes.rs`、`wechat-api/src/lib.rs`）：将账号列表、目录发现与会话叠加层 SQLite 查询迁入 `spawn_blocking`，并为密钥就绪接口增加并发信号量（上限 2）防止阻塞工作线程。
 - **兼容性与构建要求**
-  - **无数据库 Schema 迁移**，向后兼容现有账号数据；
-  - 需配套构建 `client-ui` + Tauri macOS 桌面应用 + ARM64 `wx 3.2.1` sidecar 发布 `.dmg` / `.app`。
+  - WCDB 本地镜像库自动从 `user_version = 8` 幂等升级至 `9`（原子事务，不影响原生微信库及 `agent-wechat` 主账号库）；
+  - 因同时更新了 `wechat-wcdb-sync` / `wechat-api` 与 `packages/desktop` / `packages/client-ui`，后续发版打包 Mac 桌面端前需同步重编 ARM64 `wx` sidecar。
+
+<details>
+<summary><strong>2026-11-27 18:55 — 登录前本机聊天记录与密钥准备流、账号选择卡实时密钥状态与 macOS 桌面发布（<code>50a3463b</code>）</strong></summary>
+
+- **macOS 桌面客户端（`packages/desktop/src-tauri/`）**：新增登录前官方微信启动/引导/密钥准备与本地独立槽位管理（`wechat_capture.rs`、`wechat_key_capture.py`），并发布 `v3.2.1-alpha.1` macOS ARM64 `.dmg`。
+- **前端 UI 层（`packages/client-ui/`）**：新增登录前历史与密钥准备引导页（`wechat-preparation.tsx`）、账号选择页卡片级数据库覆盖率与图片密钥实时状态（`account-key-status.tsx`、`account-key-readiness.ts`）与待验真自动轮询。
+- **原生 Rust 后端（`wechat-wcdb-sync`）**：增强 `image_key.rs`、`keys.rs`、`readiness.rs` 的多槽位校验、独立账号绑定与样本验真能力。
+
+</details>
 
 <details>
 <summary><strong>2026-11-27 17:01 — 本地数据库/图片密钥就绪检测、独立图片密钥保存验真与 macOS 引导状态面板（<code>bf10461a</code>）</strong></summary>

@@ -10,7 +10,7 @@
 // scene is also captured in every translation as `<scene>@<viewport>@<language>`
 // (see capture.spec.mjs); `ready` and `actions` stay in English.
 import { ACCOUNT, SPARE } from "./accounts.mjs";
-import { desktopBridge, LEFTOVER_HUB_SETTINGS } from "./desktop.mjs";
+import { desktopBridge, DESKTOP_PERFORMANCE, LEFTOVER_HUB_SETTINGS } from "./desktop.mjs";
 import { readFile } from "node:fs/promises";
 
 /** Desktop, phone and compact phone sizes for visual review. */
@@ -1805,11 +1805,16 @@ export const scenes = [
         },
         guidance: [],
       });
-      await page.route(`${prefix}/status`, route => route.fulfill({ json: {
-        configured: true, enabled: true, running: true, nativeDataDir: dataDir, keysFile,
-        pollIntervalMs: 1000, syncedMessages: 18, matchedCount: 18, nativeOnlyCount: 0,
-        agentOnlyCount: 0, contentDiffCount: 0, lastSyncAt: FIXED_TIME,
-      } }));
+      await page.route(`${prefix}/status`, async route => {
+        // Hold back the sync totals until key readiness is already visible.
+        // A serial status → readiness waterfall cannot satisfy this fixture.
+        await page.getByText("17 / 18 databases verified").waitFor({ timeout: 4000 });
+        await route.fulfill({ json: {
+          configured: true, enabled: true, running: true, nativeDataDir: dataDir, keysFile,
+          pollIntervalMs: 1000, syncedMessages: 18, matchedCount: 18, nativeOnlyCount: 0,
+          agentOnlyCount: 0, contentDiffCount: 0, lastSyncAt: FIXED_TIME,
+        } });
+      });
       await page.route(`${prefix}/discover`, route => route.fulfill({ json: {
         platform: "macos", dataDirs: [dataDir],
       } }));
@@ -1873,6 +1878,100 @@ export const scenes = [
     ready: async ({ page, expect }) => {
       await expect(page.getByRole("heading", { name: "Welcome to AgentWechat" })).toBeVisible();
       await expect(page.getByRole("button", { name: "Stop leftover hub" })).toBeVisible();
+    },
+  },
+  {
+    name: "desktop-performance-rail",
+    route: "chats",
+    description: "The desktop sidebar opens performance monitoring directly, without going through Settings.",
+    viewports: ["desktop", "narrow"],
+    setup: standardWorld,
+    target: () => ({ account: ACCOUNT.id }),
+    prepare: ({ page, serverId }) => desktopBridge(page, {
+      localSession: {
+        status: { serverId, version: { backend: "native", target: "aarch64-apple-darwin", capabilities: [] } },
+        proxy: true,
+      },
+      performance: DESKTOP_PERFORMANCE,
+    }),
+    ready: async ({ page, expect }) => {
+      const entry = page.getByRole("navigation", { name: "Main navigation" })
+        .getByRole("button", { name: "Performance monitor" });
+      await expect(entry).toBeVisible();
+    },
+    actions: async ({ page, expect }) => {
+      const entry = page.getByRole("button", { name: "Performance monitor", exact: true });
+      const panel = page.getByRole("dialog", { name: "Performance monitor" });
+      await entry.click();
+      await expect(panel.getByRole("row", { name: /Local Hub: supplies chat/ })).toBeVisible();
+      await page.keyboard.press("Escape");
+      await expect(panel).toHaveCount(0);
+      await expect(entry).toBeFocused();
+      await entry.click();
+      await expect(panel.getByRole("row", { name: /Project total/ })).toBeVisible();
+      await expect(panel.getByText("6.34 s", { exact: true })).toBeVisible();
+      await expect(panel.getByRole("row", { name: /WebKit networking/ })).toContainText("256 MiB");
+      await expect(panel.getByRole("row", { name: /Measured total/ })).toContainText("416 MiB");
+    },
+    verify: async ({ page, expect }) => {
+      const panel = page.getByRole("dialog", { name: "性能监控" });
+      await expect(panel.getByText("应用启动耗时", { exact: true })).toBeVisible();
+      await expect(panel.getByText("6.34 秒", { exact: true })).toBeVisible();
+      await expect(panel.getByRole("heading", { name: "启动以来的 SSD 读写" })).toBeVisible();
+      await expect(panel.getByRole("row", { name: /WebKit 网络进程/ })).toContainText("4 MiB");
+      await expect(panel.getByRole("row", { name: /已采集合计/ })).toContainText("416 MiB");
+    },
+  },
+  {
+    name: "chatlog-discovery-status",
+    route: "chats",
+    description: "The history panel shows when the Chatlog file was found but does not match the selected account.",
+    viewports: ["desktop"],
+    setup: standardWorld,
+    target: () => ({ account: ACCOUNT.id }),
+    prepare: async ({ page }) => {
+      let count = 0;
+      await page.route("**/v1/accounts/*/wcdb-sync/discover", route => route.fulfill({ json: {
+        platform: "macos",
+        dataDirs: [],
+        chatlogConfig: ++count === 1
+          ? { found: false, accounts: [], state: "accountUnknown" }
+          : { found: false, accounts: [], state: "noMatch", configPath: "/local/fixture/.chatlog/chatlog.json" },
+      } }));
+    },
+    ready: async ({ page, expect }) => {
+      await page.getByRole("button", { name: "macOS WCDB 4.x live sync" }).click();
+      await expect(page.getByText("Chatlog configuration exists.", { exact: false })).toBeVisible();
+      await page.getByRole("button", { name: "Check Chatlog again" }).click();
+      await expect(page.getByText("Chatlog configuration found, but it does not contain a matching source for this account.")).toBeVisible();
+      await expect(page.getByRole("button", { name: "Reuse default account and sync" })).toHaveCount(0);
+    },
+  },
+  {
+    name: "desktop-performance",
+    route: "servers",
+    description: "Local desktop and Hub process use, with allocated SSD blocks and file sizes by type.",
+    viewports: ["desktop", "narrow"],
+    setup: async () => ({}),
+    prepare: ({ page }) => desktopBridge(page, {
+      settings: { ...LEFTOVER_HUB_SETTINGS, localHubError: null, leftoverHub: false },
+      performance: DESKTOP_PERFORMANCE,
+    }),
+    target: () => ({}),
+    ready: async ({ page, expect }) => {
+      await expect(page.getByRole("heading", { name: "Welcome to AgentWechat" })).toBeVisible();
+    },
+    actions: async ({ page, expect }) => {
+      await page.getByRole("button", { name: "Desktop settings" }).click();
+      const monitor = page.locator("summary").filter({ hasText: "Performance monitor" });
+      await monitor.click();
+      await expect(page.getByRole("row", { name: /Local Hub: supplies chat/ })).toBeVisible();
+      await expect(page.getByText("242 MiB")).toBeVisible();
+      await expect(page.getByRole("row", { name: /Profile databases/ })).toContainText("900 MiB");
+      await expect(page.getByRole("row", { name: /Profile databases/ })).toContainText("915 MiB");
+      await expect(page.getByRole("row", { name: /Media and attachments/ })).toBeVisible();
+      await page.getByRole("button", { name: "Scan again" }).click();
+      await expect(page.getByRole("row", { name: /Project total/ })).toBeVisible();
     },
   },
   {

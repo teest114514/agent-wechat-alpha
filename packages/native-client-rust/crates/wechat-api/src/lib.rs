@@ -98,6 +98,7 @@ struct App {
     token_hash: [u8; 32],
     call_tickets: calls::CallSocketTickets,
     wcdb_sync: Arc<wechat_wcdb_sync::WcdbSyncManager>,
+    wcdb_readiness_slots: Arc<tokio::sync::Semaphore>,
 }
 #[derive(Clone)]
 struct Claims {
@@ -688,14 +689,18 @@ async fn accounts(
     Extension(c): Extension<Claims>,
 ) -> ApiResult<Json<Value>> {
     c.require(None, "read")?;
-    let records = app.core.store.accounts()?;
-    let mut items = vec![];
-    for account in records {
-        if c.require(Some(&account.id), "read").is_ok() {
-            items.push(app.core.account_status(&account.id)?);
+    tokio::task::spawn_blocking(move || -> ApiResult<_> {
+        let records = app.core.store.accounts()?;
+        let mut items = vec![];
+        for account in records {
+            if c.require(Some(&account.id), "read").is_ok() {
+                items.push(app.core.account_status(&account.id)?);
+            }
         }
-    }
-    Ok(Json(json!({"items":items})))
+        Ok(Json(json!({"items":items})))
+    })
+    .await
+    .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "worker_failed"))?
 }
 /// Request to register a new account.
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -1799,6 +1804,7 @@ pub fn router(core: Arc<Core>, token: &str) -> Router {
         token_hash: Sha256::digest(token.as_bytes()).into(),
         call_tickets: calls::CallSocketTickets::default(),
         wcdb_sync: Arc::new(wechat_wcdb_sync::WcdbSyncManager::new()),
+        wcdb_readiness_slots: Arc::new(tokio::sync::Semaphore::new(2)),
     };
     if tokio::runtime::Handle::try_current().is_ok() {
         app.wcdb_sync.resume_enabled_watchers(app.core.store.clone(), |acc| {

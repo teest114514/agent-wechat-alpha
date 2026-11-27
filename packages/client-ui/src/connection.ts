@@ -22,11 +22,13 @@ import { validMentionReceipt } from "./mentions.ts";
 import { previewFetch, previewWebSocketFactory } from "./preview-transport.ts";
 import { BrowserCallTransport, CallController } from "./calls/call-controller.ts";
 import type { CallSessionTransport } from "./calls/media-backend.ts";
+import type { OpenMediaPreview } from "./media-preview-cache.ts";
 
 export type ConnectOptions = {
   webSocketFactory?: NativeCallWebSocketFactory;
   callTransportFactory?: (account: string, client: NativeWeChatClient) => CallSessionTransport;
   callsDisabled?: boolean;
+  openMediaPreview?: OpenMediaPreview;
 };
 
 export type Connection = {
@@ -199,7 +201,7 @@ export async function connect(
     () => !session.snapshot().opening,
     persistent,
   );
-  const incomingMedia = new MediaInbox(client, persistent);
+  const incomingMedia = new MediaInbox(client, persistent, options?.openMediaPreview);
   const stopCache = persistent.onInvalidated((account) => {
     session.invalidateLocalCache(account);
     incomingMedia.clear(account);

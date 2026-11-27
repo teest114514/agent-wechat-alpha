@@ -95,6 +95,8 @@ pub(crate) async fn desktop_wechat_profile_readiness(
     account: String,
     data_dir: String,
 ) -> Result<ProfileReadiness, String> {
+    static CHECKS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    let _permit = CHECKS.try_acquire().map_err(|_| "readiness_busy")?;
     let profiles = desktop_wechat_profiles(state.clone(), account.clone()).await?;
     if !profiles.contains(&data_dir) {
         return Err("invalid_profile".into());
@@ -172,7 +174,9 @@ pub(crate) async fn desktop_wechat_profiles(
     state: State<'_, Desktop>,
     account: String,
 ) -> Result<Vec<String>, String> {
-    local(&state, &account).await?;
+    tokio::time::timeout(std::time::Duration::from_secs(4), local(&state, &account))
+        .await
+        .map_err(|_| "hub_unavailable")??;
     let Some(home) = std::env::var_os("HOME") else {
         return Err("home_unavailable".into());
     };

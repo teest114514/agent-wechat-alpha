@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Channel } from "@tauri-apps/api/core";
+import { boundedRead, createReadQueue } from "./bounded-read.ts";
 import { desktopInvoke } from "./desktop.ts";
 import { t } from "./i18n.ts";
 import { Icon } from "./ui.tsx";
@@ -60,13 +61,16 @@ export function WeChatPreparation({ account, cancel, proceed }: {
   const job = useRef<string | null>(null);
   const alive = useRef(true);
   const generation = useRef(0);
+  const queue = useRef(createReadQueue(2));
+  const lifetime = useRef<AbortController | null>(null);
 
   async function checkProfile(dir: string, request = generation.current) {
     if (alive.current) setChecks((old) => ({ ...old, [dir]: { ...old[dir], checking: true } }));
     try {
-      const value = await desktopInvoke<ProfileReadiness>("desktop_wechat_profile_readiness", {
-        account, dataDir: dir,
-      });
+      const value = await boundedRead(signal => queue.current(() =>
+        desktopInvoke<ProfileReadiness>("desktop_wechat_profile_readiness", {
+          account, dataDir: dir,
+        }), signal), 24_000, lifetime.current?.signal);
       if (!alive.current || request !== generation.current) return;
       if (value.dataDir !== dir) throw new Error("Profile mismatch");
       setChecks((old) => ({ ...old, [dir]: { checking: false, value } }));
@@ -82,7 +86,10 @@ export function WeChatPreparation({ account, cancel, proceed }: {
     setDiscovering(true);
     setDiscoveryError(false);
     try {
-      const dirs = await desktopInvoke<string[]>("desktop_wechat_profiles", { account });
+      const dirs = await boundedRead(
+        () => desktopInvoke<string[]>("desktop_wechat_profiles", { account }),
+        6_000, lifetime.current?.signal,
+      );
       if (!alive.current || request !== generation.current) return;
       setProfiles(dirs);
       await Promise.all(dirs.map((dir) => checkProfile(dir, request)));
@@ -95,8 +102,12 @@ export function WeChatPreparation({ account, cancel, proceed }: {
 
   useEffect(() => {
     alive.current = true;
+    const controller = new AbortController();
+    lifetime.current = controller;
     void discover();
     return () => {
+      controller.abort();
+      lifetime.current = null;
       alive.current = false;
       generation.current++;
       if (job.current) void desktopInvoke("desktop_cancel_wechat_capture", { captureId: job.current }).catch(() => {});

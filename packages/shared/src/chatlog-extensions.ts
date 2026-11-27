@@ -220,6 +220,7 @@ export interface ChatlogAccountCandidate {
 
 export interface ChatlogConfigDiscovery {
   found: boolean;
+  state?: "missing" | "unreadable" | "invalid" | "accountUnknown" | "noMatch" | "matched";
   configPath?: string | null;
   lastAccount?: string | null;
   accounts: ChatlogAccountCandidate[];

@@ -28,7 +28,7 @@ pub use keys::{
     discover_local_chatlog_config_for, discover_local_chatlog_extra_config,
     discover_macos_wechat_data_dirs, extract_keys_via_frida_macos, import_from_chatlog_config_at,
     import_from_local_chatlog, load_all_keys_json, matches_wechat_account_id, save_all_keys_json,
-    verify_wcdb_first_page, ChatlogAccountCandidate, ChatlogConfigDiscovery, ChatlogExtraConfig,
+    verify_wcdb_first_page, ChatlogAccountCandidate, ChatlogConfigDiscovery, ChatlogDiscoveryState, ChatlogExtraConfig,
     KeyExtractResult,
 };
 pub use store::{
@@ -384,8 +384,12 @@ impl WcdbSyncManager {
         let lock = self.account_lock(account);
         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         let sync_store = self.open_store(&store.root, account)?;
+        let source_before = sync_store.source_generation()?;
         sync_store.save_config(&config)?;
         self.invalidate_media_cache(account);
+        if sync_store.source_generation()? != source_before {
+            let _ = store.append_event(account, "wcdb.source_changed", &serde_json::json!({}));
+        }
         self.stop_watcher(account);
         if config.enabled {
             self.start_watcher(store, account.to_owned(), own_username);
@@ -451,7 +455,11 @@ impl WcdbSyncManager {
         own_username: Option<&str>,
     ) -> Result<usize> {
         let lock = self.account_lock(account);
-        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = match lock.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(0),
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+        };
         if !WcdbSyncStore::exists_for_account(&store.root, account) {
             return Ok(0);
         }
@@ -477,13 +485,40 @@ impl WcdbSyncManager {
         account: &str,
         own_username: Option<&str>,
     ) -> Result<WcdbSyncRunResult> {
+        self.run_sync_now(store, account, own_username, false)
+    }
+
+    /// Recheck older in-place edits on explicit request, without resetting the mirror.
+    pub fn reconcile_now(
+        &self,
+        store: &Store,
+        account: &str,
+        own_username: Option<&str>,
+    ) -> Result<WcdbSyncRunResult> {
+        self.run_sync_now(store, account, own_username, true)
+    }
+
+    fn run_sync_now(
+        &self,
+        store: &Store,
+        account: &str,
+        own_username: Option<&str>,
+        reconcile_history: bool,
+    ) -> Result<WcdbSyncRunResult> {
         let lock = self.account_lock(account);
         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         let sync_store = self.open_store(&store.root, account)?;
         let Some(cfg) = sync_store.load_config()? else {
             anyhow::bail!("wcdb_sync_not_configured");
         };
-        sync_account(store, account, own_username, &sync_store, &cfg)
+        sync_account(
+            store,
+            account,
+            own_username,
+            &sync_store,
+            &cfg,
+            reconcile_history,
+        )
     }
 
     pub fn start_watcher(&self, store: Arc<Store>, account: String, own_username: Option<String>) {
@@ -547,7 +582,8 @@ impl WcdbSyncManager {
                             }
                         }
                         let needs_retry =
-                            sync_account(&store, &acc, own.as_deref(), &mirror, &cfg).is_err();
+                            sync_account(&store, &acc, own.as_deref(), &mirror, &cfg, false)
+                                .is_err();
                         #[cfg(target_os = "macos")]
                         if let Some(watch) = &mut vnode {
                             if watch.refresh(Path::new(&cfg.native_data_dir)).is_err() {
@@ -690,6 +726,7 @@ fn sync_account(
     own_username: Option<&str>,
     mirror: &WcdbSyncStore,
     cfg: &WcdbSyncConfig,
+    reconcile_history: bool,
 ) -> Result<WcdbSyncRunResult> {
     let mut indexed = 0;
     match sync::run_incremental_batches(
@@ -697,6 +734,7 @@ fn sync_account(
         Path::new(&cfg.native_data_dir),
         Path::new(&cfg.keys_file),
         own_username,
+        reconcile_history,
         &mut |mentions| {
             indexed += index_mentions(store, account, mentions);
         },
@@ -955,6 +993,23 @@ mod vnode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wcdb_thread_read_does_not_wait_for_an_active_sync() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(&tmp.path().join("data")).unwrap();
+        let manager = WcdbSyncManager::new();
+        let lock = manager.account_lock("fixture");
+        let guard = lock.lock().unwrap();
+        let (send, recv) = std::sync::mpsc::channel();
+        let job = std::thread::spawn(move || {
+            send.send(manager.sync_thread_now(&store, "fixture", "peer", None)).unwrap();
+        });
+        let result = recv.recv_timeout(Duration::from_secs(1));
+        drop(guard);
+        job.join().unwrap();
+        assert_eq!(result.expect("thread read must not wait for the sync lock").unwrap(), 0);
+    }
 
     #[test]
     fn saving_an_image_key_invalidates_only_the_selected_accounts_media() {

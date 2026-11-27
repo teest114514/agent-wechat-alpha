@@ -5,6 +5,9 @@
 scene account-list | route /{server}/accounts, viewports desktop+narrow | The account picker shows ready, missing and unavailable key preparation with per-account database coverage and image status.
 scene account-list-image-verification | route /{server}/accounts, viewports desktop+narrow | A saved image key automatically verifies a newly available sample and updates readiness on the account picker without manual rechecking.
 scene add-contact | route /{server}/{account}/contacts, viewports desktop+narrow+compact | The shared contact card with a greeting and privacy choices before sending a friend request.
+scene automation-forwarding-picker | route /{server}/{account}/chats, viewports desktop+narrow | Keyword forwarding with a contact found by a remote alias search and a group picker open.
+scene automation-mcp | route /{server}/{account}/chats, viewports desktop+narrow | Separate local and remote MCP configuration with a connection test result.
+scene automation-summary-history | route /{server}/{account}/chats, viewports desktop+narrow | A scheduled summary preview and a test delivery to File Transfer, with history filters.
 scene call-conference-grid | route /{server}/{account}/chats/{thread}, viewports desktop | An active group video conference in the Theater overlay with multi-participant tiles, mute/unknown indicators and Invite action.
 scene call-group-picker | route /{server}/{account}/chats/{thread}, viewports desktop | A group chat with an active conference join bar below the header and the group call invitee picker modal open.
 scene call-incoming-offer | route /{server}/{account}/chats/{thread}, viewports desktop+narrow | An incoming video call toast above a direct conversation with Answer video, Audio only, Decline and ringtone mute.
@@ -15,8 +18,10 @@ scene channels-video-cards | route /{server}/{account}/chats/{thread}, viewports
 scene chat-filters | route /{server}/{account}/chats, viewports desktop+compact | The conversation filter bar with All pinned beside the scrolling categories and unread badges for categories with new messages.
 scene chat-info | route /{server}/{account}/chats/{thread}/info, viewports desktop+narrow | Details of a group conversation with its pin, mute and group settings.
 scene chat-list | route /{server}/{account}/chats, viewports desktop+narrow | The full inbox with category and conversation unread counts and the newest conversation open beside it.
+scene chatlog-discovery-status | route /{server}/{account}/chats, viewports desktop | The history panel shows when the Chatlog file was found but does not match the selected account.
 scene composer-attachments | route /{server}/{account}/chats/{thread}, viewports desktop+narrow+compact | A photo and a video staged in the message box with previews, sizes, remove buttons and the unchecked Original choice.
 scene composer-attachments-original | route /{server}/{account}/chats/{thread}, viewports desktop+narrow+compact | Original checked for a staged photo and video, with help that explains what it adds for each.
+scene composer-mention-picker | route /{server}/{account}/chats/{thread}, viewports desktop | A group member found by room name and WeChat alias in the composer mention picker.
 scene contact-details | route /{server}/{account}/contacts, viewports desktop+compact | A saved contact card reached from the contact list by its keyboard-accessible Details action.
 scene contact-details-remove | route /{server}/{account}/contacts, viewports desktop+compact | Remove contact opens a distinct confirmation that preserves chat history and recovers an uncertain result with the original key.
 scene contact-details-search | route /{server}/{account}/contacts, viewports desktop+compact | Saved-contact search offers separate Message and Details actions; Details opens the shared card.
@@ -34,6 +39,8 @@ scene contact-search-saved-only | route /{server}/{account}/contacts, viewports 
 scene contact-search-without-reference | route /{server}/{account}/contacts, viewports desktop+compact | A server match without request material offers View and cannot send a friend request.
 scene contacts | route /{server}/{account}/contacts, viewports desktop | The contact list of an account.
 scene desktop-leftover-hub | route /servers, viewports desktop+narrow | The desktop app's first screen when a hub left running by an earlier session holds the local port.
+scene desktop-performance | route /servers, viewports desktop+narrow | Local desktop and Hub process use, with allocated SSD blocks and file sizes by type.
+scene desktop-performance-rail | route /{server}/{account}/chats, viewports desktop+narrow | The desktop sidebar opens performance monitoring directly, without going through Settings.
 scene desktop-settings | route /servers, viewports desktop+narrow | Desktop settings, including whether this device's hub keeps running while another hub is used.
 scene desktop-wechat-preparation | route /{server}/{account}/login, viewports desktop+narrow | An opt-in local macOS key capture shows verified database coverage and image-key readiness before native sign-in.
 scene desktop-wechat-profile-readiness | route /{server}/{account}/login, viewports desktop+narrow | Local profiles show independent key readiness with setup, reacquisition and reuse actions; failed checks remain unknown.
@@ -44,6 +51,7 @@ scene friend-request-privacy-accept | route /{server}/{account}/contacts/request
 scene friend-request-review | route /{server}/{account}/contacts/requests, viewports desktop+narrow+compact | The shared contact card with request history, privacy choices, acceptance and local-history deletion.
 scene friend-requests | route /{server}/{account}/contacts/requests, viewports desktop+narrow+compact | Incoming and sent request history with an actionable Contacts badge.
 scene group-chat | route /{server}/{account}/chats/{thread}, viewports desktop | A group conversation where each message names its sender, ending in a photo.
+scene group-mention-history | route /{server}/{account}/chats, viewports desktop+narrow | Group mention history found by friendly group name and showing the sender’s name.
 scene hub-picker | route /servers, viewports desktop+narrow | The screen for choosing which hub to connect to.
 scene login-account-busy | route /{server}/{account}/login, viewports desktop+narrow | Sign-in screen while the hub reports the account busy, waiting to try again instead of showing an error.
 scene login-qr | route /{server}/{account}/login, viewports desktop+narrow | Sign-in screen of an account that is not signed in, showing the QR code to scan.
@@ -79,3 +87,4 @@ scene support-prompt-star | route /{server}/{account}/chats/{thread}, viewports 
 scene unknown-contact | route /{server}/{account}/chats/{thread}/info, viewports desktop+compact | A cached person opens from conversation details; confirmed non-contacts say Not friends yet, unknown membership has no label, and Add contact opens request review without submitting.
 scene unknown-contact-add | route /{server}/{account}/chats/{thread}/info, viewports desktop+compact | A cached person opens from conversation details; confirmed non-contacts say Not friends yet, unknown membership has no label, and Add contact opens request review without submitting.
 scene unnamed-group-chat | route /{server}/{account}/chats/{thread}, viewports desktop+narrow | An unnamed group labeled with member names in the chat list and conversation header.
+scene wcdb-key-readiness | route /{server}/{account}/chats/{thread}, viewports desktop+narrow | The macOS sync guide shows partial database coverage and an image key awaiting a thumbnail after a local save.

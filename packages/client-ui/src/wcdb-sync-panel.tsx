@@ -6,6 +6,7 @@ import {
   type WcdbMessageCategoryStats,
   type WcdbSyncStatus,
 } from "@agent-wechat/shared";
+import { boundedRead } from "./bounded-read.ts";
 import { formatLocale, t } from "./i18n.ts";
 import type { HubSession } from "./session.ts";
 import { WcdbLegendBar } from "./wcdb-diff-helpers.tsx";
@@ -33,6 +34,8 @@ function AccountWcdbSyncPanel({ client, accountId, session }: Props) {
   const [checkFailed, setCheckFailed] = useState(false);
   const [dirs, setDirs] = useState<string[]>([]);
   const [chatlogConfig, setChatlogConfig] = useState<ChatlogConfigDiscovery | null>(null);
+  const [chatlogCheck, setChatlogCheck] = useState<"checking" | "done" | "failed">("checking");
+  const chatlogRequest = useRef(0);
   const [nativeDataDir, setNativeDataDir] = useState("");
   const [keysFile, setKeysFile] = useState("");
   const [enabled, setEnabled] = useState(true);
@@ -46,6 +49,26 @@ function AccountWcdbSyncPanel({ client, accountId, session }: Props) {
   const configDrawer = useRef<HTMLDetailsElement>(null);
   const imageInput = useRef<HTMLInputElement>(null);
   const xorInput = useRef<HTMLInputElement>(null);
+
+  const discoverSources = useCallback(async (signal: AbortSignal) => {
+    const request = ++chatlogRequest.current;
+    setChatlogCheck("checking");
+    try {
+      const found = await boundedRead(
+        request => client.discoverMacosWcdbDirs(accountId, request), 6_000, signal,
+      );
+      if (!signal.aborted && request === chatlogRequest.current) {
+        setPlatform(found.platform);
+        setDirs(found.dataDirs);
+        setChatlogConfig(found.chatlogConfig ?? null);
+        setChatlogCheck("done");
+      }
+      return found;
+    } catch (error) {
+      if (!signal.aborted && request === chatlogRequest.current) setChatlogCheck("failed");
+      throw error;
+    }
+  }, [client, accountId]);
 
   const refresh = useCallback(async ({
     discover = false,
@@ -61,24 +84,31 @@ function AccountWcdbSyncPanel({ client, accountId, session }: Props) {
     refreshRequest.current = request;
     if (checkKeys) setChecking(true);
     try {
-      const sync = client.getWcdbSyncStatus(accountId, signal);
-      const discovery = discover ? client.discoverMacosWcdbDirs(accountId, signal) : undefined;
-      // Reading sync status can import chatlog configuration. Check keys after
-      // that read settles so the scan sees the newly selected profile.
-      const keys = checkKeys
-        ? sync.catch(() => {}).then(() => signal.aborted
-          ? undefined
-          : client.getWcdbKeyReadiness(accountId, undefined, signal))
-        : undefined;
+      const sync = boundedRead(
+        request => client.getWcdbSyncStatus(accountId, request), 9_000, signal,
+      ).then(value => {
+        if (!signal.aborted) setStatus(value);
+        return value;
+      });
+      const discovery = discover ? discoverSources(lifetime.current?.signal ?? signal) : undefined;
+      const readKeys = () => boundedRead(
+        request => client.getWcdbKeyReadiness(accountId, undefined, request), 8_000, signal,
+      );
+      const keys = checkKeys ? readKeys().then(value => {
+        if (!signal.aborted) { setReadiness(value); setCheckFailed(false); }
+        return value;
+      }, error => {
+        if (!signal.aborted) setCheckFailed(true);
+        throw error;
+      }).finally(() => {
+        if (refreshRequest.current === request && !signal.aborted) setChecking(false);
+      }) : undefined;
+      // Publish each result as it arrives, even if computing sync statistics is slow.
       const [st, found, result] = await Promise.allSettled([sync, discovery, keys]);
       if (signal.aborted) return;
-      if (st.status === "fulfilled") setStatus(st.value);
       if (found.status === "fulfilled" && found.value) {
         const discovered = found.value;
         const initial = st.status === "fulfilled" ? st.value : null;
-        setPlatform(discovered.platform);
-        setDirs(discovered.dataDirs);
-        setChatlogConfig(discovered.chatlogConfig ?? null);
         setNativeDataDir(initial?.nativeDataDir ??
           discovered.chatlogConfig?.accounts[0]?.dataDir ?? discovered.dataDirs[0] ?? "");
         setKeysFile(initial?.keysFile ?? discovered.chatlogConfig?.accounts[0]?.keysFile ?? "");
@@ -87,15 +117,23 @@ function AccountWcdbSyncPanel({ client, accountId, session }: Props) {
         setKeysFile(st.value.keysFile ?? "");
       }
       if (discover && st.status === "fulfilled") setEnabled(st.value.enabled);
-      if (result.status === "fulfilled" && result.value) setReadiness(result.value);
-      if (checkKeys) setCheckFailed(st.status === "rejected" || result.status === "rejected");
+      // The status read may have picked a new source. Recheck that source once
+      // without withholding the first result or other sections of the panel.
+      if (checkKeys && st.status === "fulfilled" && st.value.nativeDataDir &&
+          result.status === "fulfilled" && result.value?.dataDir !== st.value.nativeDataDir) {
+        await readKeys().then(value => {
+          if (!signal.aborted) { setReadiness(value); setCheckFailed(false); }
+        }, () => {
+          if (!signal.aborted) setCheckFailed(true);
+        });
+      }
     } finally {
       if (refreshRequest.current === request) {
         refreshRequest.current = null;
         if (checkKeys) setChecking(false);
       }
     }
-  }, [client, accountId]);
+  }, [client, accountId, discoverSources]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -114,8 +152,8 @@ function AccountWcdbSyncPanel({ client, accountId, session }: Props) {
   useEffect(() => {
     return session?.onEvent((event, eventAccount) => {
       if (eventAccount !== accountId) return;
-      if (event.kind === "wcdb.synced") void refresh();
-      else if (event.kind === "message.committed" || event.kind === "message.recalled") {
+      if (event.kind === "wcdb.source_changed") void refresh({ discover: true, replace: true });
+      else if (event.kind === "wcdb.synced" || event.kind === "message.committed" || event.kind === "message.recalled") {
         void refresh({ checkKeys: false });
       }
     });
@@ -331,6 +369,17 @@ function AccountWcdbSyncPanel({ client, accountId, session }: Props) {
   ];
   const keyPlatform = readiness?.platform || platform;
   const canReuse = chatlogConfig?.found && steps[1] !== "done";
+  const chatlogState = chatlogCheck === "failed" ? t("wcdbSync.chatlogCheckFailed")
+    : chatlogCheck === "checking" ? t("wcdbSync.chatlogChecking")
+    : chatlogConfig?.found ? t("wcdbSync.chatlogFound")
+    : chatlogConfig?.state === "accountUnknown" ? t("wcdbSync.chatlogAccountUnknown")
+    : chatlogConfig?.state === "noMatch" ? t("wcdbSync.chatlogNoMatch")
+    : chatlogConfig?.state === "unreadable" ? t("wcdbSync.chatlogUnreadable")
+    : chatlogConfig?.state === "invalid" ? t("wcdbSync.chatlogInvalid")
+    : chatlogConfig?.configPath ? t("wcdbSync.chatlogNoMatch")
+    : chatlogConfig?.state === "missing" ? t("wcdbSync.chatlogMissing")
+    : t("wcdbSync.chatlogCheckUnavailable");
+
 
   return (
     <section className="wcdb-panel">
@@ -433,7 +482,7 @@ function AccountWcdbSyncPanel({ client, accountId, session }: Props) {
             )}
           </div>
           <button type="button" className="wcdb-button wcdb-button-secondary wcdb-recheck"
-            disabled={checking || Boolean(busy)} onClick={() => void refresh()}>
+            disabled={checking || Boolean(busy)} onClick={() => void refresh({ replace: true })}>
             {t(checking ? "wcdbSync.checking" : "wcdbSync.recheck")}
           </button>
         </header>
@@ -542,6 +591,51 @@ function AccountWcdbSyncPanel({ client, accountId, session }: Props) {
         )}
       </section>
 
+      <div className="wcdb-chatlog-card">
+        <div className="wcdb-panel-row">
+          <strong role="status">{chatlogState}</strong>
+          <button
+            className="wcdb-button wcdb-button-soft"
+            type="button"
+            disabled={chatlogCheck === "checking"}
+            onClick={() => {
+              const signal = lifetime.current?.signal;
+              if (signal && !signal.aborted) void discoverSources(signal).catch(() => {});
+            }}
+          >
+            {t("wcdbSync.chatlogRecheck")}
+          </button>
+          {chatlogCheck === "done" && chatlogConfig?.found && (
+            <button
+              className="wcdb-button wcdb-button-soft"
+              type="button"
+              onClick={() => void handleImportChatlog()}
+              disabled={Boolean(busy)}
+            >
+              {t("wcdbSync.importDefault")}
+            </button>
+          )}
+        </div>
+        {chatlogCheck === "done" && chatlogConfig?.configPath && <code>{chatlogConfig.configPath}</code>}
+        {chatlogCheck === "done" && chatlogConfig?.found && chatlogConfig.accounts.length > 0 && (
+          <div className="wcdb-panel-row">
+            {chatlogConfig.accounts.map((acc) => (
+              <button
+                key={`${acc.account}:${acc.dataDir}`}
+                className="wcdb-button wcdb-button-chip"
+                type="button"
+                disabled={Boolean(busy)}
+                onClick={() => void handleImportChatlog(acc.account || undefined)}
+              >
+                {t("wcdbSync.importAccount", { account: acc.account || basename(acc.dataDir) })}
+                {acc.keysFile ? t("wcdbSync.chatlogKeysFileSuffix")
+                  : acc.hasDataKey ? t("wcdbSync.chatlogDataKeySuffix") : ""}
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+
       <details ref={configDrawer} className="wcdb-config-drawer" open={!status?.configured}>
         <summary>
           <strong>{t("wcdbSync.configure")}</strong>
@@ -552,40 +646,6 @@ function AccountWcdbSyncPanel({ client, accountId, session }: Props) {
           )}
         </summary>
         <form onSubmit={handleSave} className="wcdb-config-form">
-          {chatlogConfig?.found && (
-            <div className="wcdb-chatlog-card">
-              <div className="wcdb-panel-row">
-                <strong>{t("wcdbSync.chatlogFound")}</strong>
-                <button
-                  className="wcdb-button wcdb-button-soft"
-                  type="button"
-                  onClick={() => void handleImportChatlog()}
-                  disabled={Boolean(busy)}
-                >
-                  {t("wcdbSync.importDefault")}
-                </button>
-              </div>
-              {chatlogConfig.configPath && <code>{chatlogConfig.configPath}</code>}
-              {chatlogConfig.accounts.length > 0 && (
-                <div className="wcdb-panel-row">
-                  {chatlogConfig.accounts.map((acc) => (
-                    <button
-                      key={`${acc.account}:${acc.dataDir}`}
-                      className="wcdb-button wcdb-button-chip"
-                      type="button"
-                      disabled={Boolean(busy)}
-                      onClick={() => void handleImportChatlog(acc.account || undefined)}
-                    >
-                      {t("wcdbSync.importAccount", { account: acc.account || basename(acc.dataDir) })}
-                      {acc.keysFile ? t("wcdbSync.chatlogKeysFileSuffix")
-                        : acc.hasDataKey ? t("wcdbSync.chatlogDataKeySuffix") : ""}
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
-          )}
-
           <label className="wcdb-field">
             <span>{t("wcdbSync.dataDir")}</span>
             <input

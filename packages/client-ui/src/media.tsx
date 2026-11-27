@@ -458,13 +458,16 @@ export function AssetContent({
 }) {
   const cache = connection.incomingMedia.previews;
   const cached = cache.peek(asset);
+  const [streamFailed, setStreamFailed] = useState("");
   const [url, setUrl] = useState(cached?.url ?? "");
   const [error, setError] = useState("");
   const [baseReady, setBaseReady] = useState(!!cached);
   const [shownVariant, setShownVariant] = useState(asset.variant);
   const baseUrl = useRef(cached?.url ?? "");
+  const baseStream = useRef(!!cached?.streaming);
   const type = asset.preview?.contentType ?? asset.contentType ?? "";
   const identity = mediaPreviewIdentity(asset);
+  const buffered = streamFailed === identity;
   const upgradeIdentity = upgrade ? mediaPreviewIdentity(upgrade) : "";
   const inline =
     /^image\/(jpeg|png|gif|webp)$/.test(type) ||
@@ -473,10 +476,12 @@ export function AssetContent({
   useEffect(() => {
     if (!inline) return;
     let active = true;
-    const lease = cache.acquire(asset);
+    let streaming = false;
+    const lease = cache.acquire(asset, buffered);
     void lease.ready
       .then(async (content) => {
         if (!active) return;
+        streaming = !!content.streaming;
         // Replace the placeholder only once the image has its size. An image
         // shown before then is briefly empty, which shortens the conversation
         // and can leave it scrolled away from the newest message.
@@ -484,39 +489,52 @@ export function AssetContent({
           const decoded = new Image();
           decoded.src = content.url;
           // An image that can't be decoded is shown as before.
-          await decoded.decode().catch(() => {});
+          await decoded.decode().catch((error) => {
+            if (streaming) throw error;
+          });
           if (!active) return;
         }
         baseUrl.current = content.url;
+        baseStream.current = streaming;
         setUrl(content.url);
         setBaseReady(true);
         setError("");
       })
       .catch((error) => {
-        if (active) setError(readableError(error));
+        if (!active) return;
+        if (streaming) setStreamFailed(identity);
+        else setError(readableError(error));
       });
     return () => {
       active = false;
       lease.release();
     };
-  }, [cache, identity, inline]);
+  }, [cache, identity, inline, buffered]);
   useEffect(() => {
     if (!baseReady || !upgrade || !cachedVariant(upgrade)) return;
     let active = true;
-    const lease = cache.acquire(upgrade);
-    void lease.ready
-      .then(async (content) => {
-        if (!active) return;
+    let lease = cache.acquire(upgrade);
+    const decode = async () => {
+      const content = await lease.ready;
+      if (!active) return;
+      try {
         const decoded = new Image();
         decoded.src = content.url;
         await decoded.decode();
-        if (!active) return;
+      } catch (error) {
+        if (!active || !content.streaming) throw error;
+        lease.release();
+        lease = cache.acquire(upgrade, true);
+        return decode();
+      }
+      if (active) {
         setUrl(content.url);
         setShownVariant(upgrade.variant);
-      })
-      .catch(() => {
-        /* A failed original preview keeps the visible standard image. */
-      });
+      }
+    };
+    void decode().catch(() => {
+      /* A failed original preview keeps the visible standard image. */
+    });
     return () => {
       active = false;
       lease.release();
@@ -524,10 +542,19 @@ export function AssetContent({
       setShownVariant(asset.variant);
     };
   }, [cache, baseReady, upgradeIdentity]);
+  const mediaError = () => {
+    if (url === baseUrl.current && baseStream.current && !buffered) {
+      baseStream.current = false;
+      setUrl("");
+      setBaseReady(false);
+      setStreamFailed(identity);
+    }
+  };
   const image = (
     <img
       className="media-preview"
       src={url}
+      onError={mediaError}
       data-media-variant={shownVariant}
       alt={
         asset.kind === "sticker"
@@ -573,6 +600,7 @@ export function AssetContent({
           <video
             className="media-preview"
             src={url}
+            onError={mediaError}
             controls
             preload="metadata"
           />

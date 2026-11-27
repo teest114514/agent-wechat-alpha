@@ -6,7 +6,7 @@ import type {
 import type { BrowserCache } from "./browser-cache.ts";
 import { MediaMetadata } from "./media-metadata.ts";
 import { canAutoRetrieve, canRetrieve } from "./media-variants.ts";
-import { MediaPreviewCache } from "./media-preview-cache.ts";
+import { MediaPreviewCache, type OpenMediaPreview } from "./media-preview-cache.ts";
 import { pause, readableError } from "./session.ts";
 
 export const mediaJobEnded = (job: MediaJob): boolean =>
@@ -203,7 +203,7 @@ export class MediaInbox {
   private client: NativeWeChatClient;
   private metadata: MediaMetadata;
   readonly previews: MediaPreviewCache;
-  constructor(client: NativeWeChatClient, persistent?: BrowserCache) {
+  constructor(client: NativeWeChatClient, persistent?: BrowserCache, openStream?: OpenMediaPreview) {
     this.client = client;
     this.metadata = new MediaMetadata(client);
     this.previews = new MediaPreviewCache(
@@ -211,6 +211,7 @@ export class MediaInbox {
       undefined,
       undefined,
       persistent,
+      openStream,
     );
   }
   get(account: string, messageId: string): IncomingMedia {

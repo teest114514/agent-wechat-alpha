@@ -119,11 +119,37 @@ pub struct ChatlogAccountCandidate {
     pub is_last_account: bool,
 }
 
+/// Why local Chatlog discovery did or did not return a matching source.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    ts_rs::TS,
+    schemars::JsonSchema,
+)]
+#[serde(rename_all = "camelCase")]
+pub enum ChatlogDiscoveryState {
+    #[default]
+    Missing,
+    Unreadable,
+    Invalid,
+    AccountUnknown,
+    NoMatch,
+    Matched,
+}
+
 /// Result of scanning the local machine for a `chatlog` configuration file.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ts_rs::TS, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatlogConfigDiscovery {
     pub found: bool,
+    #[serde(default)]
+    pub state: ChatlogDiscoveryState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -487,39 +513,38 @@ fn shared_keys_match_db_storage(keys_path: &Path, db_storage: &Path) -> std::io:
     Ok(!has_db)
 }
 
-/// Locate `$CHATLOG_DIR/chatlog.json` or `$HOME/.chatlog/chatlog.json`.
-pub fn default_local_chatlog_config_path() -> Option<PathBuf> {
-    if let Ok(dir) = std::env::var("CHATLOG_DIR") {
-        let trimmed = dir.trim();
-        if !trimmed.is_empty() {
-            let p = PathBuf::from(trimmed).join("chatlog.json");
-            if p.is_file() {
-                return Some(p);
-            }
-        }
-    }
-    let home = std::env::var_os("HOME").map(PathBuf::from)?;
-    let p = home.join(".chatlog").join("chatlog.json");
-    if p.is_file() {
-        Some(p)
-    } else {
-        None
-    }
+fn local_chatlog_config_candidates() -> Vec<PathBuf> {
+    let explicit = std::env::var("CHATLOG_DIR").ok().and_then(|dir| {
+        let dir = dir.trim();
+        (!dir.is_empty()).then(|| PathBuf::from(dir).join("chatlog.json"))
+    });
+    let home = std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(|home| PathBuf::from(home).join(".chatlog/chatlog.json"));
+    explicit.into_iter().chain(home).collect()
 }
 
-/// Discover local `chatlog` configuration. Without an account identity, returns no entries.
+/// Locate `$CHATLOG_DIR/chatlog.json` or `$HOME/.chatlog/chatlog.json`.
+pub fn default_local_chatlog_config_path() -> Option<PathBuf> {
+    local_chatlog_config_candidates()
+        .into_iter()
+        .find(|path| path.is_file())
+}
+
+/// Discover local Chatlog availability without exposing any account entries.
 pub fn discover_local_chatlog_config() -> ChatlogConfigDiscovery {
     discover_local_chatlog_config_for(None)
 }
 
-/// Discover local `chatlog` configuration for the current WeChat account.
+/// Discover local Chatlog configuration for the current WeChat account.
 pub fn discover_local_chatlog_config_for(own_username: Option<&str>) -> ChatlogConfigDiscovery {
-    if own_username.is_none_or(|own| own.trim().is_empty()) {
-        return ChatlogConfigDiscovery::default();
+    for path in local_chatlog_config_candidates() {
+        let outcome = discover_local_chatlog_config_at_for(&path, own_username);
+        if outcome.state != ChatlogDiscoveryState::Missing {
+            return outcome;
+        }
     }
-    default_local_chatlog_config_path().map_or_else(ChatlogConfigDiscovery::default, |path| {
-        discover_local_chatlog_config_at_for(&path, own_username)
-    })
+    ChatlogConfigDiscovery::default()
 }
 
 /// Discover configuration at `config_path`. Without an account identity, returns no entries.
@@ -532,17 +557,45 @@ pub fn discover_local_chatlog_config_at_for(
     config_path: &Path,
     own_username: Option<&str>,
 ) -> ChatlogConfigDiscovery {
+    let mut out = ChatlogConfigDiscovery::default();
+    let metadata = match fs::metadata(config_path) {
+        Ok(meta) if meta.is_file() => meta,
+        Ok(_) => return out,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return out,
+        Err(_) => {
+            out.state = ChatlogDiscoveryState::Unreadable;
+            return out;
+        }
+    };
     let Some(own) = own_username.map(str::trim).filter(|s| !s.is_empty()) else {
-        return ChatlogConfigDiscovery::default();
+        // Detect the file without reading its contents when identity is unknown.
+        out.state = ChatlogDiscoveryState::AccountUnknown;
+        return out;
     };
-    let Ok(raw_text) = fs::read_to_string(config_path) else {
-        return ChatlogConfigDiscovery::default();
-    };
-    let mut out = ChatlogConfigDiscovery {
-        config_path: Some(config_path.display().to_string()),
-        ..Default::default()
-    };
+    out.config_path = Some(config_path.display().to_string());
+    const MAX_CONFIG_BYTES: u64 = 8 << 20;
+    if metadata.len() > MAX_CONFIG_BYTES {
+        out.state = ChatlogDiscoveryState::Invalid;
+        return out;
+    }
+    let mut raw_text = Zeroizing::new(String::new());
+    let read = fs::File::open(config_path).and_then(|file| {
+        file.take(MAX_CONFIG_BYTES + 1)
+            .read_to_string(&mut raw_text)
+    });
+    match read {
+        Ok(size) if size as u64 <= MAX_CONFIG_BYTES => {}
+        Ok(_) => {
+            out.state = ChatlogDiscoveryState::Invalid;
+            return out;
+        }
+        Err(_) => {
+            out.state = ChatlogDiscoveryState::Unreadable;
+            return out;
+        }
+    }
     let Ok(cfg) = serde_json::from_str::<RawChatlogConfig>(&raw_text) else {
+        out.state = ChatlogDiscoveryState::Invalid;
         return out;
     };
     let config_dir = config_path.parent().unwrap_or_else(|| Path::new("."));
@@ -553,8 +606,9 @@ pub fn discover_local_chatlog_config_at_for(
         .filter(|a| !a.data_dir.trim().is_empty() && chatlog_account_matches_own(own, a))
         .map(|a| {
             let account_dir = normalize_chatlog_account_dir(&a.data_dir);
-            let keys_file = find_keys_file_for_chatlog_account(&account_dir, &a.work_dir, config_dir)
-                .map(|p| p.display().to_string());
+            let keys_file =
+                find_keys_file_for_chatlog_account(&account_dir, &a.work_dir, config_dir)
+                    .map(|p| p.display().to_string());
             let has_data_key = is_valid_hex_key(&a.data_key);
             let is_last = !last.is_empty() && last == a.account.trim();
             ChatlogAccountCandidate {
@@ -575,6 +629,11 @@ pub fn discover_local_chatlog_config_at_for(
         })
         .collect();
     out.found = !out.accounts.is_empty();
+    out.state = if out.found {
+        ChatlogDiscoveryState::Matched
+    } else {
+        ChatlogDiscoveryState::NoMatch
+    };
     out.last_account = out
         .accounts
         .iter()
@@ -1085,6 +1144,30 @@ mod tests {
     }
 
     #[test]
+    fn chatlog_discovery_distinguishes_missing_invalid_and_unidentified() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = tmp.path().join("chatlog.json");
+        let probe = |own| discover_local_chatlog_config_at_for(&config, own);
+        assert_eq!(
+            probe(Some("synthetic")).state,
+            ChatlogDiscoveryState::Missing
+        );
+        fs::write(&config, "{not-json").unwrap();
+        assert_eq!(
+            probe(Some("synthetic")).state,
+            ChatlogDiscoveryState::Invalid
+        );
+        let unknown = probe(None);
+        assert_eq!(unknown.state, ChatlogDiscoveryState::AccountUnknown);
+        assert!(unknown.accounts.is_empty() && unknown.config_path.is_none());
+        fs::write(&config, "{}").unwrap();
+        assert_eq!(
+            probe(Some("synthetic")).state,
+            ChatlogDiscoveryState::NoMatch
+        );
+    }
+
+    #[test]
     fn chatlog_reads_and_imports_only_the_current_account() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
@@ -1139,6 +1222,7 @@ mod tests {
 
         let discovery = discover_local_chatlog_config_at_for(&cfg, Some("wxid_a"));
         assert!(discovery.found);
+        assert_eq!(discovery.state, ChatlogDiscoveryState::Matched);
         assert_eq!(discovery.accounts.len(), 1);
         assert_eq!(discovery.accounts[0].account, "wxid_a_1111");
         assert!(!discovery.accounts[0].is_last_account);
@@ -1186,6 +1270,7 @@ mod tests {
         for own in [Some("wxid_c"), None, Some(" ")] {
             let discovery = discover_local_chatlog_config_at_for(&cfg, own);
             assert!(!discovery.found);
+            assert_eq!(discovery.state, if own == Some("wxid_c") { ChatlogDiscoveryState::NoMatch } else { ChatlogDiscoveryState::AccountUnknown });
             assert!(discovery.accounts.is_empty());
             assert!(discovery.last_account.is_none());
             assert_eq!(

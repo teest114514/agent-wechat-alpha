@@ -16,6 +16,7 @@ import {
 } from "./support-prompt.tsx";
 import { desktop, desktopCallActions, desktopConnect, desktopInvoke, desktopNotifications, installDesktopLinks, type DesktopSession } from "./desktop.ts";
 import { DesktopWelcome, DesktopPreferences } from "./desktop-ui.tsx";
+import { PerformanceMonitorDialog } from "./performance-monitor.tsx";
 import { LocalCacheSettings } from "./local-cache-settings.tsx";
 import { GroupSettings } from "./group-settings.tsx";
 import { createRoot } from "react-dom/client";
@@ -207,6 +208,17 @@ function App() {
   const changingHub = useRoute()?.name === "servers";
   const [error, setError] = useState("");
   const [theme, setTheme] = useTheme();
+  const startupReported = useRef(false);
+  const reportStartupReady = useCallback(() => {
+    if (!desktop || startupReported.current) return;
+    startupReported.current = true;
+    void desktopInvoke("desktop_performance_mark_ready").catch(() => {
+      startupReported.current = false;
+    });
+  }, []);
+  useEffect(() => {
+    if (!starting && !error && (!connection || changingHub)) reportStartupReady();
+  }, [starting, error, connection, changingHub, reportStartupReady]);
   useEffect(() => {
     let cancelled = false;
     void (desktop ? desktopInvoke<DesktopSession | null>("desktop_bootstrap").then((session) => session ? desktopConnect(session) : null) : bootstrap())
@@ -279,6 +291,7 @@ function App() {
       theme={theme}
       setTheme={setTheme}
       onConnect={connected}
+      onStartupReady={reportStartupReady}
       disconnect={() => {
         router.push({ name: "servers" });
         if (desktop) setConnection(null);
@@ -413,12 +426,14 @@ function Client({
   setTheme,
   disconnect,
   onConnect,
+  onStartupReady,
 }: {
   connection: Connection;
   theme: string;
   setTheme: (t: string) => void;
   disconnect: () => void;
   onConnect: (connection: Connection) => void;
+  onStartupReady: () => void;
 }) {
   const { session, simulator, serverId } = connection;
   const state = useSyncExternalStore(session.subscribe, session.snapshot);
@@ -453,6 +468,10 @@ function Client({
       : !account.authenticated || signingIn === account.id
       ? "login"
       : "chats";
+  useEffect(() => {
+    if (screen === "accounts" || screen === "login" ||
+        (screen === "chats" && state.account === account?.id)) onStartupReady();
+  }, [screen, state.account, account?.id, onStartupReady]);
   useEffect(() => {
     if (own) return;
     const home = homeRoute(connection, state.accounts);
@@ -1232,6 +1251,7 @@ function Chats({
   const [mentionsOpen, setMentionsOpen] = useState(false);
   const [wcdbOpen, setWcdbOpen] = useState(false);
   const [automationOpen, setAutomationOpen] = useState(false);
+  const [performanceOpen, setPerformanceOpen] = useState(false);
   const [wcdbRefreshTick, setWcdbRefreshTick] = useState(0);
   const [wcdbOverlay, setWcdbOverlay] = useState<ThreadWcdbOverlay | null>(null);
   const [olderNativePages, setOlderNativePages] = useState<ThreadWcdbOverlay[]>([]);
@@ -1262,7 +1282,17 @@ function Chats({
     const account = state.account;
     if (!account) return;
     const stopEvents = session.onEvent((event, eventAccount) => {
-      if (eventAccount === account && event.kind === "wcdb.synced") {
+      if (eventAccount !== account) return;
+      if (event.kind === "wcdb.source_changed") {
+        const history = wcdbHistory.current;
+        if (history?.account === account) {
+          wcdbHistory.current = { ...history, head: null, older: [] };
+          setWcdbOverlay(null);
+          setOlderNativePages([]);
+          setLoadingOlderNative(false);
+          setWcdbRefreshTick((n) => n + 1);
+        }
+      } else if (event.kind === "wcdb.synced") {
         const selected = session.snapshot().selected;
         const threadIds = Array.isArray(event.data.threadIds)
           ? (event.data.threadIds as unknown[]).filter(
@@ -1941,6 +1971,24 @@ function Chats({
           <Icon name="send" />
         </button>
         <div className="rail-spacer" />
+        {desktop && (
+          <button
+            className={`nav-btn ${performanceOpen ? "active" : ""}`}
+            aria-label={t("performanceMonitor.title")}
+            title={t("performanceMonitor.title")}
+            aria-haspopup="dialog"
+            aria-expanded={performanceOpen}
+            onClick={() => {
+              setMentionsOpen(false);
+              setWcdbOpen(false);
+              setAutomationOpen(false);
+              setAccountMenu(false);
+              setPerformanceOpen(true);
+            }}
+          >
+            <Icon name="activity" />
+          </button>
+        )}
         <button
           className="nav-btn"
           aria-label={t("main.settings")}
@@ -2762,6 +2810,9 @@ function Chats({
             </div>
           </section>
         </div>
+      )}
+      {desktop && performanceOpen && (
+        <PerformanceMonitorDialog close={() => setPerformanceOpen(false)} />
       )}
       {mentionsOpen && state.account && (
         <div className="overlay-backdrop" onClick={() => setMentionsOpen(false)}>

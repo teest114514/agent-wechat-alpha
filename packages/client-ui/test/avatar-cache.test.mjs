@@ -230,3 +230,38 @@ test("read-open admission pauses avatar refreshes while retaining visible cached
   assert.equal(downloads, 1);
   hide();
 });
+
+test("temporary cached-avatar failure retries after the short backoff", async (t) => {
+  let now = 100_000;
+  let reads = 0;
+  const cache = new AvatarCache({
+    avatar: async () => {
+      if (++reads === 1) throw new Error("transient");
+      return response("photo");
+    },
+  }, () => now);
+  t.after(() => cache.close());
+  await cache.ensure("a", "peer");
+  await cache.ensure("a", "peer");
+  assert.equal(reads, 1);
+  now += 10_000;
+  await cache.ensure("a", "peer");
+  assert.equal(reads, 2);
+  assert.ok(cache.get("a", "peer"));
+});
+
+test("idle avatar URLs are evicted while visible avatars stay pinned", async (t) => {
+  const cache = new AvatarCache({
+    avatar: async (_account, username) => response(username),
+  }, undefined, undefined, undefined, 2);
+  t.after(() => cache.close());
+  await cache.load("a", "visible");
+  const release = cache.show("a", "visible");
+  const visibleUrl = cache.get("a", "visible");
+  await cache.load("a", "idle-1");
+  await cache.load("a", "idle-2");
+  assert.equal(cache.get("a", "visible"), visibleUrl);
+  assert.equal(cache.get("a", "idle-1"), "");
+  assert.ok(cache.get("a", "idle-2"));
+  release();
+});

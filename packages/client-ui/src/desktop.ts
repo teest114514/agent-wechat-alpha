@@ -4,6 +4,7 @@ import { connect, type Connection } from "./connection.ts";
 import type { NativeStatus } from "@agent-wechat/shared";
 import { DesktopCallTransport } from "./calls/desktop-transport.ts";
 import { desktopMultipart } from "./desktop-multipart.ts";
+import type { OpenMediaPreview } from "./media-preview-cache.ts";
 import type { Route } from "./routes.ts";
 import { t } from "./i18n.ts";
 export const desktop = isTauri();
@@ -47,6 +48,7 @@ export async function desktopConnect(
     {
       callTransportFactory: (account, client) =>
         new DesktopCallTransport(session.id, account, client),
+      openMediaPreview: session.local ? desktopMediaPreview(session.id) : undefined,
     },
   );
   connection.desktopId = session.id;
@@ -123,6 +125,29 @@ export function desktopNotifications(connection: Connection, open: (route: Route
   return () => { stopped = true; window.removeEventListener("focus", focus); void listening.then((unlisten) => unlisten()); };
 }
 export const desktopInvoke = invoke;
+
+function desktopMediaPreview(connectionId: string): OpenMediaPreview {
+  return async (asset, signal) => {
+    // Derived stills, voice and stickers keep their existing buffered cache.
+    if (asset.preview || !asset.sha256 || !Number.isSafeInteger(asset.byteLength) ||
+        !asset.contentType || !/^(image\/(jpeg|png|gif|webp)|video\/mp4)$/.test(asset.contentType) ||
+        signal.aborted) return;
+    const lease = await invoke<{ ticket: string; url: string } | null>("desktop_media_preview_open", {
+      connectionId, accountId: asset.accountId, assetId: asset.id,
+      contentType: asset.contentType, byteLength: asset.byteLength, sha256: asset.sha256,
+    });
+    if (!lease) return;
+    const release = () => {
+      void invoke("desktop_media_preview_close", { ticket: lease.ticket }).catch(() => {});
+    };
+    if (signal.aborted) {
+      release();
+      return;
+    }
+    return { url: lease.url, release };
+  };
+}
+
 const UPLOAD_CHUNK_BYTES = 256 * 1024;
 const FRAME_DATA = 0;
 const FRAME_END = 1;

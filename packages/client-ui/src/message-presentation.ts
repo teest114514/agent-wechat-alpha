@@ -23,9 +23,12 @@ export function messagePresentation(message: NativeMessage) {
   if (message.recall) return "recalled";
   if ([10000, 10002, 11000].includes(message.type)) return "system";
   if (message.type === 1) return "text";
-  if ([42, 50, 66].includes(message.type) && message.body?.trim()) return "text";
+  if (message.type === 42 && message.body?.trim() && !message.body.trimStart().startsWith("<"))
+    return "text";
+  if ([50, 66].includes(message.type) && message.body?.trim()) return "text";
   if (message.type === 48 && message.location && message.body?.trim()) return "location";
   if (message.type === 49) {
+    if (message.appMessageType === 51 && message.link) return "link";
     if (
       [1, 17, 24, 33, 36, 51, 62, 63, 74, 87, 92, 2000, 2001, 2003].includes(
         message.appMessageType ?? 0,

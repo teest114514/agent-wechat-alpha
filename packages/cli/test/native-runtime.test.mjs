@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
-import { mkdtemp, mkdir, writeFile, readFile, rm, chmod, copyFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, readFile, rm, chmod, copyFile, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { execFile, spawn } from 'node:child_process';
@@ -103,7 +103,7 @@ test('explicitly provisioned executable requires absolute path and correct nativ
   const { root, artifacts, asset } = await fixture(t);
   await assert.rejects(resolveNative({ root, binaryOverride: 'wx' }), /absolute/);
   const path = join(artifacts, asset.name);
-  assert.equal(await resolveNative({ root, binaryOverride: path }), path);
+  assert.equal(await resolveNative({ root, binaryOverride: path }), await realpath(path));
   await writeFile(path, `#!/bin/sh\nprintf '{"product":"agent-wechat","backend":"container"}\\n'\n`);
   await assert.rejects(inspectBinary(path, version), /matching native/);
 });

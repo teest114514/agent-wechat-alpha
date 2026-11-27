@@ -199,3 +199,53 @@ test("failed reads are retryable and advertised media never enters the preview c
   second.release();
   assert.equal(calls, 2);
 });
+
+test("local stream bypasses blob storage and is revoked when the last consumer leaves", async (t) => {
+  let opened = 0, closed = 0;
+  const noBlob = () => assert.fail("stream must not read or write Blob storage");
+  const photo = asset("photo", { contentType: "image/png", byteLength: 14 });
+  const cache = new MediaPreviewCache(
+    { mediaContent: noBlob }, undefined, undefined,
+    { blob: noBlob, saveBlob: noBlob },
+    async () => {
+      const url = "http://127.0.0.1:9009/preview/" + ++opened;
+      return { url, release: () => closed++ };
+    },
+  );
+  t.after(() => cache.close());
+  const one = cache.acquire(photo), two = cache.acquire(photo);
+  const first = await one.ready;
+  assert.equal(first.streaming, true);
+  assert.equal((await two.ready).url, first.url);
+  assert.equal(opened, 1);
+  one.release();
+  assert.equal(closed, 0);
+  two.release();
+  two.release();
+  assert.equal(closed, 1);
+  assert.equal(cache.peek(photo), undefined);
+});
+
+test("a stream offered after recall is revoked and forced fallback uses the old cache key", async (t) => {
+  const pending = deferred();
+  let closed = 0, savedKeys = [];
+  const photo = asset();
+  const cache = new MediaPreviewCache(
+    { mediaContent: async () => content() }, undefined, undefined,
+    { blob: async (_kind, _a, key) => { savedKeys.push(key); }, saveBlob: () => {}, invalidateMessage: () => {} },
+    async () => pending.promise,
+  );
+  t.after(() => cache.close());
+  const first = cache.acquire(photo);
+  await Promise.resolve();
+  cache.invalidateMessage("a", "m");
+  pending.resolve({ url: "http://127.0.0.1:9009/preview/late", release: () => closed++ });
+  await assert.rejects(first.ready, { name: "AbortError" });
+  assert.equal(closed, 1);
+  const fallback = cache.acquire(photo, true);
+  const old = await fallback.ready;
+  assert.equal(old.streaming, undefined);
+  assert.equal(await (await fetch(old.url)).text(), "image bytes");
+  assert.equal(JSON.parse(savedKeys[0])[2], photo.id);
+  fallback.release();
+});

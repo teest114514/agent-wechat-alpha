@@ -156,7 +156,8 @@ async fn wcdb_discover(
     Path(a): Path<String>,
 ) -> ApiResult<Json<Value>> {
     c.require(Some(&a), "read")?;
-    let (dirs, chatlog_config) = tokio::task::spawn_blocking(move || {
+    let (dirs, chatlog_config) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        app.core.store.account(&a)?;
         let own = app.core.profile_username(&a).ok().flatten();
         let dirs: Vec<String> = own
             .as_deref()
@@ -174,10 +175,10 @@ async fn wcdb_discover(
                     .collect()
             })
             .unwrap_or_default();
-        (dirs, discover_local_chatlog_config_for(own.as_deref()))
+        Ok((dirs, discover_local_chatlog_config_for(own.as_deref())))
     })
     .await
-    .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "worker_failed"))?;
+    .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "worker_failed"))??;
     Ok(Json(json!({
         "platform": std::env::consts::OS,
         "dataDirs": dirs,
@@ -288,7 +289,15 @@ async fn wcdb_key_readiness(
     Query(q): Query<WcdbKeyReadinessQuery>,
 ) -> ApiResult<Json<WcdbKeyReadiness>> {
     c.require(Some(&a), "read")?;
+    // Disconnecting or timing out a request cannot cancel filesystem work
+    // already running on a blocking worker. Hold the slot until it finishes.
+    let permit = app
+        .wcdb_readiness_slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| ApiError(StatusCode::SERVICE_UNAVAILABLE, "wcdb_readiness_busy"))?;
     let readiness = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         app.core.store.account(&a)?;
         let own = app.core.profile_username(&a).ok().flatten();
         app.wcdb_sync.key_readiness(
@@ -450,10 +459,11 @@ async fn wcdb_sync_now(
     let sync_mgr = app.wcdb_sync.clone();
     let own = app.core.profile_username(&a).ok().flatten();
     let acc = a.clone();
-    let res = tokio::task::spawn_blocking(move || sync_mgr.sync_now(&store, &acc, own.as_deref()))
-        .await
-        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "worker_failed"))?
-        .map_err(ApiError::from)?;
+    let res =
+        tokio::task::spawn_blocking(move || sync_mgr.reconcile_now(&store, &acc, own.as_deref()))
+            .await
+            .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "worker_failed"))?
+            .map_err(ApiError::from)?;
     Ok(Json(
         serde_json::to_value(res).map_err(anyhow::Error::from)?,
     ))
@@ -496,42 +506,60 @@ async fn thread_wcdb_overlay(
     Query(q): Query<ThreadOverlayQuery>,
 ) -> ApiResult<Json<Value>> {
     c.require(Some(&a), "read")?;
-    app.core.store.account(&a)?;
-    let own = app.core.profile_username(&a).ok().flatten();
-    let _ =
-        app.wcdb_sync
-            .ensure_auto_configured_from_chatlog(app.core.store.clone(), &a, own.clone());
-
-    // On-demand targeted sync only on head load (paging backward reads already-synced SQLite).
-    if q.before_ts.is_none() {
-        let store = app.core.store.clone();
-        let sync_mgr = app.wcdb_sync.clone();
-        let acc = a.clone();
-        let tid = thread.clone();
-        let own_clone = own.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            let _ = sync_mgr.sync_thread_now(&store, &acc, &tid, own_clone.as_deref());
-        })
-        .await;
-    }
-
     let limit = q.limit.unwrap_or(200).clamp(1, 500);
-    if !WcdbSyncStore::exists_for_account(&app.core.store.root, &a) {
-        let recalled_snapshots = app.core.list_recalled_snapshots(&a, Some(&thread), limit)?;
+    let (before_ts, before_local_id, after_ts) = (q.before_ts, q.before_local_id, q.after_ts);
+    let mirror_page = tokio::task::spawn_blocking({
+        let app = app.clone();
+        let a = a.clone();
+        let thread = thread.clone();
+        move || -> ApiResult<_> {
+            app.core.store.account(&a)?;
+            // Older pages are served from the mirror, without probing the
+            // source or computing account-wide statistics.
+            if before_ts.is_none() {
+                let own = app.core.profile_username(&a).ok().flatten();
+                let configured = app.wcdb_sync.is_running(&a)
+                    || (WcdbSyncStore::exists_for_account(&app.core.store.root, &a)
+                        && app.wcdb_sync.open_store(&app.core.store.root, &a)
+                            .and_then(|mirror| mirror.load_config())
+                            .is_ok_and(|config| config.is_some()));
+                if !configured {
+                    let _ = app.wcdb_sync.ensure_auto_configured_from_chatlog(
+                        app.core.store.clone(),
+                        &a,
+                        own.clone(),
+                    );
+                }
+                let _ = app
+                    .wcdb_sync
+                    .sync_thread_now(&app.core.store, &a, &thread, own.as_deref());
+            }
+            if !WcdbSyncStore::exists_for_account(&app.core.store.root, &a) {
+                let recalled = app.core.list_recalled_snapshots(&a, Some(&thread), limit)?;
+                return Ok((None, Some(recalled)));
+            }
+            let mirror = app.wcdb_sync.open_store(&app.core.store.root, &a)?;
+            let source = mirror.source_generation()?;
+            let (messages, has_more) = mirror.native_messages_for_thread_page(
+                &thread,
+                after_ts,
+                before_ts,
+                before_local_id,
+                limit,
+            )?;
+            Ok((Some((mirror, source, messages, has_more)), None))
+        }
+    })
+    .await
+    .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "worker_failed"))??;
+    let (Some((sync_store, source, native_messages, has_more_native)), _) = mirror_page else {
         return Ok(Json(json!({
             "threadId": thread, "diffs": [], "nativeOnlyMessages": [],
-            "recalledSnapshots": recalled_snapshots, "stickersByServerId": {},
-            "forwardsByServerId": {}, "hasMoreNative": false, "oldestNativeCursor": null,
+            "recalledSnapshots": mirror_page.1.unwrap_or_default(),
+            "stickersByServerId": {}, "forwardsByServerId": {},
+            "hasMoreNative": false, "oldestNativeCursor": null,
         })));
-    }
-    let sync_store = app.wcdb_sync.open_store(&app.core.store.root, &a)?;
-    let (native_messages, has_more_native) = sync_store.native_messages_for_thread_page(
-        &thread,
-        q.after_ts,
-        q.before_ts,
-        q.before_local_id,
-        limit,
-    )?;
+    };
     let oldest_native_cursor = native_messages.first().map(|m| {
         json!({
             "beforeTs": m.created_at,
@@ -558,72 +586,78 @@ async fn thread_wcdb_overlay(
             }
         })
         .await?;
-    // A mirrored row outside this page (e.g. the other side of a tied cursor)
-    // isn't agent-only. Check the mirror before recording that classification.
-    let native_ids: std::collections::BTreeSet<_> = native_messages
-        .iter()
-        .map(|msg| msg.server_id.as_str())
-        .collect();
-    let mirrored_outside_page = sync_store.mirrored_server_ids(
-        &thread,
-        snapshots
+    tokio::task::spawn_blocking(move || -> ApiResult<_> {
+        // A mirrored row outside this page (e.g. the other side of a tied cursor)
+        // isn't agent-only. Check the mirror before recording that classification.
+        let native_ids: std::collections::BTreeSet<_> = native_messages
             .iter()
-            .map(|m| m.server_id.as_str())
-            .filter(|id| !native_ids.contains(id)),
-    )?;
-    let agent_snapshots: Vec<_> = snapshots
-        .into_iter()
-        .filter(|m| !mirrored_outside_page.contains(&m.server_id))
-        .collect();
-    let diffs = wechat_wcdb_sync::compute_thread_diffs_in_memory(
-        &thread,
-        &native_messages,
-        &agent_snapshots,
-    );
-    sync_store.upsert_diffs(&diffs)?;
-    let recalled_snapshots = app.core.list_recalled_snapshots(&a, Some(&thread), limit)?;
-
-    let mut stickers_by_server_id = serde_json::Map::new();
-    let mut forwards_by_server_id = serde_json::Map::new();
-    for m in &native_messages {
-        if m.sticker_cdn_url.is_some() || m.sticker_thumb_url.is_some() {
-            stickers_by_server_id.insert(
-                m.server_id.clone(),
-                json!({
-                    "cdnUrl": m.sticker_cdn_url,
-                    "thumbUrl": m.sticker_thumb_url,
-                    "width": m.sticker_width,
-                    "height": m.sticker_height,
-                }),
-            );
+            .map(|msg| msg.server_id.as_str())
+            .collect();
+        let mirrored_outside_page = sync_store.mirrored_server_ids(
+            &thread,
+            snapshots
+                .iter()
+                .map(|m| m.server_id.as_str())
+                .filter(|id| !native_ids.contains(id)),
+        )?;
+        let agent_snapshots: Vec<_> = snapshots
+            .into_iter()
+            .filter(|m| !mirrored_outside_page.contains(&m.server_id))
+            .collect();
+        let diffs = wechat_wcdb_sync::compute_thread_diffs_in_memory(
+            &thread,
+            &native_messages,
+            &agent_snapshots,
+        );
+        if !sync_store.upsert_diffs_for_source(&diffs, &source)? {
+            return Err(ApiError(StatusCode::CONFLICT, "wcdb_source_changed"));
         }
-        if let Some(ref fwd) = m.forward_record {
-            if let Ok(val) = serde_json::to_value(fwd) {
-                forwards_by_server_id.insert(m.server_id.clone(), val);
+        let recalled_snapshots = app.core.list_recalled_snapshots(&a, Some(&thread), limit)?;
+
+        let mut stickers_by_server_id = serde_json::Map::new();
+        let mut forwards_by_server_id = serde_json::Map::new();
+        for m in &native_messages {
+            if m.sticker_cdn_url.is_some() || m.sticker_thumb_url.is_some() {
+                stickers_by_server_id.insert(
+                    m.server_id.clone(),
+                    json!({
+                        "cdnUrl": m.sticker_cdn_url,
+                        "thumbUrl": m.sticker_thumb_url,
+                        "width": m.sticker_width,
+                        "height": m.sticker_height,
+                    }),
+                );
+            }
+            if let Some(ref fwd) = m.forward_record {
+                if let Ok(val) = serde_json::to_value(fwd) {
+                    forwards_by_server_id.insert(m.server_id.clone(), val);
+                }
             }
         }
-    }
 
-    let native_only_ids: std::collections::BTreeSet<&str> = diffs
-        .iter()
-        .filter(|d| d.kind == WcdbDiffKind::NativeOnly)
-        .map(|d| d.server_id.as_str())
-        .collect();
-    let native_only_messages: Vec<_> = native_messages
-        .into_iter()
-        .filter(|m| native_only_ids.contains(m.server_id.as_str()))
-        .collect();
+        let native_only_ids: std::collections::BTreeSet<&str> = diffs
+            .iter()
+            .filter(|d| d.kind == WcdbDiffKind::NativeOnly)
+            .map(|d| d.server_id.as_str())
+            .collect();
+        let native_only_messages: Vec<_> = native_messages
+            .into_iter()
+            .filter(|m| native_only_ids.contains(m.server_id.as_str()))
+            .collect();
 
-    Ok(Json(json!({
-        "threadId": thread,
-        "diffs": diffs,
-        "nativeOnlyMessages": native_only_messages,
-        "recalledSnapshots": recalled_snapshots,
-        "stickersByServerId": stickers_by_server_id,
-        "forwardsByServerId": forwards_by_server_id,
-        "hasMoreNative": has_more_native,
-        "oldestNativeCursor": oldest_native_cursor,
-    })))
+        Ok(Json(json!({
+            "threadId": thread,
+            "diffs": diffs,
+            "nativeOnlyMessages": native_only_messages,
+            "recalledSnapshots": recalled_snapshots,
+            "stickersByServerId": stickers_by_server_id,
+            "forwardsByServerId": forwards_by_server_id,
+            "hasMoreNative": has_more_native,
+            "oldestNativeCursor": oldest_native_cursor,
+        })))
+    })
+    .await
+    .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "worker_failed"))?
 }
 
 fn overlay_agent_snapshots(
@@ -1878,7 +1912,7 @@ mod wcdb_overlay_tests {
     }
 
     #[tokio::test]
-    async fn wcdb_configure_starts_watcher_and_returns_category_stats() {
+    async fn wcdb_configure_starts_watcher_without_reporting_the_previous_source() {
         let (tmp, _core, app) = fixture(true);
         // Neither status nor configure should need a conversation overlay first.
         let initial = get(&app, "/v1/accounts/one/wcdb-sync/status").await;
@@ -1920,9 +1954,13 @@ mod wcdb_overlay_tests {
                 .unwrap();
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["running"], true);
-        assert_eq!(body["categoryStats"]["total"], 2);
-        assert_eq!(body["categoryStats"]["direct"], 2);
-        assert_global_counts(&body);
+        assert_eq!(body["categoryStats"]["total"], 0);
+        assert_eq!(body["categoryStats"]["direct"], 0);
+        assert_eq!(body["matchedCount"], 0);
+        assert_eq!(body["nativeOnlyCount"], 0);
+        assert_eq!(body["agentOnlyCount"], 2);
+        assert_eq!(body["syncedMessages"], 0);
+        assert_eq!(body["agentTotalMessages"], 2);
         assert_eq!(body["nativeTotalMessages"], 0);
         assert_eq!(body["syncRate"], 0.0);
     }

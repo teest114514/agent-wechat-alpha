@@ -27,16 +27,46 @@ export const LEFTOVER_HUB_SETTINGS = {
   leftoverHub: true,
 };
 
+export const DESKTOP_PERFORMANCE = {
+  runtime: {
+    startup: { readyMs: 6340, hubMs: 2150 },
+    diskIo: {
+      desktop: { readBytes: 1 * 1024 * 1024, writtenBytes: 32 * 1024 * 1024 },
+      hub: { readBytes: 2 * 1024 * 1024, writtenBytes: 128 * 1024 * 1024 },
+      webkit: { readBytes: 4 * 1024 * 1024, writtenBytes: 256 * 1024 * 1024 },
+      total: { readBytes: 7 * 1024 * 1024, writtenBytes: 416 * 1024 * 1024 },
+      webkitOnline: true,
+    },
+  },
+  processes: [
+    { pid: 120, parentPid: 1, name: "agent-wechat", role: "desktop", cpuPercent: 6.4, residentBytes: 100 * 1024 * 1024 },
+    { pid: 121, parentPid: 120, name: "wx", role: "hub", cpuPercent: 14.6, residentBytes: 242 * 1024 * 1024 },
+    { pid: 128, parentPid: 121, name: "ffmpeg", role: "media", cpuPercent: 19.2, residentBytes: 18 * 1024 * 1024 },
+  ],
+  storage: {
+    categories: {
+      app: { allocatedBytes: 120 * 1024 * 1024, logicalBytes: 120 * 1024 * 1024, files: 51 },
+      profileDatabases: { allocatedBytes: 900 * 1024 * 1024, logicalBytes: 915 * 1024 * 1024, files: 22 },
+      historyMirror: { allocatedBytes: 96 * 1024 * 1024, logicalBytes: 96 * 1024 * 1024, files: 3 },
+      media: { allocatedBytes: 1150 * 1024 * 1024, logicalBytes: 1147 * 1024 * 1024, files: 4500 },
+      cache: { allocatedBytes: 30 * 1024 * 1024, logicalBytes: 28 * 1024 * 1024, files: 423 },
+    },
+    partial: false,
+    skippedEntries: 0,
+  },
+};
+
 /**
  * Makes the page look like the desktop app before it loads. `bootstrapError`, when
  * set, is how opening the selected hub fails; `settings` answers `desktop_settings`.
  * A synthetic `localSession` can provide an account list without forwarding desktop calls.
  */
-export async function desktopBridge(page, { bootstrapError = null, settings, localSession = null }) {
+export async function desktopBridge(page, { bootstrapError = null, settings, localSession = null, performance = null }) {
   await page.addInitScript(
-    ({ bootstrapError, settings, localSession }) => {
+    ({ bootstrapError, settings, localSession, performance }) => {
       let callbacks = 0;
       let openAttempts = 0;
+      let startupReady = false;
       const captured = new Set();
       const handlers = new Map();
       const requests = [];
@@ -59,6 +89,16 @@ export async function desktopBridge(page, { bootstrapError = null, settings, loc
             return { id: "local", endpoint: location.origin, local: true, status: localSession.status };
           }
           if (command === "desktop_settings") return settings;
+          if (command === "desktop_performance_mark_ready") {
+            startupReady = true;
+            return null;
+          }
+          if (command === "desktop_performance_runtime") return performance && {
+            ...performance.runtime,
+            startup: { ...performance.runtime.startup, readyMs: startupReady ? performance.runtime.startup.readyMs : null },
+          };
+          if (command === "desktop_performance_processes") return performance?.processes ?? null;
+          if (command === "desktop_performance_storage") return performance?.storage ?? null;
           if (command === "desktop_wechat_profiles" && localSession) {
             const base = "/Users/fixture/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/";
             return ["wxid_fixture_0001", "wxid_ready_0002", "wxid_error_0003"].map(name => base + name);
@@ -87,6 +127,24 @@ export async function desktopBridge(page, { bootstrapError = null, settings, loc
           if (command === "http_request" && localSession) {
             const { path, method } = args.request;
             requests.push([method, path]);
+            // Connected desktop scenes share the isolated simulator. Only test
+            // GETs are forwarded; the login-only fixtures below are unchanged.
+            if (localSession.proxy && method === "GET") {
+              if (path.includes("/events/stream"))
+                return { status: 200, headers: { "content-type": "text/event-stream" } };
+              if (!path.startsWith("/v1/")) throw new Error("Unexpected fixture URL");
+              const { token } = await (await fetch("/__dev/session")).json();
+              const response = await fetch(path, { headers: { Authorization: `Bearer ${token}` } });
+              const handler = handlers.get(args.channel.id);
+              const raw = new Uint8Array(await response.arrayBuffer());
+              let bytes = "";
+              for (let start = 0; start < raw.length; start += 4096)
+                bytes += String.fromCharCode(...raw.subarray(start, start + 4096));
+              handler({ index: 0, message: { type: "data", bytes: btoa(bytes) } });
+              handler({ index: 1, message: { type: "end" } });
+              handler({ index: 2, end: true });
+              return { status: response.status, headers: Object.fromEntries(response.headers) };
+            }
             const isList = method === "GET" && path.split("?")[0] === "/v1/accounts";
             const body = isList ? { items: localSession.accounts } : { code: "scene_not_implemented" };
             const handler = handlers.get(args.channel.id);
@@ -100,6 +158,6 @@ export async function desktopBridge(page, { bootstrapError = null, settings, loc
         },
       };
     },
-    { bootstrapError, settings, localSession },
+    { bootstrapError, settings, localSession, performance },
   );
 }

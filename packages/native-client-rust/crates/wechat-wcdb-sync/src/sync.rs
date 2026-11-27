@@ -714,13 +714,14 @@ fn sync_single_table(
     rowid_to_user: &BTreeMap<i64, String>,
     own_username: Option<&str>,
     prev_checkpoint: Option<&ShardCheckpoint>,
+    reconcile_history: bool,
     stamp: ShardStamp,
     now: &str,
     total_synced: &mut usize,
     on_mentions: &mut impl FnMut(Vec<SyncedMention>),
 ) -> Result<()> {
     let last_local_id = prev_checkpoint.map_or(0, |c| c.max_local_id);
-    let mut scan_cursor = last_local_id;
+    let mut scan_cursor = if reconcile_history { 0 } else { last_local_id };
     let mut pending_row = false;
     // Partial progress must not certify the table as unchanged if a later batch fails.
     let mut checkpoint = ShardStamp {
@@ -849,9 +850,9 @@ fn sync_single_table(
                     &mut mentions,
                 ) {
                     // Don't advance the durable cursor over a row awaiting a server ID.
-                    pending_row = true;
+                    pending_row |= local_id > last_local_id;
                 } else if !pending_row {
-                    checkpoint.max_local_id = local_id;
+                    checkpoint.max_local_id = checkpoint.max_local_id.max(local_id);
                 }
             }
         }
@@ -864,10 +865,10 @@ fn sync_single_table(
     }
 
     // Re-read already mirrored recent rows for in-place changes (such as recalls).
-    if last_local_id > 0 {
+    if last_local_id > 0 && !reconcile_history {
         let mut recent = db.prepare(&format!(
-            "SELECT {columns} FROM (SELECT {columns} FROM {table_sql}
-             ORDER BY local_id DESC LIMIT {RECENT_RESCAN_LIMIT}) WHERE local_id <= ?1"
+            "SELECT {columns} FROM {table_sql} WHERE local_id <= ?1
+             ORDER BY local_id DESC LIMIT {RECENT_RESCAN_LIMIT}"
         ))?;
         let mut seen = BTreeSet::new();
         if messages.len() as i64 + RECENT_RESCAN_LIMIT > MAX_ROWS_PER_TABLE_TICK {
@@ -1001,6 +1002,7 @@ pub(crate) fn sync_thread_batches(
                     &load_shard_names(&db)?,
                     own_username,
                     prev.as_ref(),
+                    false,
                     stamp,
                     &now,
                     &mut total_synced,
@@ -1063,6 +1065,7 @@ pub fn run_incremental_sync(
         native_data_dir,
         keys_file,
         own_username,
+        false,
         &mut |batch| mentions.extend(batch),
     )?;
     Ok((result, mentions))
@@ -1073,6 +1076,7 @@ pub(crate) fn run_incremental_batches(
     native_data_dir: &Path,
     keys_file: &Path,
     own_username: Option<&str>,
+    reconcile_history: bool,
     on_mentions: &mut impl FnMut(Vec<SyncedMention>),
 ) -> Result<WcdbSyncRunResult> {
     let mut result = WcdbSyncRunResult {
@@ -1087,13 +1091,15 @@ pub(crate) fn run_incremental_batches(
     let mut changed = Vec::new();
     for (rel, path) in list_message_shards(native_data_dir) {
         let stamp = ShardStamp::read(&path);
-        if sync_store.shard_file_unchanged(
-            &rel,
-            stamp.file.0,
-            stamp.file.1,
-            stamp.wal.0,
-            stamp.wal.1,
-        )? {
+        if !reconcile_history
+            && sync_store.shard_file_unchanged(
+                &rel,
+                stamp.file.0,
+                stamp.file.1,
+                stamp.wal.0,
+                stamp.wal.1,
+            )?
+        {
             result.shards_skipped_unchanged += 1;
         } else {
             changed.push((rel, path, stamp));
@@ -1144,7 +1150,7 @@ pub(crate) fn run_incremental_batches(
             });
             for table in tables {
                 let prev = checkpoints.get(&table);
-                if prev.is_some_and(|ck| stamp.matches(ck)) {
+                if !reconcile_history && prev.is_some_and(|ck| stamp.matches(ck)) {
                     continue;
                 }
                 let thread_id = peer_for(&table).unwrap_or(&table);
@@ -1158,6 +1164,7 @@ pub(crate) fn run_incremental_batches(
                     &names,
                     own_username,
                     prev,
+                    reconcile_history,
                     stamp,
                     &now,
                     &mut table_synced,
@@ -1174,7 +1181,7 @@ pub(crate) fn run_incremental_batches(
             Ok(())
         };
         match scan_shard() {
-            Err(err) if shard_busy(&err) => continue,
+            Err(err) if !reconcile_history && shard_busy(&err) => continue,
             outcome => outcome?,
         }
     }
@@ -1750,6 +1757,114 @@ mod tests {
         );
         assert!(result.changed_thread_ids.is_empty());
         assert!(!result.changed_thread_ids_truncated);
+    }
+
+    #[test]
+    fn wcdb_incremental_only_writes_changed_rows_and_manual_sync_rechecks_old_edits() {
+        let (tmp, shard, keys, mirror, table) = fixture(100);
+        let source = Connection::open(shard).unwrap();
+        for number in 1..100 {
+            let peer = format!("peer{number}");
+            let other = format!("Msg_{:032x}", md5_hex(peer.as_bytes()));
+            source
+                .execute("INSERT INTO Name2Id VALUES (?)", [peer])
+                .unwrap();
+            source
+                .execute_batch(&format!(
+                    "CREATE TABLE {other} (local_id INTEGER PRIMARY KEY, server_id INTEGER,
+                 local_type INTEGER, real_sender_id INTEGER, create_time INTEGER,
+                 message_content TEXT, source TEXT);
+                 INSERT INTO {other} SELECT local_id, server_id + 1000 * {number},
+                 local_type, real_sender_id, create_time, message_content, source FROM {table};"
+                ))
+                .unwrap();
+        }
+        let (initial, _) = run_incremental_sync(&mirror, tmp.path(), &keys, None).unwrap();
+        assert_eq!(initial.messages_synced, 10_000);
+        let index = mirror.server_id_index().unwrap();
+        source
+            .execute(
+                &format!("UPDATE {table} SET message_content = 'corrected' WHERE local_id = 1"),
+                [],
+            )
+            .unwrap();
+        let (incremental, _) = run_incremental_sync(&mirror, tmp.path(), &keys, None).unwrap();
+        assert_eq!(incremental.shards_scanned, 1);
+        assert_eq!(incremental.messages_synced, 0);
+        assert!(incremental.changed_thread_ids.is_empty());
+        let reconciled =
+            run_incremental_batches(&mirror, tmp.path(), &keys, None, true, &mut |_| {}).unwrap();
+        assert_eq!(reconciled.messages_synced, 1);
+        assert_eq!(reconciled.changed_thread_ids, ["peer"]);
+        assert!(mirror
+            .native_messages_for_thread("peer", 100)
+            .unwrap()
+            .iter()
+            .any(|m| m.local_id == 1 && m.body.as_deref() == Some("corrected")));
+        assert!(Arc::ptr_eq(&index, &mirror.server_id_index().unwrap()));
+        source
+            .execute(
+                &format!("INSERT INTO {table} VALUES(101, 10101, 1, 1, 101, 'new', NULL)"),
+                [],
+            )
+            .unwrap();
+        let (incremental, _) = run_incremental_sync(&mirror, tmp.path(), &keys, None).unwrap();
+        assert_eq!(incremental.messages_synced, 1);
+        assert_eq!(incremental.changed_thread_ids, ["peer"]);
+    }
+
+    #[test]
+    fn wcdb_source_switch_resets_only_the_derived_mirror_and_restarts_from_first_row() {
+        let (a, a_shard, a_keys, mirror, table) = fixture(100);
+        let (b, b_shard, b_keys, _, _) = fixture(100);
+        let config = |dir: &Path, keys: &Path| crate::WcdbSyncConfig {
+            enabled: false,
+            native_data_dir: dir.display().to_string(),
+            keys_file: keys.display().to_string(),
+            poll_interval_ms: 1000,
+        };
+        let config_a = config(a.path(), &a_keys);
+        mirror.save_config(&config_a).unwrap();
+        run_incremental_sync(&mirror, a.path(), &a_keys, None).unwrap();
+        let generation = mirror.source_generation().unwrap();
+        let native = mirror.native_messages_for_thread("peer", 2).unwrap();
+        let diffs = compute_thread_diffs_in_memory("peer", &native, &[]);
+        assert!(mirror.upsert_diffs_for_source(&diffs, &generation).unwrap());
+
+        let mut config_a_alias = config_a;
+        config_a_alias.native_data_dir = a.path().join(".").display().to_string();
+        config_a_alias.poll_interval_ms = 2000;
+        mirror.save_config(&config_a_alias).unwrap();
+        assert_eq!(mirror.source_generation().unwrap(), generation);
+        assert_eq!(mirror.status(false).unwrap().synced_messages, 100);
+
+        let source = Connection::open(&b_shard).unwrap();
+        source
+            .execute(
+                &format!("UPDATE {table} SET server_id = server_id + 10000, message_content = 'B'"),
+                [],
+            )
+            .unwrap();
+        mirror.save_config(&config(b.path(), &b_keys)).unwrap();
+        assert_eq!(mirror.status(false).unwrap().synced_messages, 0);
+        assert_eq!(mirror.status(false).unwrap().native_only_count, 0);
+        assert!(!mirror.upsert_diffs_for_source(&diffs, &generation).unwrap());
+        let (result, _) = run_incremental_sync(&mirror, b.path(), &b_keys, None).unwrap();
+        assert_eq!(result.messages_synced, 100);
+        let mirrored = mirror.native_messages_for_thread("peer", 500).unwrap();
+        assert_eq!(mirrored.len(), 100);
+        assert!(mirrored.iter().all(|m| m.body.as_deref() == Some("B")));
+        assert_eq!(
+            Connection::open(a_shard)
+                .unwrap()
+                .query_row(
+                    &format!("SELECT count(*) FROM {table} WHERE message_content != 'B'"),
+                    [],
+                    |row| row.get::<_, i64>(0)
+                )
+                .unwrap(),
+            100
+        );
     }
 
     #[test]

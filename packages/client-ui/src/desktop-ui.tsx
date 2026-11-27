@@ -9,6 +9,7 @@ import {
 } from "./desktop.ts";
 import type { Connection } from "./connection.ts";
 import { richText, t } from "./i18n.ts";
+import { PerformanceMonitor } from "./performance-monitor.tsx";
 import {
   Icon,
   Notice,
@@ -385,6 +386,7 @@ export function DesktopPreferences({
     : settings?.active;
   return (
     <div className="desktop-preferences">
+      <PerformanceMonitor />
       <div className="setting">
         <span>
           {t("desktopUi.messageNotifications")}

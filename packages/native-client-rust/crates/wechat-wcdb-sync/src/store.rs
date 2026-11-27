@@ -4,7 +4,7 @@
 //! This database is completely separate from both the native macOS WeChat WCDB
 //! files (which are only ever opened read-only) and `agent-wechat`'s own profile.
 use anyhow::{bail, Result};
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -333,6 +333,27 @@ CREATE INDEX IF NOT EXISTS message_diffs_thread_kind
     ON message_diffs(thread_id, diff_kind);
 "#;
 
+const MIRROR_STATE_SQL: &str = r#"
+CREATE TABLE wcdb_mirror_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    identity TEXT NOT NULL,
+    source_generation INTEGER NOT NULL DEFAULT 0,
+    index_revision INTEGER NOT NULL DEFAULT 0
+);
+INSERT INTO wcdb_mirror_state(id, identity) VALUES (1, lower(hex(randomblob(16))));
+
+CREATE TRIGGER wcdb_id_revision_insert AFTER INSERT ON native_messages BEGIN
+    UPDATE wcdb_mirror_state SET index_revision = index_revision + 1 WHERE id = 1;
+END;
+CREATE TRIGGER wcdb_id_revision_delete AFTER DELETE ON native_messages BEGIN
+    UPDATE wcdb_mirror_state SET index_revision = index_revision + 1 WHERE id = 1;
+END;
+CREATE TRIGGER wcdb_id_revision_update AFTER UPDATE OF table_name, server_id ON native_messages
+WHEN old.table_name IS NOT new.table_name OR old.server_id IS NOT new.server_id BEGIN
+    UPDATE wcdb_mirror_state SET index_revision = index_revision + 1 WHERE id = 1;
+END;
+"#;
+
 impl WcdbSyncStore {
     fn account_path(store_root: &Path, account_id: &str) -> PathBuf {
         store_root
@@ -395,6 +416,26 @@ impl WcdbSyncStore {
                      PRAGMA user_version = 8;",
                 )?;
             }
+            if user_version < 9 {
+                let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                // Re-read inside the write transaction if another process migrated it.
+                let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+                if version < 9 {
+                    tx.execute_batch(MIRROR_STATE_SQL)?;
+                    tx.execute_batch(
+                        "DROP TRIGGER native_messages_fts_au;
+                         CREATE TRIGGER native_messages_fts_au AFTER UPDATE OF body, sender_id ON native_messages
+                         WHEN old.body IS NOT new.body OR old.sender_id IS NOT new.sender_id BEGIN
+                             INSERT INTO native_messages_fts(native_messages_fts, rowid, body, sender_id)
+                             VALUES ('delete', old.rowid, COALESCE(old.body, ''), COALESCE(old.sender_id, ''));
+                             INSERT INTO native_messages_fts(rowid, body, sender_id)
+                             VALUES (new.rowid, COALESCE(new.body, ''), COALESCE(new.sender_id, ''));
+                         END;
+                         PRAGMA user_version = 9;",
+                    )?;
+                }
+                tx.commit()?;
+            }
             Ok(())
         })?;
         initialized.insert(store.path.clone());
@@ -420,7 +461,30 @@ impl WcdbSyncStore {
         }
         let interval = config.poll_interval_ms.clamp(250, 60_000) as i64;
         self.with_conn(|db| {
-            db.execute(
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let previous = Self::query_config(&tx)?;
+            let source_changed = previous.as_ref().is_some_and(|old| {
+                old.native_data_dir != config.native_data_dir
+                    && !std::fs::canonicalize(&old.native_data_dir)
+                        .ok()
+                        .zip(std::fs::canonicalize(&config.native_data_dir).ok())
+                        .is_some_and(|(old, new)| old == new)
+            });
+            if source_changed {
+                // These are derived rows only. Never write to either source or the
+                // standalone profile. Change the config and mirror as one snapshot.
+                tx.execute_batch(
+                    "DELETE FROM message_diffs;
+                     DELETE FROM sync_checkpoints;
+                     DELETE FROM native_messages;
+                     UPDATE wcdb_mirror_state SET source_generation = source_generation + 1 WHERE id = 1;
+                     UPDATE sync_config SET last_sync_at = NULL, last_error = NULL WHERE id = 1;",
+                )?;
+            } else if previous.as_ref().is_some_and(|old| old.keys_file != config.keys_file) {
+                // Retry previously unreadable shards without discarding the same source's history.
+                tx.execute("DELETE FROM sync_checkpoints WHERE table_name = '__shard__'", [])?;
+            }
+            tx.execute(
                 "INSERT INTO sync_config(id, enabled, native_data_dir, keys_file, poll_interval_ms) \
                  VALUES(1, ?1, ?2, ?3, ?4) \
                  ON CONFLICT(id) DO UPDATE SET \
@@ -435,6 +499,7 @@ impl WcdbSyncStore {
                     interval
                 ],
             )?;
+            tx.commit()?;
             Ok(())
         })
     }
@@ -550,10 +615,9 @@ impl WcdbSyncStore {
         })
     }
 
-    /// Server-backed message IDs by lowercase table name, cached by path, row count,
-    /// maximum row ID and maximum sync timestamp.
+    /// Server-backed message IDs by lowercase table name, cached by database identity and index revision.
     pub fn server_id_index(&self) -> Result<Arc<ServerIdIndex>> {
-        type Fingerprint = (i64, i64, String);
+        type Fingerprint = (String, i64);
         type IndexCache = BTreeMap<PathBuf, (Fingerprint, Arc<ServerIdIndex>)>;
         static INDEXES: OnceLock<Mutex<IndexCache>> = OnceLock::new();
 
@@ -561,21 +625,20 @@ impl WcdbSyncStore {
             // Keep the fingerprint and any rebuilt index on the same SQLite snapshot.
             let tx = db.transaction()?;
             let fingerprint: Fingerprint = tx.query_row(
-                "SELECT count(*), COALESCE(max(rowid), 0), COALESCE(max(synced_at), '') FROM native_messages",
+                "SELECT identity, index_revision FROM wcdb_mirror_state WHERE id = 1",
                 [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
-            let mut indexes = INDEXES
-                .get_or_init(Default::default)
-                .lock()
-                .map_err(|_| anyhow::anyhow!("WCDB server ID index lock poisoned"))?;
-            if let Some((cached_fingerprint, index)) = indexes.get(&self.path) {
+            let indexes = INDEXES.get_or_init(Default::default);
+            let lock = || indexes.lock().unwrap_or_else(|err| err.into_inner());
+            if let Some((cached_fingerprint, index)) = lock().get(&self.path) {
                 if *cached_fingerprint == fingerprint {
                     return Ok(Arc::clone(index));
                 }
             }
 
-            let mut stmt = tx.prepare("SELECT lower(table_name), server_id FROM native_messages")?;
+            let mut stmt =
+                tx.prepare("SELECT lower(table_name), server_id FROM native_messages")?;
             let rows = stmt.query_map([], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })?;
@@ -590,6 +653,15 @@ impl WcdbSyncStore {
             }
 
             let index = Arc::new(index);
+            let mut indexes = lock();
+            if let Some((cached, result)) = indexes.get(&self.path) {
+                if *cached == fingerprint {
+                    return Ok(result.clone());
+                }
+                if cached.0 == fingerprint.0 && cached.1 > fingerprint.1 {
+                    return Ok(index);
+                }
+            }
             if indexes.len() >= 64 && !indexes.contains_key(&self.path) {
                 indexes.pop_first();
             }
@@ -830,13 +902,26 @@ impl WcdbSyncStore {
                      ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13) \
                      ON CONFLICT(thread_id, server_id) DO UPDATE SET \
                         local_id=excluded.local_id, \
+                        db_shard=excluded.db_shard, \
+                        table_name=excluded.table_name, \
+                        created_at=excluded.created_at, \
                         sender_id=COALESCE(excluded.sender_id, native_messages.sender_id), \
                         message_type=excluded.message_type, \
                         app_message_type=excluded.app_message_type, \
                         body=excluded.body, \
                         media_meta=COALESCE(excluded.media_meta, native_messages.media_meta), \
                         is_recalled=excluded.is_recalled, \
-                        synced_at=excluded.synced_at",
+                        synced_at=excluded.synced_at \
+                     WHERE native_messages.local_id IS NOT excluded.local_id \
+                        OR native_messages.db_shard IS NOT excluded.db_shard \
+                        OR native_messages.table_name IS NOT excluded.table_name \
+                        OR native_messages.created_at IS NOT excluded.created_at \
+                        OR native_messages.sender_id IS NOT COALESCE(excluded.sender_id, native_messages.sender_id) \
+                        OR native_messages.message_type IS NOT excluded.message_type \
+                        OR native_messages.app_message_type IS NOT excluded.app_message_type \
+                        OR native_messages.body IS NOT excluded.body \
+                        OR native_messages.media_meta IS NOT COALESCE(excluded.media_meta, native_messages.media_meta) \
+                        OR native_messages.is_recalled IS NOT excluded.is_recalled",
                 )?;
                 for msg in messages {
                     let sticker = msg.sticker.clone().or_else(|| {
@@ -866,7 +951,7 @@ impl WcdbSyncStore {
                     } else {
                         None
                     };
-                    stmt.execute(params![
+                    upserted += stmt.execute(params![
                         msg.thread_id,
                         msg.server_id,
                         msg.local_id,
@@ -881,7 +966,6 @@ impl WcdbSyncStore {
                         msg.created_at,
                         msg.synced_at,
                     ])?;
-                    upserted += 1;
                 }
             }
             if !checkpoints.is_empty() {
@@ -927,11 +1011,46 @@ impl WcdbSyncStore {
     }
 
     pub fn upsert_diffs(&self, diffs: &[MessageSyncDiff]) -> Result<()> {
-        if diffs.is_empty() {
-            return Ok(());
+        self.write_diffs(diffs, None).map(|_| ())
+    }
+
+    /// Identify the currently selected source snapshot for a multi-stage read.
+    pub fn source_generation(&self) -> Result<(String, i64)> {
+        self.with_conn(|db| Ok(Self::query_source_generation(db)?))
+    }
+
+    fn query_source_generation(db: &Connection) -> rusqlite::Result<(String, i64)> {
+        db.query_row(
+            "SELECT identity, source_generation FROM wcdb_mirror_state WHERE id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+    }
+
+    /// Persist overlay results only if the source has not changed since reading.
+    pub fn upsert_diffs_for_source(
+        &self,
+        diffs: &[MessageSyncDiff],
+        source: &(String, i64),
+    ) -> Result<bool> {
+        self.write_diffs(diffs, Some(source))
+    }
+
+    fn write_diffs(
+        &self,
+        diffs: &[MessageSyncDiff],
+        source: Option<&(String, i64)>,
+    ) -> Result<bool> {
+        if source.is_none() && diffs.is_empty() {
+            return Ok(true);
         }
         self.with_conn(|db| {
-            let tx = db.transaction()?;
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if let Some(source) = source {
+                if Self::query_source_generation(&tx)? != *source {
+                    return Ok(false);
+                }
+            }
             {
                 let mut stmt = tx.prepare_cached(
                     "INSERT INTO message_diffs(\
@@ -962,7 +1081,7 @@ impl WcdbSyncStore {
                 }
             }
             tx.commit()?;
-            Ok(())
+            Ok(true)
         })
     }
 
@@ -1360,7 +1479,7 @@ mod tests {
         assert_eq!(schema(&reopened), (6, 0));
         std::fs::remove_file(store.path()).unwrap();
         let recreated = WcdbSyncStore::open_for_account(tmp.path(), "one").unwrap();
-        assert_eq!(schema(&recreated), (8, 1));
+        assert_eq!(schema(&recreated), (9, 1));
     }
 
     #[test]
@@ -1419,8 +1538,9 @@ mod tests {
         let store = WcdbSyncStore::open_for_account(tmp.path(), "legacy").unwrap();
         store
             .with_conn(|db| {
-                let version = db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?;
-                assert_eq!(version, 8);
+                let version =
+                    db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?;
+                assert_eq!(version, 9);
                 Ok(())
             })
             .unwrap();

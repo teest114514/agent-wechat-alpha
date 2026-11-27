@@ -10,6 +10,8 @@ mod i18n;
 mod macos_notifications;
 mod notification_sound;
 mod notifications;
+mod performance;
+mod preview_http;
 mod screenshot;
 mod transport;
 mod wechat_capture;
@@ -60,6 +62,8 @@ pub struct Desktop {
     /// Process ID of this device's hub while it runs or starts, else 0. It is
     /// read without the `inner` lock when the app ends.
     hub_pid: AtomicU32,
+    performance: performance::PerformanceRuntime,
+    media_previews: tokio::sync::OnceCell<preview_http::Proxy>,
     notifications: notifications::Notifications,
     calls: calls::CallManager,
     screenshot: screenshot::ScreenshotController,
@@ -128,6 +132,7 @@ impl Desktop {
             self.hub_pid.store(0, Ordering::Release);
         }
         if inner.hub.is_none() {
+            let beginning = std::time::Instant::now();
             let started = hub::start(
                 &inner.config,
                 &self.data,
@@ -138,6 +143,9 @@ impl Desktop {
             .await;
             match started {
                 Ok(owned) => {
+                    self.performance.note_hub_started(beginning.elapsed());
+                    #[cfg(target_os = "macos")]
+                    self.performance.sample(&self.hub_pid);
                     inner.hub = Some(owned);
                     inner.local_error = None;
                 }
@@ -200,6 +208,7 @@ impl Desktop {
             connection,
             key,
         });
+        self.revoke_media_previews();
         inner.active = Some(active.clone());
         Ok(active)
     }
@@ -216,12 +225,20 @@ impl Desktop {
     }
     /// Stops this device's hub if it runs. Callers cancel open requests first.
     async fn stop_local(&self, inner: &mut Inner) -> Result<()> {
+        self.revoke_media_previews();
         if let Some(owned) = inner.hub.as_mut() {
+            #[cfg(target_os = "macos")]
+            self.performance.sample(&self.hub_pid);
             hub::stop(owned).await?;
         }
         inner.hub = None;
         self.hub_pid.store(0, Ordering::Release);
         Ok(())
+    }
+    fn revoke_media_previews(&self) {
+        if let Some(proxy) = self.media_previews.get() {
+            proxy.revoke_all();
+        }
     }
     /// Stops this device's hub once nothing needs it, such as after switching
     /// to another hub. A hub that refuses to stop stays owned and stops at Quit.
@@ -246,6 +263,7 @@ impl Desktop {
     /// is gone; this only starts that sooner, so a quick relaunch finds the
     /// local port free. It never blocks longer than [`EXIT_WAIT`].
     fn stop_hub_now(&self) {
+        self.revoke_media_previews();
         let pid = self.hub_pid.swap(0, Ordering::AcqRel);
         if pid == 0 {
             return;
@@ -329,6 +347,7 @@ impl Desktop {
         inner.config.connections.push(connection);
         inner.config.active = Some(id.into());
         inner.config.save(&self.config_file)?;
+        self.revoke_media_previews();
         inner.active = Some(active);
         drop(inner);
         if switching_hub {
@@ -454,6 +473,108 @@ async fn desktop_remote(
     .await;
     result.map_err(|error: anyhow::Error| error.to_string())
 }
+#[derive(serde::Serialize)]
+struct PreviewLease {
+    ticket: String,
+    url: String,
+}
+
+#[tauri::command]
+async fn desktop_media_preview_open(
+    window: tauri::WebviewWindow,
+    state: State<'_, Desktop>,
+    connection_id: String,
+    account_id: String,
+    asset_id: String,
+    content_type: String,
+    byte_length: u64,
+    sha256: String,
+) -> Result<Option<PreviewLease>, String> {
+    if !cfg!(target_os = "macos") || window.label() != "main" {
+        return Ok(None);
+    }
+    Ok(open_media_preview(
+        &state, connection_id, account_id, asset_id, content_type, byte_length, sha256,
+    )
+    .await)
+}
+
+async fn open_media_preview(
+    state: &Desktop,
+    connection_id: String,
+    account_id: String,
+    asset_id: String,
+    content_type: String,
+    byte_length: u64,
+    sha256: String,
+) -> Option<PreviewLease> {
+    if sha256.len() != 64
+        || !sha256
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return None;
+    }
+    let active = state
+        .inner
+        .lock()
+        .await
+        .active
+        .as_ref()
+        .filter(|a| a.connection.id == connection_id && a.connection.local)
+        .cloned()?;
+    let target = preview_http::Target {
+        client: active.http.clone(),
+        key: active.key.clone(),
+        url: preview_http::Target::path(
+            crate::config::endpoint(&active.connection.endpoint).ok()?,
+            &account_id,
+            &asset_id,
+        )?,
+        content_type,
+        length: byte_length,
+        etag: format!("\"{sha256}\""),
+    };
+    // Opening a chat can request many images; keep simultaneous native
+    // integrity probes bounded rather than flooding the Hub's readers.
+    static PROBES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+    let permit = tokio::time::timeout(std::time::Duration::from_secs(2), PROBES.acquire())
+        .await
+        .ok()?
+        .ok()?;
+    let verified = target.probe().await;
+    drop(permit);
+    if !verified {
+        return None;
+    }
+    let server = state
+        .media_previews
+        .get_or_try_init(preview_http::Proxy::start)
+        .await
+        .ok()?;
+    let inner = state.inner.lock().await;
+    if !inner
+        .active
+        .as_ref()
+        .is_some_and(|now| Arc::ptr_eq(now, &active))
+        || state.quit.load(std::sync::atomic::Ordering::Acquire) != 0
+    {
+        return None;
+    }
+    let (ticket, url) = server.issue(target)?;
+    Some(PreviewLease {
+        ticket: ticket.to_string(),
+        url,
+    })
+}
+
+#[tauri::command]
+fn desktop_media_preview_close(state: State<'_, Desktop>, ticket: String) {
+    if let (Some(server), Ok(id)) = (state.media_previews.get(), uuid::Uuid::parse_str(&ticket)) {
+        server.revoke(id);
+    }
+}
+
 #[tauri::command]
 async fn desktop_select(state: State<'_, Desktop>, id: String) -> Result<Session, String> {
     state.activate(&id).await.map_err(|error| error.to_string())
@@ -895,6 +1016,7 @@ fn show_main_window(app: &tauri::AppHandle) {
     }
 }
 fn main() {
+    let startup_began = std::time::Instant::now();
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
             show_main_window(app);
@@ -904,7 +1026,7 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_autostart::Builder::new().build())
-        .setup(|app| {
+        .setup(move |app| {
             let config_file = app.path().app_config_dir()?.join("settings/desktop.json");
             let config = Config::load(&config_file)?;
             let screenshot_enabled = config.screenshot_shortcut_enabled;
@@ -932,10 +1054,14 @@ fn main() {
                 uploads: Mutex::new(HashMap::new()),
                 quit: AtomicU8::new(0),
                 hub_pid: AtomicU32::new(0),
+                performance: performance::PerformanceRuntime::new(startup_began),
+                media_previews: tokio::sync::OnceCell::new(),
                 notifications: notifications::Notifications::default(),
                 calls: calls::CallManager::default(),
                 screenshot: screenshot::ScreenshotController::default(),
             });
+            #[cfg(target_os = "macos")]
+            performance::start_sampling(app.handle().clone());
             screenshot::sync_hotkey(app.handle(), screenshot_enabled);
             notifications::start(app.handle().clone())?;
             let show = tauri::menu::MenuItem::with_id(
@@ -1016,6 +1142,12 @@ fn main() {
             desktop_remote,
             desktop_select,
             desktop_settings,
+            performance::desktop_performance_processes,
+            performance::desktop_performance_storage,
+            performance::desktop_performance_mark_ready,
+            performance::desktop_performance_runtime,
+            desktop_media_preview_open,
+            desktop_media_preview_close,
             desktop_screenshot_settings,
             desktop_capture_screenshot,
             desktop_language,
@@ -1104,6 +1236,8 @@ mod tests {
             requests: Arc::new(Mutex::new(HashMap::new())),
             quit: AtomicU8::new(0),
             hub_pid: AtomicU32::new(0),
+            performance: performance::PerformanceRuntime::default(),
+            media_previews: tokio::sync::OnceCell::new(),
             notifications: notifications::Notifications::default(),
             calls: calls::CallManager::default(),
             screenshot: screenshot::ScreenshotController::default(),
@@ -1213,6 +1347,8 @@ mod tests {
                 requests: Arc::new(Mutex::new(HashMap::new())),
                 quit: AtomicU8::new(quit),
                 hub_pid: AtomicU32::new(0),
+                performance: performance::PerformanceRuntime::default(),
+                media_previews: tokio::sync::OnceCell::new(),
                 notifications: notifications::Notifications::default(),
                 calls: calls::CallManager::default(),
                 screenshot: screenshot::ScreenshotController::default(),
@@ -1274,6 +1410,8 @@ mod tests {
             requests: Arc::new(Mutex::new(HashMap::new())),
             quit: AtomicU8::new(0),
             hub_pid: AtomicU32::new(0),
+            performance: performance::PerformanceRuntime::default(),
+            media_previews: tokio::sync::OnceCell::new(),
             notifications: notifications::Notifications::default(),
             calls: calls::CallManager::default(),
             screenshot: screenshot::ScreenshotController::default(),
