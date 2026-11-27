@@ -178,6 +178,28 @@ fn write_image_key(
 /// Select a format 2 thumbnail for a read-only key check. Sample the latest
 /// thumbnails within a bounded walk, without following links or opening other file types.
 pub(crate) fn find_v4_image_template(data_dir: &Path) -> Option<Vec<u8>> {
+    find_v4_image_template_matching(data_dir, |_| true)
+}
+
+/// Check recent samples from this profile, keeping only one sample in memory.
+pub(crate) fn inspect_v4_image_samples(
+    data_dir: &Path,
+    img_key: &str,
+    xor_key: Option<u8>,
+) -> (bool, bool) {
+    let mut found = false;
+    let verified = find_v4_image_template_matching(data_dir, |data| {
+        found = true;
+        crate::media::image_template_verifies(data, img_key, xor_key)
+    })
+    .is_some();
+    (found, verified)
+}
+
+fn find_v4_image_template_matching(
+    data_dir: &Path,
+    mut accepts: impl FnMut(&[u8]) -> bool,
+) -> Option<Vec<u8>> {
     let mut pending = vec![data_dir.to_path_buf()];
     let mut recent = BinaryHeap::new();
     let mut budget = MAX_DIRECTORY_ENTRIES;
@@ -236,6 +258,7 @@ pub(crate) fn find_v4_image_template(data_dir: &Path) -> Option<Vec<u8>> {
             .is_ok()
             && data.len() as u64 <= MAX_TEMPLATE_BYTES
             && crate::media::v4_payload_lengths(&data).is_ok()
+            && accepts(&data)
         {
             return Some(data);
         }
@@ -289,6 +312,52 @@ mod tests {
         fs::rename(&file, &moved).unwrap();
         symlink(&moved, &file).unwrap();
         assert!(load_saved_image_key(root, "one").is_none());
+    }
+
+    #[test]
+    fn verifies_any_matching_recent_sample_without_accepting_wrong_keys() {
+        fn sample(key: &[u8; 16]) -> Vec<u8> {
+            let jpeg = b"\xff\xd8\xffsynthetic-image\xff\xd9";
+            let encrypted =
+                openssl::symm::encrypt(openssl::symm::Cipher::aes_128_ecb(), key, None, jpeg)
+                    .unwrap();
+            let mut data = crate::media::V4_FORMAT2_HEADER.to_vec();
+            data.extend_from_slice(&(jpeg.len() as u32).to_le_bytes());
+            data.extend_from_slice(&0u32.to_le_bytes());
+            data.push(0);
+            data.extend(encrypted);
+            data
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        assert_eq!(
+            inspect_v4_image_samples(root, "0123456789ABCDEF", None),
+            (false, false)
+        );
+        let newest = root.join("new_t.dat");
+        fs::write(&newest, sample(b"FEDCBA9876543210")).unwrap();
+        fs::File::open(&newest)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(200))
+            .unwrap();
+        assert_eq!(
+            inspect_v4_image_samples(root, "0123456789ABCDEF", None),
+            (true, false)
+        );
+        let older = root.join("old_t.dat");
+        fs::write(&older, sample(b"0123456789ABCDEF")).unwrap();
+        fs::File::open(&older)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(100))
+            .unwrap();
+        assert_eq!(
+            inspect_v4_image_samples(root, "0123456789ABCDEF", None),
+            (true, true)
+        );
+        assert_eq!(
+            inspect_v4_image_samples(root, "xxxxxxxxxxxxxxxx", None),
+            (true, false)
+        );
     }
 
     #[test]

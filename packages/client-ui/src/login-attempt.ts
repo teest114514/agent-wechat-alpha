@@ -47,6 +47,10 @@ export class LoginAttempt {
     this.account = account;
     this.storage = storage;
   }
+  /** Whether a sign-in submission must be resumed rather than preceded by setup. */
+  hasPending(): boolean {
+    return Boolean(this.storage.read()?.key);
+  }
   /**
    * The saved attempt, when it is still running or has just succeeded. Submits
    * nothing, so a screen can pick up an attempt the user already started

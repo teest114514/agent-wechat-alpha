@@ -6,30 +6,39 @@ English | [简体中文](README.zh-CN.md)
 
 > 每次功能、架构或上游同步变动均按日期时间倒序置顶记录，方便快速掌握对 **macOS 桌面端（Tauri）**、**前端 UI**、**本地原生 Rust 后端（`wx`）** 等各层的影响范围与构建要求。
 
-### 2026-11-27 17:01 — 本地数据库/图片密钥就绪检测、独立图片密钥保存验真与 macOS 引导状态面板
+### 2026-11-27 18:55 — 登录前本机聊天记录与密钥准备流、账号选择卡实时密钥状态与 macOS 桌面发布
 
 #### 架构分层影响范围
 
 | 架构层 | 影响程度 | 平台相关性 | 核心变化概要 |
 | --- | --- | --- | --- |
-| **原生 Rust 后端 — WCDB 密钥与媒体层（`wechat-wcdb-sync`）** | **高** | 主要面向 macOS 本机微信 4.x | 新增账号级独立图片密钥存储（`0600` `wcdb_image_key.json`）、只读逐库首屏覆盖率检测与 V4 Format 2 缩略图样本验真；解码优先使用本账号图片密钥并自动失效缓存 |
-| **原生 Rust 后端 — HTTP API 与接口契约（`wechat-api`、`interfaces/http/`、`docs/`）** | **中** | 跨平台守护进程 | 新增 `GET /v1/accounts/{a}/wcdb-sync/keys/status`（只读元数据，不回显密钥）与 `PUT /v1/accounts/{a}/wcdb-sync/keys/image`（仅 `admin` 权限，保存并即时验真），同步更新 OpenAPI / 路由表 / API 文档 |
-| **共享 SDK 与前端 UI 层（`packages/shared/`、`packages/client-ui/`）** | **高** | macOS 桌面 WebView + Web 端 | 新增 `getWcdbKeyReadiness` / `saveWcdbImageKey` 客户端方法；在 WCDB 面板落地四步实时引导清单、数据库/图片密钥双状态卡片、掩码式本地图片密钥保存与实时状态刷新 |
-| **macOS 桌面客户端（Tauri Sidecar：`packages/desktop/src-tauri/`）** | **低-中** | macOS ARM64 | 已重编并同步最新 ARM64 Release 版 `wx 3.2.1` sidecar（无需新增 Tauri 原生 IPC 命令） |
+| **macOS 桌面客户端（Tauri 外壳：`packages/desktop/src-tauri/`）** | **高** | **macOS 强相关** | 新增登录前官方微信启动/引导/密钥准备与本地独立槽位管理（`wechat_capture.rs`、`wechat_key_capture.py`），补充 `main.rs` 命令桥接并同步最新 ARM64 `wx 3.2.1` sidecar |
+| **前端 UI 层（`packages/client-ui/`、`interfaces/ui/scenes.txt`）** | **高** | macOS 桌面 WebView + Web 端 | 新增登录前历史与密钥准备引导页（`wechat-preparation.tsx`）、账号选择页卡片级数据库覆盖率与图片密钥实时状态（`account-key-status.tsx`、`account-key-readiness.ts`）、待验真自动轮询与新 UI 场景 |
+| **原生 Rust 后端 — WCDB 密钥与验真层（`wechat-wcdb-sync`）** | **中** | macOS 本机微信 4.x | 增强 `image_key.rs`、`keys.rs`、`readiness.rs` 的多槽位校验、独立账号绑定与样本验真能力 |
 | **OpenClaw 扩展 / npm CLI / 容器部署** | **无** | — | `packages/openclaw-extension`、`packages/cli`、`deploy/native` 均未改动 |
 
 #### 各层具体改动与影响拆解
 
-- **本地原生 Rust 后端（`packages/native-client-rust/crates/wechat-wcdb-sync/`、`wechat-api/`）**
-  - **独立图片密钥存储与样本文验**（`src/image_key.rs`、`src/media.rs`）：新增 `accounts/<id>/agent/wcdb_image_key.json`（原子写入 + `0600` 权限校验 + 拒绝符号链接），V4 Format 2 图片解码优先读取本账号独立图片密钥、其次兼容 `~/.chatlog/chatlog.json`，导入 chatlog 配置时同步落地且不覆盖已有本地配置；保存新图片密钥后自动清理该账号 `media_cache`。
-  - **只读密钥就绪与覆盖率检查**（`src/readiness.rs`、`src/keys.rs`、`src/lib.rs`、`src/store.rs`）：提供账号级目录白名单校验、逐库首屏 SQLCipher 4 校验统计（`verifiedDatabases / totalDatabases`）、V4 Format 2 缩略图样本探测与验真，以及下一步配置引导列表（全程只返回元数据，不泄露密钥明文）。
-  - **HTTP 接口与文档**（`chatlog_routes.rs`、`http_route_table.rs`、`http_interface_tests.rs`、`interfaces/http/*`、`docs/src/content/docs/use/api.mdx`）：新增 `GET /v1/accounts/{a}/wcdb-sync/keys/status`（`read` 权限）与 `PUT /v1/accounts/{a}/wcdb-sync/keys/image`（`admin` 权限）。
-- **共享 SDK 与前端 UI 层（`packages/shared/`、`packages/client-ui/`）**
-  - **SDK 扩展**（`packages/shared/src/chatlog-extensions.ts`、`test/chatlog-extensions.test.mjs`）：补充 `WcdbKeyReadiness`、`WcdbDatabaseKeyState`、`WcdbImageKeyState` 类型及 `getWcdbKeyReadiness` / `saveWcdbImageKey` 方法。
-  - **macOS 引导界面与实时状态指示**（`src/wcdb-sync-panel.tsx`、`src/wcdb-key-readiness.ts`、`src/wcdb-diff.css`、`locales/{en,zh-CN}.json`、`test/wcdb-key-readiness.test.mjs`）：在 WCDB 面板顶部展示四步进度清单（数据目录 → 数据库密钥覆盖率 → 图片密钥样本验真 → 后台实时同步）、数据库/图片密钥双状态卡片（彩色状态点、覆盖率进度条、缩略图样本检测提示、掩码输入框提交即清空）、可操作的下一步引导条，并随 SSE `wcdb.synced`、配置保存与手动「重新检测」实时刷新。
+- **macOS 桌面客户端（`packages/desktop/src-tauri/`、`packages/desktop/README.md`、`test/wechat-key-capture.test.py`）**
+  - 新增 `src/wechat_capture.rs`、`src/wechat_key_capture.py` 并在 `src/main.rs` 注册桌面端引导命令：支持在登录新账号前按独立本机槽位检查并准备本地聊天记录密钥，实时向界面流式反馈脱敏进度，完成后退出辅助实例并在原生账号身份匹配后绑定密钥。
+- **前端 UI 层（`packages/client-ui/`）**
+  - **登录前准备引导**（`src/wechat-preparation.tsx`、`src/onboarding.css`、`src/main.tsx`、`src/desktop.ts`、`src/login-attempt.ts`）：在本地 macOS Hub 登录流程前置本机历史与密钥准备步骤，展示只读就绪状态、设置/重新获取/复用选项，不混用账号身份。
+  - **账号卡片实时状态与自动重试**（`src/account-key-status.tsx`、`src/account-key-readiness.ts`、`test/account-key-readiness.test.mjs`）：在账号选择页的每张账号卡上直接展示数据库密钥覆盖率与图片密钥验真状态；当图片密钥处于待样本验真时自动轮询并在验真成功或离开页面时自动停止。
+  - **文案与场景**（`locales/{en,zh-CN}.json`、`locales/zh-CN.meta.json`、`scenes/*`、`interfaces/ui/scenes.txt`）：同步更新中英文文案并通过 `pnpm i18n check`，补充对应 UI 场景。
+- **本地原生 Rust 后端（`packages/native-client-rust/crates/wechat-wcdb-sync/`）**
+  - 更新 `src/image_key.rs`、`src/keys.rs`、`src/readiness.rs`，完善多配置槽位只读检查、逐库校验及缩略图样本验真逻辑。
 - **兼容性与构建要求**
-  - **无数据库 Schema 迁移**，完全向后兼容现有本地账号与同步库；
-  - 本机 ARM64 `wx 3.2.1` sidecar 已同步更新，打包 Mac 客户端时需随最新 `client-ui` 前端构建产物一起打入。
+  - **无数据库 Schema 迁移**，向后兼容现有账号数据；
+  - 需配套构建 `client-ui` + Tauri macOS 桌面应用 + ARM64 `wx 3.2.1` sidecar 发布 `.dmg` / `.app`。
+
+<details>
+<summary><strong>2026-11-27 17:01 — 本地数据库/图片密钥就绪检测、独立图片密钥保存验真与 macOS 引导状态面板（<code>bf10461a</code>）</strong></summary>
+
+- **原生 Rust 后端（`wechat-wcdb-sync`、`wechat-api`、`interfaces/http/`、`docs/`）**：新增账号级独立图片密钥文件（`0600` `wcdb_image_key.json`）、只读逐库首屏覆盖率检测与 V4 Format 2 缩略图样本验真；新增 `GET /v1/accounts/{a}/wcdb-sync/keys/status` 与 `PUT /v1/accounts/{a}/wcdb-sync/keys/image`（仅 `admin` 权限），保存新密钥后自动失效 `media_cache`。
+- **共享 SDK 与前端 UI（`packages/shared/`、`packages/client-ui/`）**：新增 `getWcdbKeyReadiness` / `saveWcdbImageKey`；在 WCDB 面板落地四步实时引导清单、数据库/图片密钥双状态卡片与掩码式本地图片密钥保存。
+- **macOS Sidecar**：重编并同步 ARM64 Release 版 `wx 3.2.1` sidecar。
+
+</details>
 
 <details>
 <summary><strong>2026-11-27 16:01 — 通话低延迟与流畅度优化、WCDB 同步/FTS5/速率、二进制视频 IPC、macOS 原生截图（<code>9e15c905</code>）</strong></summary>

@@ -2,7 +2,8 @@
 # Run `pnpm --filter @agent-wechat/client-ui scenes:list` after changing them. A screenshot is named `<scene>@<viewport>`; viewports are
 # `desktop` (1280x800), `narrow` (390x844), `compact` (320x700), joined by `+` for multiple sizes.
 # Format: ITEM | ATTRIBUTES | DESCRIPTION
-scene account-list | route /{server}/accounts, viewports desktop+narrow | The accounts on a hub: one signed in and one that still needs a QR code.
+scene account-list | route /{server}/accounts, viewports desktop+narrow | The account picker shows ready, missing and unavailable key preparation with per-account database coverage and image status.
+scene account-list-image-verification | route /{server}/accounts, viewports desktop+narrow | A saved image key automatically verifies a newly available sample and updates readiness on the account picker without manual rechecking.
 scene add-contact | route /{server}/{account}/contacts, viewports desktop+narrow+compact | The shared contact card with a greeting and privacy choices before sending a friend request.
 scene call-conference-grid | route /{server}/{account}/chats/{thread}, viewports desktop | An active group video conference in the Theater overlay with multi-participant tiles, mute/unknown indicators and Invite action.
 scene call-group-picker | route /{server}/{account}/chats/{thread}, viewports desktop | A group chat with an active conference join bar below the header and the group call invitee picker modal open.
@@ -34,6 +35,8 @@ scene contact-search-without-reference | route /{server}/{account}/contacts, vie
 scene contacts | route /{server}/{account}/contacts, viewports desktop | The contact list of an account.
 scene desktop-leftover-hub | route /servers, viewports desktop+narrow | The desktop app's first screen when a hub left running by an earlier session holds the local port.
 scene desktop-settings | route /servers, viewports desktop+narrow | Desktop settings, including whether this device's hub keeps running while another hub is used.
+scene desktop-wechat-preparation | route /{server}/{account}/login, viewports desktop+narrow | An opt-in local macOS key capture shows verified database coverage and image-key readiness before native sign-in.
+scene desktop-wechat-profile-readiness | route /{server}/{account}/login, viewports desktop+narrow | Local profiles show independent key readiness with setup, reacquisition and reuse actions; failed checks remain unknown.
 scene direct-chat | route /{server}/{account}/chats/{thread}, viewports desktop+narrow | A direct conversation with text from both sides and a photo.
 scene existing-contact-search | route /{server}/{account}/contacts, viewports desktop+compact | A server match without a verification ticket opens the saved contact with Message.
 scene friend-request-delete-history | route /{server}/{account}/contacts/requests, viewports desktop | Delete local history removes the request conversation without presenting it as a server decline.

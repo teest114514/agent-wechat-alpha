@@ -763,14 +763,17 @@ pub fn verify_wcdb_first_page(db_path: &Path, key_hex: &str) -> Result<bool> {
     if file.read_exact(&mut page).is_err() {
         return Ok(false);
     }
+    if page.starts_with(b"SQLite format 3") {
+        return Ok(false);
+    }
     let salt: [u8; 16] = page[..16].try_into().unwrap();
     // Try both: (1) key_bytes as raw SQLCipher encryption key, (2) PBKDF2-derived key.
-    if verify_page_hmac(&page, &key_bytes, &salt) {
+    if verify_page_hmac(&page, &key_bytes, &salt) || verify_page_structure(&page, &key_bytes) {
         return Ok(true);
     }
     let mut derived = Zeroizing::new([0u8; 32]);
     pbkdf2::pbkdf2_hmac::<Sha512>(&key_bytes, &salt, WCDB_KDF_ITERATIONS, &mut *derived);
-    Ok(verify_page_hmac(&page, &*derived, &salt))
+    Ok(verify_page_hmac(&page, &*derived, &salt) || verify_page_structure(&page, &*derived))
 }
 
 /// Count local databases and verify their mapped keys, without trying keys
@@ -817,6 +820,40 @@ pub(crate) fn inspect_database_coverage(
         }
     }
     (verified, total)
+}
+
+fn verify_page_structure(page: &[u8; WCDB_PAGE_SIZE], enc_key: &[u8]) -> bool {
+    use openssl::symm::{Cipher, Crypter, Mode};
+    // Some official profiles do not carry a usable page-one HMAC. Require the
+    // decrypted SQLite fields, not the reconstructed magic, as independent proof.
+    let iv = &page[WCDB_PAGE_SIZE - RESERVE_SIZE..WCDB_PAGE_SIZE - RESERVE_SIZE + 16];
+    let Ok(mut cipher) = Crypter::new(Cipher::aes_256_cbc(), Mode::Decrypt, enc_key, Some(iv))
+    else {
+        return false;
+    };
+    cipher.pad(false);
+    let mut decoded = Zeroizing::new([0u8; 128]);
+    let Ok(written) = cipher.update(&page[16..112], &mut decoded[16..]) else {
+        return false;
+    };
+    if cipher.finalize(&mut decoded[16 + written..]).is_err() {
+        return false;
+    }
+    let size = u16::from_be_bytes(decoded[16..18].try_into().unwrap());
+    if !matches!(size, 4096 | 1)
+        || !matches!(decoded[18], 1 | 2)
+        || !matches!(decoded[19], 1 | 2)
+        || decoded[21..24] != [64, 32, 32]
+        || (!matches!(decoded[20], 80 | 0) && size != 4096)
+    {
+        return false;
+    }
+    let encoding = u32::from_be_bytes(decoded[56..60].try_into().unwrap());
+    match encoding {
+        0 => decoded[44..48] == [0; 4] && decoded[100] == 13 && decoded[103..105] == [0; 2],
+        1..=3 => true,
+        _ => false,
+    }
 }
 
 fn verify_page_hmac(page: &[u8; WCDB_PAGE_SIZE], enc_key: &[u8], salt: &[u8; 16]) -> bool {
@@ -1212,6 +1249,28 @@ mod tests {
         let account_keys = account.join("all_keys.json");
         write_keys(&account_keys, "message/message_0.db", &wrong);
         assert_eq!(find(work.to_str().unwrap()), Some(account_keys));
+    }
+
+    #[test]
+    fn verifies_sqlcipher_structure_without_page_hmac_and_rejects_wrong_keys() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("one.db");
+        let key = "ab".repeat(32);
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(&format!(
+                r#"PRAGMA key = "x'{key}'"; CREATE TABLE fixture (id INTEGER);"#
+            ))
+            .unwrap();
+        }
+        let mut data = fs::read(&db).unwrap();
+        data[WCDB_PAGE_SIZE - HMAC_SIZE..WCDB_PAGE_SIZE].fill(0);
+        fs::write(&db, &data).unwrap();
+        assert!(verify_wcdb_first_page(&db, &key).unwrap());
+        assert!(!verify_wcdb_first_page(&db, &"cd".repeat(32)).unwrap());
+        data[16..112].fill(0);
+        fs::write(&db, &data).unwrap();
+        assert!(!verify_wcdb_first_page(&db, &key).unwrap());
     }
 
     #[test]

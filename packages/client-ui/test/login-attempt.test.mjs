@@ -66,6 +66,7 @@ test("a lost submission is repeated with its own strategy, not a newly chosen on
   await assert.rejects(new LoginAttempt(client, "a", saved).open("auto"));
   // The hub refuses a reused key with different options, so the retry keeps both.
   const retry = new LoginAttempt(client, "a", saved);
+  assert.equal(retry.hasPending(), true);
   await retry.open("qr");
   assert.deepEqual(submissions[1], submissions[0]);
   assert.equal(submissions[1].strategy, "auto");
@@ -115,7 +116,9 @@ test("a reopened page resumes the persisted QR operation without a second login"
       return operation("awaiting_approval");
     },
   };
-  await new LoginAttempt(client, "a", saved).open();
+  const initial = new LoginAttempt(client, "a", saved);
+  assert.equal(initial.hasPending(), false);
+  await initial.open();
   const resumed = await new LoginAttempt(client, "a", saved).open();
   assert.equal(resumed.state, "awaiting_approval");
   assert.equal(submissions, 1);

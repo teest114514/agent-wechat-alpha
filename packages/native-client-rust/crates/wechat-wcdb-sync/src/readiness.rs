@@ -1,12 +1,11 @@
 //! Read-only status for keys already supplied through local configuration.
 
 use crate::{
-    image_key::{find_v4_image_template, load_saved_image_key},
+    image_key::{find_v4_image_template, inspect_v4_image_samples, load_saved_image_key},
     keys::{
         discover_img_key_for_data_dir, discover_macos_wechat_data_dirs, inspect_database_coverage,
         load_all_keys_json, matches_wechat_account_id,
     },
-    media::image_template_verifies,
     WcdbSyncStore,
 };
 use anyhow::{bail, Result};
@@ -183,10 +182,10 @@ fn inspect_image_key(store_root: &Path, account: &str, dir: &Path) -> WcdbImageK
         .as_ref()
         .map(|key| key.img_key.as_str())
         .or_else(|| fallback.as_ref().map(|key| key.as_str()));
-    let template = find_v4_image_template(dir);
-    let verified = template.as_ref().zip(img_key).is_some_and(|(data, key)| {
-        image_template_verifies(data, key, saved.as_ref().and_then(|key| key.xor_key))
-    });
+    let (template_available, verified) = match img_key {
+        Some(key) => inspect_v4_image_samples(dir, key, saved.as_ref().and_then(|key| key.xor_key)),
+        None => (find_v4_image_template(dir).is_some(), false),
+    };
     let method = if let Some(key) = &saved {
         Some(
             if key.method == "chatlog" {
@@ -203,7 +202,7 @@ fn inspect_image_key(store_root: &Path, account: &str, dir: &Path) -> WcdbImageK
         present: img_key.is_some(),
         verified,
         method,
-        template_available: template.is_some(),
+        template_available,
         updated_at: saved.as_ref().and_then(|key| {
             chrono::DateTime::parse_from_rfc3339(&key.updated_at)
                 .ok()

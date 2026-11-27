@@ -194,6 +194,100 @@ async function prepareAutomation({ page, world }) {
 
 export const scenes = [
   {
+    name: "desktop-wechat-profile-readiness",
+    route: "login",
+    description: "Local profiles show independent key readiness with setup, reacquisition and reuse actions; failed checks remain unknown.",
+    viewports: ["desktop", "narrow"],
+    setup: async () => ({}),
+    prepare: ({ page, serverId }) => desktopBridge(page, {
+      localSession: {
+        status: { serverId, version: { backend: "native", target: "aarch64-apple-darwin", capabilities: [] } },
+        accounts: [{ ...SPARE, authenticated: false }],
+      },
+    }),
+    target: () => ({ account: SPARE.id }),
+    ready: async ({ page, expect }) => {
+      const ready = page.getByRole("listitem", { name: "wxid_ready_0002", exact: true });
+      await expect(ready.getByText("Ready", { exact: true })).toBeVisible();
+      await expect(page.getByRole("listitem", { name: "wxid_fixture_0001" }).getByText("Not prepared", { exact: true })).toBeVisible();
+      await expect(page.getByRole("listitem", { name: "wxid_error_0003" }).getByText("Status unavailable", { exact: true })).toBeVisible();
+      expect(await page.evaluate(() => window.sceneDesktopActions.filter(a => a.command === "desktop_capture_wechat_keys"))).toEqual([]);
+    },
+    verify: async ({ page, expect }) => {
+      const ready = page.getByRole("listitem", { name: "wxid_ready_0002", exact: true });
+      await ready.getByRole("button", { name: "重新获取" }).click();
+      await expect(page.getByRole("heading", { name: "正在准备：wxid_ready_0002" })).toBeVisible();
+      await page.getByRole("checkbox").check();
+      await page.getByRole("listitem", { name: "wxid_fixture_0001" }).getByRole("button", { name: "开始获取", exact: true }).click();
+      await expect(page.getByRole("heading", { name: "正在准备：wxid_fixture_0001" })).toBeVisible();
+      await expect(page.getByRole("checkbox")).not.toBeChecked();
+      // Reuse rechecks the selected prepared profile; neither opening flow starts capture.
+      await ready.getByRole("button", { name: "使用此账号继续" }).click();
+      await expect.poll(() => page.evaluate(() => window.sceneDesktopRequests)).toEqual([
+        ["GET", "/v1/accounts"], ["POST", `/v1/accounts/${SPARE.id}/auth/login`],
+      ]);
+      expect(await page.evaluate(() => window.sceneDesktopActions.filter(a => a.command === "desktop_capture_wechat_keys"))).toEqual([]);
+      const last = await page.evaluate(() => window.sceneDesktopActions.at(-1));
+      expect(last.dataDir.endsWith("wxid_ready_0002")).toBe(true);
+    },
+  },
+  {
+    name: "desktop-wechat-preparation",
+    route: "login",
+    description: "An opt-in local macOS key capture shows verified database coverage and image-key readiness before native sign-in.",
+    viewports: ["desktop", "narrow"],
+    setup: async () => ({}),
+    prepare: ({ page, serverId }) => desktopBridge(page, {
+      localSession: {
+        status: { serverId, version: { backend: "native", target: "aarch64-apple-darwin", capabilities: [] } },
+        accounts: [{ ...SPARE, authenticated: false }],
+      },
+    }),
+    target: () => ({ account: SPARE.id }),
+    ready: async ({ page, expect }) => {
+      await expect(page.getByRole("heading", { name: "Prepare local chat history" })).toBeVisible();
+      const missing = page.getByRole("listitem", { name: "wxid_fixture_0001", exact: true });
+      const ready = page.getByRole("listitem", { name: "wxid_ready_0002", exact: true });
+      const unknown = page.getByRole("listitem", { name: "wxid_error_0003", exact: true });
+      await expect(missing.getByText("Not prepared", { exact: true })).toBeVisible();
+      await expect(ready.getByText("Ready", { exact: true })).toBeVisible();
+      await expect(ready.getByRole("button", { name: "Acquire again" })).toBeEnabled();
+      await expect(ready.getByRole("button", { name: "Use this account" })).toBeEnabled();
+      await expect(unknown.getByText("Status unavailable", { exact: true })).toBeVisible();
+      await expect(unknown.getByText("Not prepared", { exact: true })).toHaveCount(0);
+      await missing.getByRole("button", { name: "Set up keys" }).click();
+      const start = page.getByRole("button", { name: "Start local key capture" });
+      await expect(start).toBeDisabled();
+      await page.getByRole("checkbox").check();
+      await start.click();
+      await expect(page.getByRole("alert")).toContainText("Capture did not complete");
+      await expect(page.getByRole("status")).toContainText("Candidate keys: 3");
+      await expect(page.getByRole("status")).toContainText("none passed database page validation");
+      await expect(page.getByRole("status")).toContainText("No candidate available to verify");
+      await expect(page.getByRole("button", { name: "Skip preparation" })).toBeDisabled();
+      await start.click();
+      await expect(page.getByRole("status")).toContainText("5 / 5 verified");
+      await expect(page.getByRole("status")).toContainText("sample verified");
+      await expect(page.getByRole("button", { name: "Continue to AgentWechat sign-in" })).toBeEnabled();
+      expect(await page.evaluate(() => window.sceneDesktopRequests)).toEqual([["GET", "/v1/accounts"]]);
+    },
+    verify: async ({ page, expect }) => {
+      await expect(page.locator("html")).toHaveAttribute("lang", "zh-CN");
+      await expect(page.getByRole("heading", { name: "准备本地聊天记录" })).toBeVisible();
+      await expect(page.getByRole("status")).toContainText("已验证 5 / 5 个数据库");
+      await expect(page.getByRole("status")).toContainText("图片密钥：样本验证通过");
+      await expect(page.getByRole("status")).toContainText("候选密钥：3 个；盐值匹配：5 个数据库");
+      await expect(page.getByRole("button", { name: "继续登录 AgentWechat" })).toBeEnabled();
+      // After the capture, the only primary action is confirmation. It should
+      // submit precisely one ordinary login and must not request any keys.
+      await page.locator("button.continue-button").click();
+      await expect.poll(() => page.evaluate(() => window.sceneDesktopRequests)).toEqual([
+        ["GET", "/v1/accounts"],
+        ["POST", `/v1/accounts/${SPARE.id}/auth/login`],
+      ]);
+    },
+  },
+  {
     name: "login-qr",
     route: "login",
     description: "Sign-in screen of an account that is not signed in, showing the QR code to scan.",
@@ -275,21 +369,84 @@ export const scenes = [
     },
   },
   {
+    name: "account-list-image-verification",
+    route: "accounts",
+    description: "A saved image key automatically verifies a newly available sample and updates readiness on the account picker without manual rechecking.",
+    viewports: ["desktop", "narrow"],
+    setup: async (sim) => { await sim.addAccount(ACCOUNT); await sim.signIn(ACCOUNT); return {}; },
+    target: () => ({}),
+    prepare: async ({ page }) => {
+      let checks = 0;
+      await page.route("**/v1/accounts/*/wcdb-sync/keys/status*", route => {
+        checks++;
+        return route.fulfill({ json: {
+          platform: "macos", dataDir: "/fixture/wxid_ready",
+          databaseKey: { present: true, verifiedDatabases: 22, totalDatabases: 22, keysFile: null },
+          imageKey: { present: true, verified: checks > 1, method: "local", templateAvailable: checks > 1, updatedAt: null },
+          guidance: [],
+        } });
+      });
+    },
+    ready: async ({ page, expect }) => {
+      await expect(page.getByRole("heading", { name: "Choose an account" })).toBeVisible();
+      await expect(page.getByText("Image key: saved, automatically verifying samples…")).toBeVisible();
+      await expect(page.getByText("Partially ready", { exact: true })).toBeVisible();
+    },
+    verify: async ({ page, expect }) => {
+      // No click: the pending-key watcher must obtain the next metadata snapshot.
+      await expect(page.getByText("图片密钥：样本验证通过")).toBeVisible({ timeout: 20_000 });
+      await expect(page.getByText("已准备", { exact: true })).toBeVisible();
+      await expect(page.getByText("数据库密钥：已验证 22 / 22 个数据库")).toBeVisible();
+    },
+  },
+  {
     name: "account-list",
     route: "accounts",
-    description: "The accounts on a hub: one signed in and one that still needs a QR code.",
+    description: "The account picker shows ready, missing and unavailable key preparation with per-account database coverage and image status.",
     viewports: ["desktop", "narrow"],
     setup: async (sim) => {
       await sim.addAccount(ACCOUNT);
       await sim.signIn(ACCOUNT);
       await sim.addAccount(SPARE);
+      await sim.addAccount({ id: "unavailable", alias: "unavailable-profile" });
       return {};
     },
     target: () => ({}),
+    prepare: async ({ page }) => {
+      await page.route("**/v1/accounts/*/wcdb-sync/keys/status*", route => {
+        const id = new URL(route.request().url()).pathname.split("/")[3];
+        if (id === "unavailable") return route.fulfill({ status: 503, json: { error: { code: "unavailable" } } });
+        const ready = id === ACCOUNT.id;
+        return route.fulfill({ json: {
+          platform: "macos", dataDir: ready ? "/fixture/wxid_ready" : null,
+          databaseKey: { present: ready, verifiedDatabases: ready ? 18 : 0, totalDatabases: ready ? 18 : 22, keysFile: null },
+          imageKey: { present: ready, verified: ready, method: ready ? "local" : null, templateAvailable: ready, updatedAt: null },
+          guidance: [],
+        } });
+      });
+    },
     ready: async ({ page, expect }) => {
       await expect(page.getByRole("heading", { name: "Choose an account" })).toBeVisible();
       await expect(page.getByText(SPARE.alias)).toBeVisible();
       await expect(page.getByText("Open chats")).toBeVisible();
+      const ready = page.locator(`[data-account-id="${ACCOUNT.id}"]`);
+      const missing = page.locator(`[data-account-id="${SPARE.id}"]`);
+      const unknown = page.locator('[data-account-id="unavailable"]');
+      await expect(ready.getByText("Ready", { exact: true })).toBeVisible();
+      await expect(ready.getByText("Database coverage: 18 / 18 verified")).toBeVisible();
+      await expect(ready.getByText("Image key: sample verified")).toBeVisible();
+      await expect(missing.getByText("Not prepared", { exact: true })).toBeVisible();
+      await expect(unknown.getByText("Status unavailable", { exact: true })).toBeVisible();
+      await expect(unknown.getByText("Not prepared", { exact: true })).toHaveCount(0);
+    },
+    verify: async ({ page, expect }) => {
+      const ready = page.locator(`[data-account-id="${ACCOUNT.id}"]`);
+      await expect(ready.getByText("密钥准备情况")).toBeVisible();
+      await expect(ready.getByText("已准备", { exact: true })).toBeVisible();
+      await expect(ready.getByText("数据库密钥：已验证 18 / 18 个数据库")).toBeVisible();
+      await ready.getByRole("button", { name: "重新检测" }).click();
+      await expect(ready.getByText("已准备", { exact: true })).toBeVisible();
+      await expect(page.locator(`[data-account-id="${SPARE.id}"]`).getByText("未准备", { exact: true })).toBeVisible();
     },
   },
   {

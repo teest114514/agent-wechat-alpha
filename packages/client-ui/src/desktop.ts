@@ -50,6 +50,7 @@ export async function desktopConnect(
     },
   );
   connection.desktopId = session.id;
+  connection.desktopLocal = session.local;
   return connection;
 }
 export type DesktopCallAction = {

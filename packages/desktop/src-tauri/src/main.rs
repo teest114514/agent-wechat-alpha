@@ -12,6 +12,7 @@ mod notification_sound;
 mod notifications;
 mod screenshot;
 mod transport;
+mod wechat_capture;
 
 use anyhow::{bail, Context, Result};
 use config::{Config, Connection};
@@ -357,6 +358,37 @@ impl Desktop {
 async fn desktop_bootstrap(state: State<'_, Desktop>) -> Result<Option<Session>, String> {
     state.bootstrap().await.map_err(|error| error.to_string())
 }
+/// Opens the official app through macOS Launch Services, without attaching to it.
+#[tauri::command]
+async fn desktop_open_official_wechat(state: State<'_, Desktop>) -> Result<(), String> {
+    if !state
+        .inner
+        .lock()
+        .await
+        .active
+        .as_ref()
+        .is_some_and(|active| active.connection.local)
+    {
+        return Err("WeChat preparation is only available on this device's hub".into());
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let status = tokio::process::Command::new("/usr/bin/open")
+            .args(["-b", "com.tencent.xinWeChat"])
+            .status()
+            .await
+            .map_err(|_| "Could not open WeChat")?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err("Could not open WeChat".into())
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    Err("Opening WeChat is only supported on macOS".into())
+}
+
 #[tauri::command]
 async fn desktop_local(state: State<'_, Desktop>) -> Result<Session, String> {
     let result = async {
@@ -974,6 +1006,12 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             desktop_bootstrap,
+            desktop_open_official_wechat,
+            wechat_capture::desktop_wechat_profiles,
+            wechat_capture::desktop_wechat_profile_readiness,
+            wechat_capture::desktop_capture_wechat_keys,
+            wechat_capture::desktop_apply_wechat_keys,
+            wechat_capture::desktop_cancel_wechat_capture,
             desktop_local,
             desktop_remote,
             desktop_select,

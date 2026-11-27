@@ -31,6 +31,7 @@ export type ConnectOptions = {
 
 export type Connection = {
   desktopId?: string;
+  desktopLocal?: boolean;
   session: HubSession;
   chatlog: ChatlogExtensionsClient;
   cache: BrowserCache;

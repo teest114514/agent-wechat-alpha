@@ -126,6 +126,8 @@ import type {
   ThreadWcdbOverlay,
 } from "@agent-wechat/shared";
 import { WcdbSyncPanel } from "./wcdb-sync-panel.tsx";
+import { WeChatPreparation } from "./wechat-preparation.tsx";
+import { AccountKeyStatus } from "./account-key-status.tsx";
 import { buildPeerCatalog, matchesPeerQuery, peerSearchFields } from "./peer-search.ts";
 import { MentionsPanel } from "./mentions-panel.tsx";
 import { ChatlogAutomationPanel } from "./chatlog-automation-panel.tsx";
@@ -627,8 +629,9 @@ function Client({
         {state.signInRequired === account.id && (
           <ErrorNotice>{t("main.wechatSignedOutSignAgain")}</ErrorNotice>
         )}
-        <Login
+        <LoginEntry
           key={account.id}
+          freshAccount={!account.ownUsername?.trim() && state.signInRequired !== account.id}
           connection={connection}
           account={account.id}
           // Only the sign-in page itself starts a sign-in: the person opened it
@@ -675,37 +678,40 @@ function Client({
         {shown && <ErrorNotice>{shown}</ErrorNotice>}
         <div className="login-accounts">
           {state.accounts.map((a) => (
-            <div className="profile-row" key={a.id}>
-              <button
-                className="login-account"
-                disabled={busy}
-                onClick={() => void open(a)}
-              >
-                <HubAvatar
-                  connection={connection}
-                  account={a.id}
-                  username={a.ownUsername}
-                  name={accountDisplayName(a)}
-                />
-                <span>
-                  <strong>{accountDisplayName(a)}</strong>
-                  <small>
-                    {a.authenticated
-                      ? t("main.openChats")
-                      : t("main.signWechat")}
-                  </small>
-                </span>
-                <Icon name="chevron" />
-              </button>
-              <button
-                className="profile-manage"
-                aria-label={t("main.manage", { value: accountDisplayName(a) })}
-                title={t("main.manageProfile")}
-                disabled={busy}
-                onClick={() => setManaged(a.id)}
-              >
-                <Icon name="settings" />
-              </button>
+            <div className="account-choice" key={a.id} data-account-id={a.id}>
+              <div className="profile-row">
+                <button
+                  className="login-account"
+                  disabled={busy}
+                  onClick={() => void open(a)}
+                >
+                  <HubAvatar
+                    connection={connection}
+                    account={a.id}
+                    username={a.ownUsername}
+                    name={accountDisplayName(a)}
+                  />
+                  <span>
+                    <strong>{accountDisplayName(a)}</strong>
+                    <small>
+                      {a.authenticated
+                        ? t("main.openChats")
+                        : t("main.signWechat")}
+                    </small>
+                  </span>
+                  <Icon name="chevron" />
+                </button>
+                <button
+                  className="profile-manage"
+                  aria-label={t("main.manage", { value: accountDisplayName(a) })}
+                  title={t("main.manageProfile")}
+                  disabled={busy}
+                  onClick={() => setManaged(a.id)}
+                >
+                  <Icon name="settings" />
+                </button>
+              </div>
+              <AccountKeyStatus connection={connection} account={a} />
             </div>
           ))}
         </div>
@@ -765,6 +771,28 @@ function Client({
     />
   );
 }
+function LoginEntry({ freshAccount, ...props }: React.ComponentProps<typeof Login> & {
+  freshAccount: boolean;
+}) {
+  const { connection, account, start, cancel } = props;
+  const [showPreparation, setShowPreparation] = useState(() =>
+    start && freshAccount && connection.desktopLocal === true &&
+    !connection.simulator && connection.hubVersion?.target?.endsWith("-apple-darwin") === true &&
+    !connection.loginAttempt(account).hasPending(),
+  );
+  const [prepared, setPrepared] = useState<string | undefined>();
+  return showPreparation ? (
+    <WeChatPreparation
+      account={account}
+      cancel={cancel}
+      proceed={(captured) => { setPrepared(captured); setShowPreparation(false); }}
+    />
+  ) : <Login {...props} signedIn={async () => {
+    if (prepared) await desktopInvoke("desktop_apply_wechat_keys", { account, dataDir: prepared });
+    await props.signedIn();
+  }} />;
+}
+
 function Login({
   connection,
   account,

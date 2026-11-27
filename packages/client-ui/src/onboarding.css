@@ -359,6 +359,17 @@ body {
   font-weight: 600;
   color: var(--ink);
 }
+.wechat-capture-consent { display: flex; align-items: flex-start; gap: 8px; font-size: 12px; line-height: 1.6; margin: 14px 0; }
+.wechat-capture-consent input { flex: none; margin-top: 4px; }
+.wechat-preparation-steps {
+  margin: 0 0 22px;
+  padding-inline-start: 22px;
+  display: grid;
+  gap: 9px;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--ink);
+}
 .account-link-card {
   margin: 24px 0 24px;
   text-align: center;
@@ -912,3 +923,24 @@ body {
   background: #443b2c;
   color: #e7c181;
 }
+
+
+.wechat-profile-list { display: grid; gap: 10px; margin: 0 0 12px; }
+.wechat-profile-card { border: 1px solid var(--line); border-radius: 10px; padding: 13px; }
+.wechat-profile-card[data-selected="true"] { border-color: var(--accent); }
+.wechat-profile-card header { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; justify-content: space-between; }
+.wechat-profile-card strong { font-size: 13px; overflow-wrap: anywhere; }
+.wechat-profile-card p { font-size: 12px; line-height: 1.5; color: var(--muted); margin: 7px 0; }
+.wechat-profile-badge { font-size: 11px; border-radius: 5px; padding: 3px 7px; background: var(--canvas); color: var(--muted); }
+.wechat-profile-badge[data-state="ready"] { background: var(--accent-soft); color: var(--accent-ink); }
+.wechat-profile-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.wechat-profile-actions button { font-size: 12px; padding: 6px 10px; }
+.wechat-capture-flow { margin-top: 20px; border-top: 1px solid var(--line); padding-top: 16px; }
+.wechat-capture-flow h2 { font-size: 15px; line-height: 1.5; margin: 0 0 10px; overflow-wrap: anywhere; }
+
+.account-choice { border: 1px solid var(--line); border-radius: 10px; background: var(--surface); overflow: hidden; }
+.account-choice .profile-row { border: 0; border-radius: 0; }
+.account-key-status { border-top: 1px solid var(--line); padding: 10px 15px; font-size: 11px; line-height: 1.5; color: var(--muted); }
+.account-key-status header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.account-key-status header > button { margin-left: auto; font-size: 11px; color: var(--muted); }
+.account-key-status p { margin: 6px 0 0; }
