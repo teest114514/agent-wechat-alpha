@@ -51,7 +51,7 @@ use std::{
     },
     time::Duration,
 };
-use wechat_store::Store;
+use wechat_store::{NewMentionRecord, Store};
 
 #[derive(Default)]
 struct WatcherControl {
@@ -700,24 +700,25 @@ async fn sleep_until_tick(interval: Duration, stop: &AtomicBool) {
 }
 
 fn index_mentions(store: &Store, account: &str, mentions: Vec<SyncedMention>) -> usize {
-    mentions
-        .into_iter()
-        .filter(|m| {
-            store
-                .upsert_mention_record(
-                    account,
-                    &m.thread_id,
-                    &m.server_id,
-                    None,
-                    m.sender_id.as_deref(),
-                    &m.mention_kind,
-                    &m.summary,
-                    m.created_at,
-                    "wcdb",
-                )
-                .unwrap_or(false)
+    if mentions.is_empty() {
+        return 0;
+    }
+    let items: Vec<_> = mentions
+        .iter()
+        .map(|m| NewMentionRecord {
+            thread_id: &m.thread_id,
+            server_id: &m.server_id,
+            message_id: None,
+            sender_id: m.sender_id.as_deref(),
+            mention_kind: &m.mention_kind,
+            summary: &m.summary,
+            created_at: m.created_at,
+            source: "wcdb",
         })
-        .count()
+        .collect();
+    store
+        .upsert_mention_records_batch(account, &items)
+        .unwrap_or(0)
 }
 
 fn sync_account(

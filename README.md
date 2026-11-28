@@ -6,32 +6,33 @@ English | [简体中文](README.zh-CN.md)
 
 > 每次功能、架构或上游同步变动均按日期时间倒序置顶记录，方便快速掌握对 **macOS 桌面端（Tauri）**、**前端 UI**、**本地原生 Rust 后端（`wx`）** 等各层的影响范围与构建要求。
 
-### 2026-11-28 09:49 — 一、二阶段上游代码深度解耦（独立扩展库、多语言/场景覆盖层、入口瘦身）
+### 2026-11-28 10:02 — 扩展库连接池复用与 WCDB 提及单事务批量写入优化
 
 #### 架构分层影响范围
 
 | 架构层 | 影响程度 | 平台相关性 | 核心变化概要 |
 | --- | --- | --- | --- |
-| **原生 Rust 后端 — 存储层（`wechat-store`、`interfaces/storage/account.txt`）** | **高** | 跨平台守护进程 | 将自研 `V016`~`V018` 共 9 张表迁出上游 `control.sqlite`，独立至 `accounts/<id>/agent/extensions.sqlite`（`0600` + WAL），附带旧库只读无损迁移；`migrations/account/` 与 `account.txt` 归零对齐 `origin/main`（`V015`） |
-| **原生 Rust 后端 — HTTP 入口（`wechat-api`）** | **中** | 跨平台守护进程 | 将 WCDB 状态、回退查询、路由合并与测试抽入独立 `src/alpha_ext.rs`，`wechat-api/src/lib.rs` 相对上游差异由 **493 行压降至 76 行（-85%）** |
-| **前端 UI 与 i18n / 场景工具（`packages/client-ui/`、`scripts/i18n/`）** | **高** | 桌面 WebView + Web 端 | 拆分 `locales/alpha.{en,zh-CN,zh-CN.meta}.json` 与 `scenes/alpha-scenes.mjs`，原 `en.json`/`zh-CN.json`/`zh-CN.meta.json` 归零对齐上游；恢复 `desktop-updates.tsx` 原样并用单行开关禁用；将 `main.tsx` 定制逻辑抽至 `src/alpha/`，差异由 **1,060 行压降至 158 行（-85%）** |
-| **macOS 桌面客户端（Tauri 外壳：`packages/desktop/src-tauri/`）** | **中** | macOS ARM64 | 新增 `src/alpha.rs` 聚合性能监控/媒体预览/截图状态与命令，`main.rs` 相对上游差异由 **304 行压降至 62 行（-80%）**；同步 `i18n.rs` 支持 `alpha` 覆盖层并重编同步 ARM64 `wx 3.2.1` sidecar |
-| **OpenClaw 扩展 / npm CLI / 容器部署** | **无** | — | `packages/openclaw-extension`、`packages/cli`、`deploy/native` 均未改动 |
+| **原生 Rust 后端 — 存储与同步层（`wechat-store`、`wechat-wcdb-sync`）** | **中** | 跨平台守护进程（WCDB 面向 macOS） | 为 `agent/extensions.sqlite` 新增按账号复用的连接缓存与尽早释放 `registry` 锁，删除账号时自动驱逐句柄；WCDB 群 `@` 提及索引改为单 `IMMEDIATE` 事务批量写入（`upsert_mention_records_batch`） |
+| **macOS 桌面客户端（Tauri Sidecar：`packages/desktop/src-tauri/`）** | **低** | macOS ARM64 | 同步重编 ARM64 Release 版 `wx 3.2.1` sidecar（无需修改 Tauri 外壳或前端代码） |
+| **前端 UI / OpenClaw 扩展 / npm CLI / 容器部署** | **无** | — | 均未改动 |
 
 #### 各层具体改动与影响拆解
 
-- **存储层彻底消除上游迁移冲突（`wechat-store`）**
-  - 新增 `src/extensions_db.rs` 与 `src/extensions_schema.sql`，将 `recalled_snapshots`、`mention_records`、`mcp_settings`、`keyword_push_*`、`summary_llm_config`、`scheduled_summary_*` 全部迁入账号专属的 `agent/extensions.sqlite`；28 个公开 `Store` 方法签名 100% 保持不变。
-  - 删除 `migrations/account/V016..V018` 并恢复 `ACCOUNT_SCHEMA_VERSION = 15`；打开旧版 Alpha `control.sqlite`（`v16..v18` 且含旧扩展表）时，先只读拷贝全部数据提交到 `extensions.sqlite`，再安全回退 `control.sqlite` 至 `v15`（未知新版本仍被 admission 拒绝）。
-- **多语言、场景与前端入口瘦身（`packages/client-ui/`、`scripts/i18n/`、`desktop/src-tauri/src/i18n.rs`）**
-  - `locales/en.json`、`zh-CN.json`、`zh-CN.meta.json` 与 `desktop-updates.tsx` 恢复为与 `origin/main` 逐字节一致；`i18n.ts`、`i18n.rs`、`scripts/i18n/index.mjs` 自动叠加 `alpha.*` 覆盖层并通过 `pnpm i18n check`。
-  - 12 个自研 UI 场景迁入 `scenes/alpha-scenes.mjs`，`scenes.mjs` 仅留 6 行接入，`interfaces/ui/scenes.txt` 零漂移。
-  - `main.tsx` 定制逻辑抽离为 `src/alpha/` 插槽模块，静态文案与 DOM/ARIA 属性保持 100% 一致。
-- **后端与桌面入口挂载化（`wechat-api/src/alpha_ext.rs`、`desktop/src-tauri/src/alpha.rs`）**
-  - `wechat-api/src/lib.rs` 仅留薄钩子与 `alpha_ext::merge_routes`；`desktop/src-tauri/src/main.rs` 仅持有一个 `AlphaDesktop` 字段与单行生命周期钩子，全部 62 个 Tauri 命令名及顺序保持不变。
-- **兼容性与回滚说明**
-  - 本机已运行旧版 Alpha 数据的用户升级后自动完成无损迁移（从 `control.sqlite` 复制至 `agent/extensions.sqlite`）；
-  - 本机 ARM64 `wx 3.2.1` sidecar 已同步重编就绪（`bce351e2...7bf5188`），并保留备份分支 `backup/pre-decouple-p1-p2`。
+- **本地原生 Rust 后端（`wechat-store`、`wechat-wcdb-sync`）**
+  - **扩展库连接复用与锁解耦**（`wechat-store/src/extensions_db.rs`、`lib.rs`、`account_removal.rs`、`read_snapshot.rs`）：每个账号复用一条已初始化的 `extensions.sqlite` 长连接（按文件 inode 校验变更自动重开，移除账号时清理），校验账号注册后立即释放 `registry` 锁，不再与主控制库争锁。
+  - **批量提及事务写入**（`wechat-store/src/chatlog_features.rs`、`wechat-wcdb-sync/src/lib.rs`）：新增 `upsert_mention_records_batch`，将 WCDB 增量同步中的多条 `@` 提及记录与单次上限裁剪合并进同一 `IMMEDIATE` 事务，避免逐条开事务与重复裁剪。
+  - **基准实测对比**（合成 128 条提及基准，对比解耦前旧实现）：纯索引中位耗时由 **38.1 ms 降至 0.28 ms**，含 checkpoint/fsync 总耗时由 **49.5 ms 降至 4.2 ms**，macOS 进程写入量由 **12.3 MiB 降至 268 KiB（-97.9%）**。
+- **兼容性与构建要求**
+  - **无 Schema 变动**，`interfaces/storage/account.txt` 仍与上游 `origin/main` 逐字节一致；已同步重编本地 ARM64 `wx 3.2.1` sidecar。
+
+<details>
+<summary><strong>2026-11-28 09:49 — 一、二阶段上游代码深度解耦（独立扩展库、多语言/场景覆盖层、入口瘦身）（<code>aabc59f0</code>）</strong></summary>
+
+- **存储层（`wechat-store`）**：将 `V016`~`V018` 共 9 张自研表迁入独立 `agent/extensions.sqlite`（附旧库无损只读迁移），`migrations/account/` 与 `interfaces/storage/account.txt` 100% 归零对齐 `origin/main`。
+- **多语言、场景与前端入口（`packages/client-ui/`、`scripts/i18n/`）**：拆分 `locales/alpha.{en,zh-CN,zh-CN.meta}.json` 与 `scenes/alpha-scenes.mjs`，恢复 `desktop-updates.tsx` 并单行开关禁用；`main.tsx` 定制逻辑抽至 `src/alpha/`，差异从 1,060 行压至 158 行（-85%）。
+- **后端与桌面入口（`wechat-api`、`packages/desktop/src-tauri/`）**：分别抽离 `alpha_ext.rs` 与 `alpha.rs`，`wechat-api/src/lib.rs`（493→76 行，-85%）与 `desktop/src-tauri/src/main.rs`（304→62 行，-80%）大幅瘦身。
+
+</details>
 
 <details>
 <summary><strong>2026-11-28 00:57 — macOS 本地性能监控、回环媒体预览流、非阻塞密钥/历史就绪检测与本地缓存瘦身（<code>9b774930</code>）</strong></summary>

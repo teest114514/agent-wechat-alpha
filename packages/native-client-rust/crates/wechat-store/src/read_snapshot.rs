@@ -60,6 +60,7 @@ impl Store {
             server_id: self.server_id.clone(),
             db: Mutex::new(db),
             admitted: Mutex::new(Default::default()),
+            extensions: Default::default(),
             _lease: self._lease.clone(),
             snapshot: Some(ReadSnapshot {
                 account: account.into(),

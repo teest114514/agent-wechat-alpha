@@ -1,7 +1,7 @@
 //! Persistent local recall retention snapshots and group mention index.
 use crate::Store;
 use anyhow::{bail, Result};
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -67,6 +67,26 @@ pub struct MentionRecord {
     /// `agent` for protocol-synced messages or `wcdb` for native macOS WCDB sync.
     pub source: String,
     pub indexed_at: String,
+}
+
+/// Borrowed fields for an upsert into the local group mention index.
+pub struct NewMentionRecord<'a> {
+    /// Group conversation ID.
+    pub thread_id: &'a str,
+    /// Server message ID within the conversation.
+    pub server_id: &'a str,
+    /// Local message ID, if available.
+    pub message_id: Option<&'a str>,
+    /// Sender ID, if available.
+    pub sender_id: Option<&'a str>,
+    /// Either `direct` for this account or `all` for the whole group.
+    pub mention_kind: &'a str,
+    /// Text to index, truncated to the stored summary limit.
+    pub summary: &'a str,
+    /// Message timestamp.
+    pub created_at: i64,
+    /// Origin of the record, e.g. `agent` or `wcdb`.
+    pub source: &'a str,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, schemars::JsonSchema)]
@@ -278,16 +298,46 @@ impl Store {
         created_at: i64,
         source: &str,
     ) -> Result<bool> {
-        if thread_id.is_empty() || server_id.is_empty() || !matches!(mention_kind, "direct" | "all")
-        {
-            bail!("invalid_mention_record");
+        Ok(self.upsert_mention_records_batch(
+            account,
+            &[NewMentionRecord {
+                thread_id,
+                server_id,
+                message_id,
+                sender_id,
+                mention_kind,
+                summary,
+                created_at,
+                source,
+            }],
+        )? != 0)
+    }
+
+    /// Upsert a batch and trim the index in one transaction. Returns the
+    /// number of upserts, including updates to existing records.
+    pub fn upsert_mention_records_batch(
+        &self,
+        account: &str,
+        items: &[NewMentionRecord<'_>],
+    ) -> Result<usize> {
+        if items.is_empty() {
+            return Ok(0);
         }
-        let summary = truncate_chars(summary, MAX_MENTION_SUMMARY_CHARS);
+        for item in items {
+            if item.thread_id.is_empty()
+                || item.server_id.is_empty()
+                || !matches!(item.mention_kind, "direct" | "all")
+            {
+                bail!("invalid_mention_record");
+            }
+        }
         let now = chrono::Utc::now().to_rfc3339();
         self.with_extensions_db(account, |db| {
-            let tx = db.transaction()?;
-            let changed = tx.execute(
-                "INSERT INTO mention_records(\
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut changed = 0;
+            {
+                let mut stmt = tx.prepare_cached(
+                    "INSERT INTO mention_records(\
                     thread_id,server_id,message_id,sender_id,mention_kind,summary,created_at,source,indexed_at\
                 ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9) \
                 ON CONFLICT(thread_id, server_id) DO UPDATE SET \
@@ -295,18 +345,22 @@ impl Store {
                     sender_id=COALESCE(mention_records.sender_id, excluded.sender_id), \
                     mention_kind=CASE WHEN mention_records.mention_kind='direct' OR excluded.mention_kind='direct' THEN 'direct' ELSE 'all' END, \
                     summary=CASE WHEN length(mention_records.summary)=0 THEN excluded.summary ELSE mention_records.summary END",
-                params![
-                    thread_id,
-                    server_id,
-                    message_id,
-                    sender_id,
-                    mention_kind,
-                    summary,
-                    created_at,
-                    source,
-                    now,
-                ],
-            )?;
+                )?;
+                for item in items {
+                    let summary = truncate_chars(item.summary, MAX_MENTION_SUMMARY_CHARS);
+                    changed += stmt.execute(params![
+                        item.thread_id,
+                        item.server_id,
+                        item.message_id,
+                        item.sender_id,
+                        item.mention_kind,
+                        summary,
+                        item.created_at,
+                        item.source,
+                        now,
+                    ])?;
+                }
+            }
             if changed > 0 {
                 tx.execute(
                     "DELETE FROM mention_records WHERE id IN (\
@@ -316,7 +370,7 @@ impl Store {
                 )?;
             }
             tx.commit()?;
-            Ok(changed > 0)
+            Ok(changed)
         })
     }
 

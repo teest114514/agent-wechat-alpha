@@ -247,6 +247,7 @@ pub struct Store {
     pub server_id: String,
     db: Mutex<Connection>,
     admitted: Mutex<ControlState>,
+    extensions: extensions_db::ExtensionsPool,
     _lease: Arc<Lease>,
     snapshot: Option<read_snapshot::ReadSnapshot>,
 }
@@ -330,6 +331,7 @@ impl Store {
             server_id,
             db: Mutex::new(db),
             admitted: Mutex::new(Default::default()),
+            extensions: Default::default(),
             _lease: Arc::new(lease),
             snapshot: None,
         })

@@ -3,7 +3,7 @@ use super::*;
 
 impl Store {
     pub fn remove_account(&self, account: &str) -> Result<()> {
-        // All account sidecar writes also hold this lock and recheck registration.
+        // Control writes hold this lock; extension writes are drained before removal.
         let mut registry = self
             .db
             .lock()
@@ -27,6 +27,7 @@ impl Store {
             bail!("operation_in_progress");
         }
         control.close().map_err(|(_, error)| error)?;
+        self.extensions.evict(account);
         let tx = registry.transaction()?;
         // Retain profile paths, key references and IDs for recovery and prevent reuse
         // by an old account-scoped token. Only its display alias becomes available.

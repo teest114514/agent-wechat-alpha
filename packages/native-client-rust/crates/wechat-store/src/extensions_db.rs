@@ -2,7 +2,8 @@
 use crate::*;
 use anyhow::ensure;
 use rusqlite::{
-    params_from_iter, types::ToSqlOutput, OpenFlags, OptionalExtension, TransactionBehavior,
+    config::DbConfig, params_from_iter, types::ToSqlOutput, OpenFlags, OptionalExtension,
+    TransactionBehavior,
 };
 use std::time::Duration;
 
@@ -19,6 +20,129 @@ const LEGACY_TABLES: [&str; 9] = [
     "scheduled_summary_deliveries",
 ];
 const NOFOLLOW: OpenFlags = OpenFlags::SQLITE_OPEN_NOFOLLOW.union(OpenFlags::SQLITE_OPEN_NO_MUTEX);
+const COMPANIONS: [&str; 3] = [
+    "extensions.sqlite-wal",
+    "extensions.sqlite-shm",
+    "extensions.sqlite-journal",
+];
+
+type ExtensionsSlot = Arc<Mutex<Option<CachedExtensions>>>;
+type CompanionIdentities = [Option<FileIdentity>; COMPANIONS.len()];
+
+#[derive(Default)]
+pub(crate) struct ExtensionsPool {
+    slots: Mutex<BTreeMap<String, ExtensionsSlot>>,
+    removal_generation: AtomicU64,
+}
+
+struct CachedExtensions {
+    path: PathBuf,
+    identity: FileIdentity,
+    companions: CompanionIdentities,
+    migrated: bool,
+    conn: Connection,
+}
+
+impl ExtensionsPool {
+    fn slot(&self, account: &str, generation: Option<u64>) -> Result<Option<ExtensionsSlot>> {
+        let mut slots = self
+            .slots
+            .lock()
+            .map_err(|_| anyhow::anyhow!("extensions pool lock poisoned"))?;
+        if generation.is_some_and(|n| n != self.removal_generation.load(Ordering::Relaxed)) {
+            return Ok(None);
+        }
+        Ok(Some(slots.entry(account.to_owned()).or_default().clone()))
+    }
+
+    fn is_current(&self, account: &str, slot: &ExtensionsSlot) -> Result<bool> {
+        let slots = self
+            .slots
+            .lock()
+            .map_err(|_| anyhow::anyhow!("extensions pool lock poisoned"))?;
+        Ok(slots.get(account).is_some_and(|s| Arc::ptr_eq(s, slot)))
+    }
+
+    // The caller holds the registry lock. Detach first to fence queued users,
+    // then wait for an active operation before allowing removal to commit.
+    pub(crate) fn evict(&self, account: &str) {
+        let slot = {
+            let mut slots = self
+                .slots
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.removal_generation.fetch_add(1, Ordering::Relaxed);
+            slots.remove(account)
+        };
+        if let Some(slot) = slot {
+            slot.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+        }
+    }
+}
+
+fn file_identity(path: &Path) -> Result<Option<FileIdentity>> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    ensure!(
+        meta.is_file() && !wechat_platform::is_link(&meta),
+        "database family must contain regular files"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid has no arguments or memory requirements.
+        ensure!(
+            meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o077 == 0,
+            "database family must be private"
+        );
+        Ok(Some((meta.dev(), meta.ino())))
+    }
+    #[cfg(not(unix))]
+    {
+        ensure!(
+            wechat_platform::private_path(path)?,
+            "database family must be private"
+        );
+        Ok(Some(()))
+    }
+}
+
+fn companion_identities(path: &Path) -> Result<CompanionIdentities> {
+    let mut identities = [None; COMPANIONS.len()];
+    for (identity, name) in identities.iter_mut().zip(COMPANIONS) {
+        *identity = file_identity(&path.with_file_name(name))?;
+    }
+    Ok(identities)
+}
+
+#[cfg(unix)]
+fn detach_stale_companions(
+    path: &Path,
+    replaced: CompanionIdentities,
+    current: CompanionIdentities,
+) -> Result<()> {
+    let stale = current.map(|identity| identity.is_some() && replaced.contains(&identity));
+    if !stale.iter().any(|&s| s) {
+        return Ok(());
+    }
+    // Never replay an old WAL against a new main file, or silently discard it.
+    // Leave companions that arrived with the replacement alone.
+    let parent = path.parent().context("extension database needs a parent")?;
+    let preserved = wechat_platform::private_tempdir_in(parent, ".extensions-orphaned-")?.keep();
+    for (name, stale) in COMPANIONS.into_iter().zip(stale) {
+        if stale {
+            fs::rename(path.with_file_name(name), preserved.join(name))?;
+        }
+    }
+    wechat_platform::sync_dir(&preserved)?;
+    wechat_platform::sync_dir(parent)?;
+    Ok(())
+}
 
 fn table_exists(db: &Connection, name: &str) -> rusqlite::Result<bool> {
     db.query_row(
@@ -159,14 +283,18 @@ impl Store {
         Ok(agent.join("extensions.sqlite"))
     }
 
-    // Callers hold the registry lock and have rechecked registration.
-    fn extensions_db(&self, account: &str) -> Result<Connection> {
+    // Callers have checked registration and hold the account's extensions slot.
+    fn extensions_db(&self, account: &str) -> Result<CachedExtensions> {
         let path = self.extensions_path(account)?;
         let parent = path.parent().context("extension database needs a parent")?;
         wechat_platform::private_dir(parent)?;
         match fs::symlink_metadata(&path) {
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                ensure!(
+                    companion_identities(&path)?.iter().all(Option::is_none),
+                    "cannot create extension database with orphaned SQLite companions"
+                );
                 wechat_platform::OpenOptions::new()
                     .write(true)
                     .create_new(true)
@@ -178,8 +306,14 @@ impl Store {
             Err(e) => return Err(e.into()),
         }
         admission::validate_family(&path)?;
+        let identity = file_identity(&path)?.context("extension database disappeared")?;
         let mut db =
-            Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE | NOFOLLOW)?;
+            Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE | NOFOLLOW)?;
+        db.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+        ensure!(
+            file_identity(&path)? == Some(identity),
+            "extension database changed during open"
+        );
         db.busy_timeout(Duration::from_secs(2))?;
         db.pragma_update(None, "trusted_schema", false)?;
         let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
@@ -205,7 +339,57 @@ impl Store {
             tx.execute_batch(SCHEMA)?;
             tx.commit()?;
         }
-        Ok(db)
+        Ok(CachedExtensions {
+            companions: companion_identities(&path)?,
+            path,
+            identity,
+            migrated: false,
+            conn: db,
+        })
+    }
+
+    fn extensions_entry<'a>(
+        &self,
+        account: &str,
+        slot: &'a mut Option<CachedExtensions>,
+    ) -> Result<&'a mut CachedExtensions> {
+        if let Some(cached) = slot.as_ref() {
+            let current = (|| {
+                let path = self.extensions_path(account)?;
+                Ok(if path == cached.path {
+                    Some((file_identity(&path)?, companion_identities(&path)?))
+                } else {
+                    None
+                })
+            })();
+            match current {
+                Ok(Some((identity, companions)))
+                    if identity == Some(cached.identity)
+                        && companions == cached.companions
+                        && cached.migrated => {}
+                Ok(current) => {
+                    #[cfg(unix)]
+                    if let Some((identity, companions)) = current {
+                        if identity != Some(cached.identity) {
+                            // Keep the old identity available for a retry if a
+                            // rename fails. Close cannot checkpoint it afterward.
+                            detach_stale_companions(&cached.path, cached.companions, companions)?;
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    let _ = current;
+                    slot.take();
+                }
+                Err(error) => {
+                    slot.take();
+                    return Err(error);
+                }
+            }
+        }
+        if slot.is_none() {
+            *slot = Some(self.extensions_db(account)?);
+        }
+        Ok(slot.as_mut().expect("extensions connection cached"))
     }
 
     pub(crate) fn with_extensions_db<T>(
@@ -231,21 +415,47 @@ impl Store {
             }
             return f(db.as_mut().expect("extensions snapshot initialized"));
         }
-        let guard = self
-            .db
+        let slot = loop {
+            let generation = self.extensions.removal_generation.load(Ordering::Relaxed);
+            {
+                let guard = self
+                    .db
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("registry lock poisoned"))?;
+                Self::require_registered(&guard, account)?;
+            }
+            // A removal between the registry check and slot lookup must not
+            // let an already admitted caller recreate a removed account's slot.
+            if let Some(slot) = self.extensions.slot(account, Some(generation))? {
+                break slot;
+            }
+        };
+        let mut entry = slot
             .lock()
-            .map_err(|_| anyhow::anyhow!("registry lock poisoned"))?;
-        Self::require_registered(&guard, account)?;
-        let mut db = self.extensions_db(account)?;
-        if !has_migrated(&db)? {
+            .map_err(|_| anyhow::anyhow!("account extensions lock poisoned"))?;
+        ensure!(
+            self.extensions.is_current(account, &slot)?,
+            "account not found"
+        );
+        let cached = self.extensions_entry(account, &mut entry)?;
+        if !cached.migrated {
             // An extension method can be the first account operation after an
             // upgrade. Make old records visible before accepting new writes.
-            self.migrate_legacy_extensions_from_control(
-                account,
-                &self.account_dir(account)?.join("agent/control.sqlite"),
-            )?;
+            if !has_migrated(&cached.conn)? {
+                Self::migrate_legacy_extensions_from_control(
+                    &self.account_dir(account)?.join("agent/control.sqlite"),
+                    &mut cached.conn,
+                )?;
+            }
+            cached.companions = companion_identities(&cached.path)?;
+            cached.migrated = true;
         }
-        f(&mut db)
+        let result = f(&mut cached.conn);
+        if !cached.conn.is_autocommit() {
+            // The old per-call connection would have rolled this back on close.
+            entry.take();
+        }
+        result
     }
 
     // The original sidecar has passed scratch admission. Reserve its writer
@@ -256,27 +466,37 @@ impl Store {
         path: &Path,
         db: &mut Connection,
     ) -> Result<()> {
+        let slot = self
+            .extensions
+            .slot(account, None)?
+            .expect("unchecked slot lookup");
+        let mut entry = slot
+            .lock()
+            .map_err(|_| anyhow::anyhow!("account extensions lock poisoned"))?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
         ensure!(
             is_legacy_alpha_control_schema(&tx, version)?,
             "legacy account sidecar schema changed during admission"
         );
-        self.migrate_legacy_extensions_from_control(account, path)
+        let cached = self.extensions_entry(account, &mut entry)?;
+        cached.migrated = false;
+        Self::migrate_legacy_extensions_from_control(path, &mut cached.conn)
             .context("could not migrate legacy account extensions; control tables preserved")?;
         ensure!(
-            has_migrated(&self.extensions_db(account)?)?,
+            has_migrated(&cached.conn)?,
             "legacy extension copy not committed; control tables preserved"
         );
+        cached.companions = companion_identities(&cached.path)?;
         strip_tables(&tx)?;
         tx.commit()?;
+        cached.migrated = true;
         Ok(())
     }
 
     fn migrate_legacy_extensions_from_control(
-        &self,
-        account: &str,
         control_path: &Path,
+        dest: &mut Connection,
     ) -> Result<()> {
         match fs::symlink_metadata(control_path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -293,24 +513,29 @@ impl Store {
             return Ok(());
         }
 
-        let mut dest = self.extensions_db(account)?;
         // The copy must survive power loss before the other database can drop
         // its tables. Use FULL for this write only; normal opens use NORMAL.
         dest.pragma_update(None, "synchronous", "FULL")?;
-        let tx = dest.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if !has_migrated(&tx)? {
-            for table in LEGACY_TABLES {
-                if table_exists(&source, table)? {
-                    copy_table(&source, &tx, table)?;
+        let result = (|| -> Result<()> {
+            let tx = dest.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if !has_migrated(&tx)? {
+                for table in LEGACY_TABLES {
+                    if table_exists(&source, table)? {
+                        copy_table(&source, &tx, table)?;
+                    }
                 }
+                copy_sequences(&source, &tx)?;
+                tx.execute(
+                    "INSERT INTO extensions_meta(key,value) VALUES('legacy_control_migrated','1')",
+                    [],
+                )?;
             }
-            copy_sequences(&source, &tx)?;
-            tx.execute(
-                "INSERT INTO extensions_meta(key,value) VALUES('legacy_control_migrated','1')",
-                [],
-            )?;
-        }
-        tx.commit()?;
+            tx.commit()?;
+            Ok(())
+        })();
+        let restore = dest.pragma_update(None, "synchronous", "NORMAL");
+        result?;
+        restore?;
         wechat_platform::sync_dir(
             control_path
                 .parent()
@@ -387,6 +612,179 @@ mod tests {
             assert!(!table_exists(&db, table)?, "{table}");
         }
         Ok(())
+    }
+
+    #[test]
+    fn extension_connection_is_reused_without_holding_registry_lock() -> Result<()> {
+        let (_temp, store, _, _) = fixture()?;
+        store.with_extensions_db(ACCOUNT, |db| {
+            assert!(store.db.try_lock().is_ok());
+            assert!(db.db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE)?);
+            let trusted: bool = db.pragma_query_value(None, "trusted_schema", |r| r.get(0))?;
+            assert!(!trusted);
+            db.execute_batch("CREATE TEMP TABLE connection_probe(value TEXT NOT NULL);")?;
+            db.execute(
+                "INSERT INTO connection_probe VALUES ('same connection')",
+                [],
+            )?;
+            Ok(())
+        })?;
+        store.save_mcp_settings(
+            ACCOUNT,
+            &McpAccountSettings {
+                local_token: "saved".into(),
+                ..Default::default()
+            },
+        )?;
+        store.with_extensions_db(ACCOUNT, |db| {
+            let probe: String =
+                db.query_row("SELECT value FROM connection_probe", [], |r| r.get(0))?;
+            let token: String =
+                db.query_row("SELECT local_token FROM mcp_settings", [], |r| r.get(0))?;
+            assert_eq!(probe, "same connection");
+            assert_eq!(token, "saved");
+            Ok(())
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extension_connection_recovers_from_replaced_and_removed_main_file() -> Result<()> {
+        let (_temp, store, _, extensions) = fixture()?;
+        store.save_mcp_settings(
+            ACCOUNT,
+            &McpAccountSettings {
+                local_token: "old WAL".into(),
+                ..Default::default()
+            },
+        )?;
+        assert!(fs::metadata(extensions.with_file_name(COMPANIONS[0]))?.len() > 32);
+        let old_identity = file_identity(&extensions)?;
+        let replacement = extensions.with_file_name("replacement.sqlite");
+        wechat_platform::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&replacement)?;
+        let db = Connection::open(&replacement)?;
+        db.execute_batch(SCHEMA)?;
+        db.execute(
+            "INSERT INTO mcp_settings(singleton,local_token,updated_at) VALUES(1,'replacement','date')",
+            [],
+        )?;
+        drop(db);
+        fs::rename(&replacement, &extensions)?;
+        assert_ne!(file_identity(&extensions)?, old_identity);
+        assert_eq!(
+            store.load_mcp_settings(ACCOUNT)?.unwrap().local_token,
+            "replacement"
+        );
+
+        fs::remove_file(&extensions)?;
+        assert!(store.load_mcp_settings(ACCOUNT)?.is_none());
+        assert!(extensions.is_file());
+        store.save_mcp_settings(ACCOUNT, &McpAccountSettings::default())?;
+        assert!(store.load_mcp_settings(ACCOUNT)?.is_some());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cached_extensions_still_reject_insecure_database_families() -> Result<()> {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let (_temp, store, _, extensions) = fixture()?;
+        store.load_mcp_settings(ACCOUNT)?;
+        fs::set_permissions(&extensions, fs::Permissions::from_mode(0o644))?;
+        assert!(store.load_mcp_settings(ACCOUNT).is_err());
+        fs::set_permissions(&extensions, fs::Permissions::from_mode(0o600))?;
+        store.load_mcp_settings(ACCOUNT)?;
+
+        let journal = extensions.with_file_name(COMPANIONS[2]);
+        symlink(&extensions, &journal)?;
+        assert!(store.load_mcp_settings(ACCOUNT).is_err());
+        assert!(fs::symlink_metadata(&journal)?.is_symlink());
+        fs::remove_file(journal)?;
+        store.load_mcp_settings(ACCOUNT)?;
+        Ok(())
+    }
+
+    #[test]
+    fn removal_clears_the_slot_even_when_a_caller_still_holds_it() -> Result<()> {
+        let (_temp, store, _, _) = fixture()?;
+        store.load_mcp_settings(ACCOUNT)?;
+        let slot = store.extensions.slot(ACCOUNT, None)?.unwrap();
+        let generation = store.extensions.removal_generation.load(Ordering::Relaxed);
+        assert!(slot.lock().unwrap().is_some());
+        store.remove_account(ACCOUNT)?;
+        assert!(slot.lock().unwrap().is_none());
+        assert!(!store.extensions.is_current(ACCOUNT, &slot)?);
+        assert!(store.extensions.slot(ACCOUNT, Some(generation))?.is_none());
+        assert!(store.load_mcp_settings(ACCOUNT).is_err());
+        assert!(store.extensions.slots.lock().unwrap().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn batch_mentions_roll_back_on_sql_error_and_merge_and_trim_on_success() -> Result<()> {
+        let (_temp, store, _, _) = fixture()?;
+        let record = |server_id, created_at| NewMentionRecord {
+            thread_id: "group",
+            server_id,
+            message_id: None,
+            sender_id: None,
+            mention_kind: "all",
+            summary: "",
+            created_at,
+            source: "wcdb",
+        };
+        store.with_extensions_db(ACCOUNT, |db| {
+            db.execute_batch(
+                "CREATE TEMP TRIGGER fail_mention BEFORE INSERT ON mention_records
+                 WHEN NEW.server_id='fail' BEGIN SELECT RAISE(ABORT, 'fixture failure'); END;",
+            )?;
+            Ok(())
+        })?;
+        let error = store
+            .upsert_mention_records_batch(ACCOUNT, &[record("first", 1), record("fail", 2)])
+            .unwrap_err();
+        assert!(error.to_string().contains("fixture failure"));
+        assert_eq!(
+            store
+                .list_mention_records(ACCOUNT, &MentionQuery::default())?
+                .total,
+            0
+        );
+
+        let ids: Vec<_> = (0..=MAX_MENTION_RECORDS).map(|id| id.to_string()).collect();
+        let mut items: Vec<_> = (0..=MAX_MENTION_RECORDS)
+            .zip(&ids)
+            .map(|(time, id)| record(id, time))
+            .collect();
+        items.push(NewMentionRecord {
+            mention_kind: "direct",
+            summary: "merged",
+            sender_id: Some("sender"),
+            ..record(ids.last().unwrap(), MAX_MENTION_RECORDS)
+        });
+        assert_eq!(
+            store.upsert_mention_records_batch(ACCOUNT, &items)?,
+            items.len()
+        );
+        let page = store.list_mention_records(ACCOUNT, &MentionQuery::default())?;
+        assert_eq!(page.total, MAX_MENTION_RECORDS);
+        assert_eq!(page.items[0].server_id, *ids.last().unwrap());
+        assert_eq!(page.items[0].mention_kind, "direct");
+        assert_eq!(page.items[0].summary, "merged");
+        assert_eq!(page.items[0].sender_id.as_deref(), Some("sender"));
+        store.with_extensions_db(ACCOUNT, |db| {
+            let min: i64 =
+                db.query_row("SELECT min(created_at) FROM mention_records", [], |r| {
+                    r.get(0)
+                })?;
+            assert_eq!(min, 1);
+            Ok(())
+        })
     }
 
     #[test]
