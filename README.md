@@ -6,24 +6,30 @@ English | [简体中文](README.zh-CN.md)
 
 > 每次功能、架构或上游同步变动均按日期时间倒序置顶记录，方便快速掌握对 **macOS 桌面端（Tauri）**、**前端 UI**、**本地原生 Rust 后端（`wx`）** 等各层的影响范围与构建要求。
 
-### 2026-11-28 10:02 — 扩展库连接池复用与 WCDB 提及单事务批量写入优化
+### 2026-11-28 10:31 — 同步上游 `origin/main` 至 `53b9badc`（无头通话会话 CLI、纯语音静音信令、对端状态上报与 i18n/构建同步）
 
 #### 架构分层影响范围
 
 | 架构层 | 影响程度 | 平台相关性 | 核心变化概要 |
 | --- | --- | --- | --- |
-| **原生 Rust 后端 — 存储与同步层（`wechat-store`、`wechat-wcdb-sync`）** | **中** | 跨平台守护进程（WCDB 面向 macOS） | 为 `agent/extensions.sqlite` 新增按账号复用的连接缓存与尽早释放 `registry` 锁，删除账号时自动驱逐句柄；WCDB 群 `@` 提及索引改为单 `IMMEDIATE` 事务批量写入（`upsert_mention_records_batch`） |
-| **macOS 桌面客户端（Tauri Sidecar：`packages/desktop/src-tauri/`）** | **低** | macOS ARM64 | 同步重编 ARM64 Release 版 `wx 3.2.1` sidecar（无需修改 Tauri 外壳或前端代码） |
-| **前端 UI / OpenClaw 扩展 / npm CLI / 容器部署** | **无** | — | 均未改动 |
+| **原生 Rust 后端 — 通话核心与 CLI（`wechat-calls`、`wechat-core`、`wechat-api`、`wx`）** | **中** | 跨平台守护进程与 CLI | 合并上游 `#738`（`wx calls session` 无头通话会话控制、单聊对端 `peer_status` 上报、纯语音单聊 `SwitchAV` 静音同步、挂断收尾抗竞态、v4/v3 控制协议协商），并在 `wechat-core/src/calls/native.rs` 无损保留本地 `AppSession` 缓存、延迟 `AppAuth` 与主叫响铃期 UDP 预连接优化 |
+| **前端 UI / 多语言 / 文档（`packages/client-ui/`、`docs/`）** | **低** | 跨平台 | 合并上游 `#742` 翻译同步与 `#738` 未知通话事件前向兼容；所有已解耦的本地多语言、场景、扩展库、API 与桌面入口均实现零冲突自动合并 |
+| **构建与远程脚本（`scripts/`）** | **低** | 跨平台 | 合并上游 `#743` 远程构建工具脚本 |
 
 #### 各层具体改动与影响拆解
 
-- **本地原生 Rust 后端（`wechat-store`、`wechat-wcdb-sync`）**
-  - **扩展库连接复用与锁解耦**（`wechat-store/src/extensions_db.rs`、`lib.rs`、`account_removal.rs`、`read_snapshot.rs`）：每个账号复用一条已初始化的 `extensions.sqlite` 长连接（按文件 inode 校验变更自动重开，移除账号时清理），校验账号注册后立即释放 `registry` 锁，不再与主控制库争锁。
-  - **批量提及事务写入**（`wechat-store/src/chatlog_features.rs`、`wechat-wcdb-sync/src/lib.rs`）：新增 `upsert_mention_records_batch`，将 WCDB 增量同步中的多条 `@` 提及记录与单次上限裁剪合并进同一 `IMMEDIATE` 事务，避免逐条开事务与重复裁剪。
-  - **基准实测对比**（合成 128 条提及基准，对比解耦前旧实现）：纯索引中位耗时由 **38.1 ms 降至 0.28 ms**，含 checkpoint/fsync 总耗时由 **49.5 ms 降至 4.2 ms**，macOS 进程写入量由 **12.3 MiB 降至 268 KiB（-97.9%）**。
-- **兼容性与构建要求**
-  - **无 Schema 变动**，`interfaces/storage/account.txt` 仍与上游 `origin/main` 逐字节一致；已同步重编本地 ARM64 `wx 3.2.1` sidecar。
+- **通话核心无损合并（`packages/native-client-rust/crates/wechat-core/src/calls/native.rs`）**
+  - 44 个上游改动文件中 43 个零冲突自动合并；仅 `native.rs` 主叫单聊路径存在 3 处相邻行冲突，均采用叠加保留策略：拨号受理与进入 `Joined` 时补齐上游 `sink.peer_status(code)` 上报并保留 `start_caller_preconnect` / `PreconnectHandle` 预连接复用；通话控制循环采纳上游移除 `if is_video` 限制与 `let cam = is_video && cam;`（补齐纯语音单聊静音同步）并保留本地 `invalidate_app_session_on_error` 缓存失效保护。
+- **验证情况**
+  - `pnpm i18n check`、`pnpm typecheck`（7/7）、`pnpm build`（6/6）、`pnpm interfaces http ui storage --check`、`@agent-wechat/client-ui` 与 `@agent-wechat/agent-wechat` JS 测试、`agent-wechat-desktop`（69/69）、`wechat-api`（98/98）、`wechat-calls` / `wechat-store` / `wx-native` 与 `wechat-core::calls` 全部通过。
+
+<details>
+<summary><strong>2026-11-28 10:02 — 扩展库连接池复用与 WCDB 提及单事务批量写入优化（<code>905d63fd</code>）</strong></summary>
+
+- **存储层（`wechat-store`、`wechat-wcdb-sync`）**：为 `agent/extensions.sqlite` 新增按账号复用的连接缓存（inode 校验 + 删除账号驱逐句柄）与尽早释放 `registry` 锁；新增单 `IMMEDIATE` 事务批量写入 `upsert_mention_records_batch`，128 条合成提及索引中位耗时 38.1 ms → 0.28 ms，含 checkpoint/fsync 49.5 ms → 4.2 ms，macOS 进程写入量 12.3 MiB → 268 KiB（-97.9%）。
+- **macOS Sidecar**：重编并同步 ARM64 Release 版 `wx 3.2.1` sidecar，并更新本机 `/Applications/AgentWechat.app`。
+
+</details>
 
 <details>
 <summary><strong>2026-11-28 09:49 — 一、二阶段上游代码深度解耦（独立扩展库、多语言/场景覆盖层、入口瘦身）（<code>aabc59f0</code>）</strong></summary>
