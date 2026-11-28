@@ -1,3 +1,38 @@
+-- Local recall content retention snapshots and group mention records.
+-- Snapshots preserve original message content before recall projection clears
+-- the official profile row, without altering existing recall compliance routes.
+CREATE TABLE IF NOT EXISTS recalled_snapshots(
+    thread_id TEXT NOT NULL,
+    server_id TEXT NOT NULL,
+    message_id TEXT,
+    sender_id TEXT,
+    message_type INTEGER NOT NULL,
+    app_message_type INTEGER,
+    original_body TEXT,
+    original_quote_json TEXT,
+    original_link_json TEXT,
+    media_summary_json TEXT,
+    created_at INTEGER,
+    captured_at TEXT NOT NULL,
+    PRIMARY KEY(thread_id, server_id)
+);
+CREATE INDEX IF NOT EXISTS recalled_snapshots_captured ON recalled_snapshots(captured_at DESC);
+
+CREATE TABLE IF NOT EXISTS mention_records(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    thread_id TEXT NOT NULL,
+    server_id TEXT NOT NULL,
+    message_id TEXT,
+    sender_id TEXT,
+    mention_kind TEXT NOT NULL CHECK(mention_kind IN ('direct', 'all')),
+    summary TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    source TEXT NOT NULL DEFAULT 'agent',
+    indexed_at TEXT NOT NULL,
+    UNIQUE(thread_id, server_id)
+);
+CREATE INDEX IF NOT EXISTS mention_records_order ON mention_records(created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS mention_records_kind ON mention_records(mention_kind, created_at DESC, id DESC);
 -- Per-account local & remote MCP settings, keyword push rules/logs,
 -- and scheduled chat summary LLM config, rules, and job history.
 
@@ -94,5 +129,24 @@ CREATE TABLE IF NOT EXISTS scheduled_summary_jobs(
     updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS scheduled_summary_jobs_created ON scheduled_summary_jobs(created_at DESC);
+CREATE TABLE IF NOT EXISTS scheduled_summary_deliveries(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id TEXT NOT NULL,
+    rule_id TEXT NOT NULL,
+    rule_name TEXT NOT NULL,
+    recipient_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    error TEXT,
+    is_test INTEGER NOT NULL DEFAULT 0,
+    sent_at INTEGER NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS scheduled_summary_deliveries_job ON scheduled_summary_deliveries(job_id, id DESC);
+CREATE INDEX IF NOT EXISTS scheduled_summary_deliveries_sent ON scheduled_summary_deliveries(sent_at DESC, id DESC);
 
-PRAGMA user_version=17;
+CREATE TABLE extensions_meta(
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+PRAGMA user_version=1;

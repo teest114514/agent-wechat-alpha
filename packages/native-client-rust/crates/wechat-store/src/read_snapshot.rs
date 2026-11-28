@@ -2,6 +2,12 @@
 use crate::*;
 use rusqlite::OpenFlags;
 
+pub(crate) struct ReadSnapshot {
+    pub(crate) account: String,
+    pub(crate) control: Mutex<Connection>,
+    pub(crate) extensions: Mutex<Option<Connection>>,
+}
+
 fn pin(path: &Path) -> Result<Connection> {
     let metadata = fs::symlink_metadata(path)?;
     anyhow::ensure!(
@@ -33,9 +39,19 @@ impl Store {
             .lock()
             .map_err(|_| anyhow::anyhow!("registry lock poisoned"))?
             .pragma_update(None, "journal_mode", "WAL")?;
-        let control = self.control(account, |db| {
+        let (control, extensions) = self.control(account, |db| {
             db.pragma_update(None, "journal_mode", "WAL")?;
-            pin(&self.account_dir(account)?.join("agent/control.sqlite"))
+            let control = pin(&self.account_dir(account)?.join("agent/control.sqlite"))?;
+            let path = self.extensions_path(account)?;
+            let extensions = match fs::symlink_metadata(&path) {
+                Ok(_) => {
+                    admission::validate_family(&path)?;
+                    Some(pin(&path)?)
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e.into()),
+            };
+            Ok((control, extensions))
         })?;
         let db = pin(&self.root.join("registry.sqlite"))?;
         Self::require_registered(&db, account)?;
@@ -45,7 +61,11 @@ impl Store {
             db: Mutex::new(db),
             admitted: Mutex::new(Default::default()),
             _lease: self._lease.clone(),
-            snapshot: Some((account.into(), Mutex::new(control))),
+            snapshot: Some(ReadSnapshot {
+                account: account.into(),
+                control: Mutex::new(control),
+                extensions: Mutex::new(extensions),
+            }),
         })
     }
 

@@ -212,27 +212,28 @@ pub(crate) fn start_sampling(app: tauri::AppHandle) {
             }
             if let Some(pids) = discovery {
                 desktop
+                    .alpha
                     .performance
                     .counters
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())
                     .webkit_pids = pids;
             }
-            desktop.performance.sample(&desktop.hub_pid);
+            desktop.alpha.performance.sample(&desktop.hub_pid);
         }
     });
 }
 
 #[tauri::command]
 pub(crate) fn desktop_performance_mark_ready(state: tauri::State<'_, crate::Desktop>) {
-    state.performance.note_ready();
+    state.alpha.performance.note_ready();
 }
 
 #[tauri::command]
 pub(crate) fn desktop_performance_runtime(
     state: tauri::State<'_, crate::Desktop>,
 ) -> RuntimeSnapshot {
-    state.performance.snapshot()
+    state.alpha.performance.snapshot()
 }
 
 #[derive(Serialize)]

@@ -36,6 +36,17 @@ test('the work list carries the English and current text for missing and stale i
   assert.equal(work['zh-CN'].docs[0].translation, 'docs/src/content/docs/zh-cn/setup/run.mdx');
 });
 
+test('the upstream bot does not put alpha-owned keys in base catalogs', () => {
+  const result = { 'zh-CN': { ui: { missing: ['app.extra', 'app.base'], stale: ['app.hello'] } } };
+  const en = { 'app.extra_one': 'Extra', 'app.extra_other': 'Extras', 'app.base': 'Base', 'app.hello': 'Hello' };
+  const overlays = {
+    en: { catalog: { 'app.extra_one': 'Extra', 'app.extra_other': 'Extras' } },
+    'zh-CN': { catalog: { 'app.hello': '你好' } },
+  };
+  const work = planWork(result, { en, catalogs: {}, overlays, pages: {} });
+  assert.deepEqual(work['zh-CN'].ui.map(item => item.key), ['app.base']);
+});
+
 test('the pull request body lists counts, dropped items and the back-translation', () => {
   const work = { 'zh-CN': { ui: [{}, {}], docs: [{}] } };
   const body = prBody({ work, report: { dropped: ['zh-CN: app.hello'], restored: ['README.md'] }, source: '12', backTranslation: '### zh-CN\n- `app.hello`: Hello' });

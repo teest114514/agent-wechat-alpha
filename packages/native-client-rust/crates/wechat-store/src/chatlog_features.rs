@@ -106,8 +106,12 @@ fn parse_cursor(cursor: &str) -> Result<(i64, i64)> {
     let Some((ts, id)) = cursor.split_once(':') else {
         bail!("invalid_cursor");
     };
-    let ts = ts.parse::<i64>().map_err(|_| anyhow::anyhow!("invalid_cursor"))?;
-    let id = id.parse::<i64>().map_err(|_| anyhow::anyhow!("invalid_cursor"))?;
+    let ts = ts
+        .parse::<i64>()
+        .map_err(|_| anyhow::anyhow!("invalid_cursor"))?;
+    let id = id
+        .parse::<i64>()
+        .map_err(|_| anyhow::anyhow!("invalid_cursor"))?;
     if id <= 0 {
         bail!("invalid_cursor");
     }
@@ -141,7 +145,7 @@ impl Store {
             .as_ref()
             .map(serde_json::to_string)
             .transpose()?;
-        self.control(account, |db| {
+        self.with_extensions_db(account, |db| {
             let tx = db.transaction()?;
             let inserted = tx.execute(
                 "INSERT OR IGNORE INTO recalled_snapshots(\
@@ -183,7 +187,7 @@ impl Store {
         thread_id: &str,
         server_id: &str,
     ) -> Result<Option<RecalledSnapshot>> {
-        self.control(account, |db| {
+        self.with_extensions_db(account, |db| {
             let row = db
                 .query_row(
                     "SELECT thread_id,server_id,message_id,sender_id,message_type,app_message_type,\
@@ -207,7 +211,7 @@ impl Store {
             return Ok(Default::default());
         }
         anyhow::ensure!(targets.len() <= 200, "invalid_recall_query");
-        self.control(account, |db| {
+        self.with_extensions_db(account, |db| {
             let mut result = std::collections::BTreeMap::new();
             let mut stmt = db.prepare(
                 "SELECT thread_id,server_id,message_id,sender_id,message_type,app_message_type,\
@@ -236,7 +240,7 @@ impl Store {
         if !(1..=200).contains(&limit) {
             bail!("invalid_request");
         }
-        self.control(account, |db| {
+        self.with_extensions_db(account, |db| {
             let items = if let Some(thread) = thread_id {
                 let mut stmt = db.prepare(
                     "SELECT thread_id,server_id,message_id,sender_id,message_type,app_message_type,\
@@ -274,15 +278,13 @@ impl Store {
         created_at: i64,
         source: &str,
     ) -> Result<bool> {
-        if thread_id.is_empty()
-            || server_id.is_empty()
-            || !matches!(mention_kind, "direct" | "all")
+        if thread_id.is_empty() || server_id.is_empty() || !matches!(mention_kind, "direct" | "all")
         {
             bail!("invalid_mention_record");
         }
         let summary = truncate_chars(summary, MAX_MENTION_SUMMARY_CHARS);
         let now = chrono::Utc::now().to_rfc3339();
-        self.control(account, |db| {
+        self.with_extensions_db(account, |db| {
             let tx = db.transaction()?;
             let changed = tx.execute(
                 "INSERT INTO mention_records(\
@@ -341,7 +343,7 @@ impl Store {
             .filter(|s| !s.is_empty())
             .map(|s| format!("%{}%", s.to_lowercase()));
 
-        self.control(account, |db| {
+        self.with_extensions_db(account, |db| {
             let mut conditions = Vec::new();
             let mut count_params: Vec<rusqlite::types::Value> = Vec::new();
 
@@ -489,7 +491,10 @@ mod tests {
             .recalled_snapshot("acc", "peer_a", "10001")
             .unwrap()
             .unwrap();
-        assert_eq!(loaded.original_body.as_deref(), Some("secret original text"));
+        assert_eq!(
+            loaded.original_body.as_deref(),
+            Some("secret original text")
+        );
     }
 
     #[test]

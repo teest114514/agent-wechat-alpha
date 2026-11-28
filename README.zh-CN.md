@@ -6,34 +6,41 @@
 
 > 每次功能、架构或上游同步变动均按日期时间倒序置顶记录，方便快速掌握对 **macOS 桌面端（Tauri）**、**前端 UI**、**本地原生 Rust 后端（`wx`）** 等各层的影响范围与构建要求。
 
-### 2026-11-28 00:57 — macOS 本地性能监控、回环媒体预览流、非阻塞密钥/历史就绪检测与本地缓存瘦身
+### 2026-11-28 09:49 — 一、二阶段上游代码深度解耦（独立扩展库、多语言/场景覆盖层、入口瘦身）
 
 #### 架构分层影响范围
 
 | 架构层 | 影响程度 | 平台相关性 | 核心变化概要 |
 | --- | --- | --- | --- |
-| **macOS 桌面客户端（Tauri 外壳：`packages/desktop/src-tauri/`）** | **高** | **macOS 强相关** | 新增只读性能监控（进程树 CPU/RSS、启动耗时、桌面/Hub/WebKit 累计磁盘读写、按类型存储占比）、仅限 `127.0.0.1` 的无凭据媒体流式预览代理（`preview_http.rs` + `tauri.macos.conf.json`）及密钥就绪并发限流与超时保护 |
-| **前端 UI 层（`packages/client-ui/`、`interfaces/ui/scenes.txt`）** | **高** | macOS 桌面 WebView + Web 端 | 侧边栏与设置新增性能监控入口（`performance-monitor.tsx`）；图片/视频预览直连本地回环流；媒体缓存访问时间与文件内容分离避免读触发回写；有界超时读队列（`bounded-read.ts`）；修复联系人/视频号预览与头像缓存内存驻留；展示 Chatlog 配置发现状态 |
-| **原生 Rust 后端 — WCDB 同步与 API 层（`wechat-wcdb-sync`、`wechat-api`）** | **中-高** | 跨平台守护进程（WCDB 面向 macOS） | 镜像库新增 `wcdb_mirror_state`（`user_version = 9`）与 `source_generation` 防跨源串扰；条件 `WHERE` 更新减少无效写入与 FTS5 重触发；`reconcile_now` 手动全量对账；只读就绪检查并发槽位与 `spawn_blocking` 异步解耦 |
-| **共享 SDK / CLI 测试（`packages/shared/`、`packages/cli/`）** | **低** | 跨平台 | 补充 `ChatlogConfigDiscovery` 状态字段与 `native-runtime` 测试同步 |
-| **OpenClaw 扩展 / 容器部署** | **无** | — | `packages/openclaw-extension`、`deploy/native` 均未改动 |
+| **原生 Rust 后端 — 存储层（`wechat-store`、`interfaces/storage/account.txt`）** | **高** | 跨平台守护进程 | 将自研 `V016`~`V018` 共 9 张表迁出上游 `control.sqlite`，独立至 `accounts/<id>/agent/extensions.sqlite`（`0600` + WAL），附带旧库只读无损迁移；`migrations/account/` 与 `account.txt` 归零对齐 `origin/main`（`V015`） |
+| **原生 Rust 后端 — HTTP 入口（`wechat-api`）** | **中** | 跨平台守护进程 | 将 WCDB 状态、回退查询、路由合并与测试抽入独立 `src/alpha_ext.rs`，`wechat-api/src/lib.rs` 相对上游差异由 **493 行压降至 76 行（-85%）** |
+| **前端 UI 与 i18n / 场景工具（`packages/client-ui/`、`scripts/i18n/`）** | **高** | 桌面 WebView + Web 端 | 拆分 `locales/alpha.{en,zh-CN,zh-CN.meta}.json` 与 `scenes/alpha-scenes.mjs`，原 `en.json`/`zh-CN.json`/`zh-CN.meta.json` 归零对齐上游；恢复 `desktop-updates.tsx` 原样并用单行开关禁用；将 `main.tsx` 定制逻辑抽至 `src/alpha/`，差异由 **1,060 行压降至 158 行（-85%）** |
+| **macOS 桌面客户端（Tauri 外壳：`packages/desktop/src-tauri/`）** | **中** | macOS ARM64 | 新增 `src/alpha.rs` 聚合性能监控/媒体预览/截图状态与命令，`main.rs` 相对上游差异由 **304 行压降至 62 行（-80%）**；同步 `i18n.rs` 支持 `alpha` 覆盖层并重编同步 ARM64 `wx 3.2.1` sidecar |
+| **OpenClaw 扩展 / npm CLI / 容器部署** | **无** | — | `packages/openclaw-extension`、`packages/cli`、`deploy/native` 均未改动 |
 
 #### 各层具体改动与影响拆解
 
-- **macOS 桌面客户端（`packages/desktop/src-tauri/`）**
-  - **本地只读性能监控**（`src/performance.rs`、`src/main.rs`）：持续采样桌面主进程、本地 Hub 与经归属校验的 WebKit 网络进程累计磁盘读写，记录首屏就绪与本地 Hub 启动耗时，支持按类别统计逻辑体积与实际块占用并暴露给前端弹窗/设置面板。
-  - **回环媒体流式预览代理**（`src/preview_http.rs`、`tauri.macos.conf.json`、`Cargo.toml`、`build.rs`）：仅监听 `127.0.0.1:0`、按随机 UUID 租约流式代理本地 Hub 已校验图片与 MP4 Range 播放，严校 `Host`/无查询串/响应头，WebKit 端全程不接触本地路径与 Hub 密钥；切 Hub 或退出时自动吊销租约。
-  - **就绪检查防阻塞**（`src/wechat_capture.rs`）：为 `desktop_wechat_profile_readiness` 增加并发信号量与 Hub 探测 4 秒超时，防止就绪检测长时间卡死。
-- **前端 UI 层（`packages/client-ui/`、`packages/shared/`）**
-  - **性能面板与导航**（`src/performance-monitor.tsx`、`src/performance-monitor.css`、`src/desktop-ui.tsx`、`src/main.tsx`、`src/desktop.ts`）：支持从桌面侧边栏直接打开监控弹窗，实时展示启动耗时、磁盘 I/O、进程树与存储分布，并补齐中英文文案与 UI 场景。
-  - **缓存与媒体链路优化**（`src/browser-cache.ts`、`src/media-preview-cache.ts`、`src/media.tsx`、`src/avatar-cache.ts`、`src/bounded-read.ts`、`src/message-presentation.ts`）：媒体预览支持本地回环流并保留远端/不兼容降级；访问时间元数据与缓存正文分离减少写放大；头像失败可重试且不再无限常驻内存；恢复名片与视频号预览展示。
-  - **非阻塞就绪与 Chatlog 状态**（`src/wcdb-sync-panel.tsx`、`src/account-key-status.tsx`、`src/wechat-preparation.tsx`、`packages/shared/src/chatlog-extensions.ts`）：将密钥就绪检查与同步统计解耦，清晰展示本机 Chatlog 配置文件发现/可读/账号匹配状态，支持不重置表单原地重新检测。
-- **本地原生 Rust 后端（`packages/native-client-rust/crates/wechat-wcdb-sync/`、`wechat-api/`）**
-  - **防串源与低写放大**（`src/store.rs`、`src/sync.rs`、`src/lib.rs`、`src/keys.rs`）：引入 `wcdb_mirror_state`（`user_version = 9`）追踪数据源代数与索引修订，切换目录时隔离旧镜像与 checkpoint；仅在消息实质变更时写入与触发 FTS5；手动同步走 `reconcile_now` 复核历史就地编辑；线程单聊读取改为 `try_lock` 不阻塞活跃同步。
-  - **异步解耦与并发限流**（`wechat-api/src/chatlog_routes.rs`、`wechat-api/src/lib.rs`）：将账号列表、目录发现与会话叠加层 SQLite 查询迁入 `spawn_blocking`，并为密钥就绪接口增加并发信号量（上限 2）防止阻塞工作线程。
-- **兼容性与构建要求**
-  - WCDB 本地镜像库自动从 `user_version = 8` 幂等升级至 `9`（原子事务，不影响原生微信库及 `agent-wechat` 主账号库）；
-  - 因同时更新了 `wechat-wcdb-sync` / `wechat-api` 与 `packages/desktop` / `packages/client-ui`，后续发版打包 Mac 桌面端前需同步重编 ARM64 `wx` sidecar。
+- **存储层彻底消除上游迁移冲突（`wechat-store`）**
+  - 新增 `src/extensions_db.rs` 与 `src/extensions_schema.sql`，将 `recalled_snapshots`、`mention_records`、`mcp_settings`、`keyword_push_*`、`summary_llm_config`、`scheduled_summary_*` 全部迁入账号专属的 `agent/extensions.sqlite`；28 个公开 `Store` 方法签名 100% 保持不变。
+  - 删除 `migrations/account/V016..V018` 并恢复 `ACCOUNT_SCHEMA_VERSION = 15`；打开旧版 Alpha `control.sqlite`（`v16..v18` 且含旧扩展表）时，先只读拷贝全部数据提交到 `extensions.sqlite`，再安全回退 `control.sqlite` 至 `v15`（未知新版本仍被 admission 拒绝）。
+- **多语言、场景与前端入口瘦身（`packages/client-ui/`、`scripts/i18n/`、`desktop/src-tauri/src/i18n.rs`）**
+  - `locales/en.json`、`zh-CN.json`、`zh-CN.meta.json` 与 `desktop-updates.tsx` 恢复为与 `origin/main` 逐字节一致；`i18n.ts`、`i18n.rs`、`scripts/i18n/index.mjs` 自动叠加 `alpha.*` 覆盖层并通过 `pnpm i18n check`。
+  - 12 个自研 UI 场景迁入 `scenes/alpha-scenes.mjs`，`scenes.mjs` 仅留 6 行接入，`interfaces/ui/scenes.txt` 零漂移。
+  - `main.tsx` 定制逻辑抽离为 `src/alpha/` 插槽模块，静态文案与 DOM/ARIA 属性保持 100% 一致。
+- **后端与桌面入口挂载化（`wechat-api/src/alpha_ext.rs`、`desktop/src-tauri/src/alpha.rs`）**
+  - `wechat-api/src/lib.rs` 仅留薄钩子与 `alpha_ext::merge_routes`；`desktop/src-tauri/src/main.rs` 仅持有一个 `AlphaDesktop` 字段与单行生命周期钩子，全部 62 个 Tauri 命令名及顺序保持不变。
+- **兼容性与回滚说明**
+  - 本机已运行旧版 Alpha 数据的用户升级后自动完成无损迁移（从 `control.sqlite` 复制至 `agent/extensions.sqlite`）；
+  - 本机 ARM64 `wx 3.2.1` sidecar 已同步重编就绪（`bce351e2...7bf5188`），并保留备份分支 `backup/pre-decouple-p1-p2`。
+
+<details>
+<summary><strong>2026-11-28 00:57 — macOS 本地性能监控、回环媒体预览流、非阻塞密钥/历史就绪检测与本地缓存瘦身（<code>9b774930</code>）</strong></summary>
+
+- **macOS 桌面客户端（`packages/desktop/src-tauri/`）**：新增只读性能监控（`performance.rs`，进程树/启动耗时/桌面+Hub+WebKit 磁盘读写/存储分布）、仅限 `127.0.0.1` 的无凭据媒体流式预览代理（`preview_http.rs` + `tauri.macos.conf.json`）及就绪检查限流/超时。
+- **前端 UI 层（`packages/client-ui/`）**：新增侧边栏与设置性能监控面板、媒体缓存访问时间与文件分离、有界超时读队列（`bounded-read.ts`）、名片与视频号预览修复、Chatlog 发现状态展示。
+- **原生 Rust 后端（`wechat-wcdb-sync`、`wechat-api`）**：`wcdb_mirror_state`（`user_version = 9`）与 `source_generation` 防跨源串扰、条件 `WHERE` 低写放大更新、`reconcile_now` 手动对账、`spawn_blocking` 异步解耦与就绪并发槽位。
+
+</details>
 
 <details>
 <summary><strong>2026-11-27 18:55 — 登录前本机聊天记录与密钥准备流、账号选择卡实时密钥状态与 macOS 桌面发布（<code>50a3463b</code>）</strong></summary>

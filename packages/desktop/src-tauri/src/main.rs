@@ -1,4 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod alpha;
 mod calls;
 mod config;
 mod credentials;
@@ -62,11 +63,9 @@ pub struct Desktop {
     /// Process ID of this device's hub while it runs or starts, else 0. It is
     /// read without the `inner` lock when the app ends.
     hub_pid: AtomicU32,
-    performance: performance::PerformanceRuntime,
-    media_previews: tokio::sync::OnceCell<preview_http::Proxy>,
     notifications: notifications::Notifications,
     calls: calls::CallManager,
-    screenshot: screenshot::ScreenshotController,
+    alpha: alpha::AlphaDesktop,
 }
 /// How long an ending app waits for its hub to stop.
 #[cfg(unix)]
@@ -143,9 +142,8 @@ impl Desktop {
             .await;
             match started {
                 Ok(owned) => {
-                    self.performance.note_hub_started(beginning.elapsed());
-                    #[cfg(target_os = "macos")]
-                    self.performance.sample(&self.hub_pid);
+                    self.alpha
+                        .note_hub_started(beginning.elapsed(), &self.hub_pid);
                     inner.hub = Some(owned);
                     inner.local_error = None;
                 }
@@ -174,44 +172,6 @@ impl Desktop {
         }
         Ok(())
     }
-    pub(crate) async fn ensure_local_hub_running(&self) -> Result<Arc<Active>> {
-        let mut inner = self.inner.lock().await;
-        let active = inner
-            .active
-            .clone()
-            .filter(|active| active.connection.local)
-            .context("This device's hub is no longer selected")?;
-        if self.quit.load(Ordering::Acquire) != 0 {
-            bail!("The desktop app is shutting down");
-        }
-        if let Some(owned) = inner.hub.as_mut() {
-            if owned.child.try_wait()?.is_none() {
-                return Ok(active);
-            }
-            inner.hub = None;
-            self.hub_pid.store(0, Ordering::Release);
-        }
-        let key = credentials::read(&inner.config.installation_id, &active.connection.id)?
-            .context("The local hub access key is missing; restore it before starting this hub")?;
-        self.start_local(&mut inner, Zeroizing::new(key.to_string()))
-            .await?;
-        let owned = inner.hub.as_ref().context("Missing owned local hub")?;
-        let mut connection = owned.connection.clone();
-        connection.server_id = Some(
-            owned.identity["serverId"]
-                .as_str()
-                .context("Missing hub identity")?
-                .into(),
-        );
-        let active = Arc::new(Active {
-            http: hub::http(&connection)?,
-            connection,
-            key,
-        });
-        self.revoke_media_previews();
-        inner.active = Some(active.clone());
-        Ok(active)
-    }
     /// Starts this device's hub if the user keeps it running while another hub
     /// is selected. Selecting "This device" starts it through `activate`.
     async fn resume_local(&self) -> Result<()> {
@@ -225,20 +185,14 @@ impl Desktop {
     }
     /// Stops this device's hub if it runs. Callers cancel open requests first.
     async fn stop_local(&self, inner: &mut Inner) -> Result<()> {
-        self.revoke_media_previews();
+        self.alpha.revoke_media_previews();
         if let Some(owned) = inner.hub.as_mut() {
-            #[cfg(target_os = "macos")]
-            self.performance.sample(&self.hub_pid);
+            self.alpha.sample_hub(&self.hub_pid);
             hub::stop(owned).await?;
         }
         inner.hub = None;
         self.hub_pid.store(0, Ordering::Release);
         Ok(())
-    }
-    fn revoke_media_previews(&self) {
-        if let Some(proxy) = self.media_previews.get() {
-            proxy.revoke_all();
-        }
     }
     /// Stops this device's hub once nothing needs it, such as after switching
     /// to another hub. A hub that refuses to stop stays owned and stops at Quit.
@@ -263,7 +217,7 @@ impl Desktop {
     /// is gone; this only starts that sooner, so a quick relaunch finds the
     /// local port free. It never blocks longer than [`EXIT_WAIT`].
     fn stop_hub_now(&self) {
-        self.revoke_media_previews();
+        self.alpha.revoke_media_previews();
         let pid = self.hub_pid.swap(0, Ordering::AcqRel);
         if pid == 0 {
             return;
@@ -347,7 +301,7 @@ impl Desktop {
         inner.config.connections.push(connection);
         inner.config.active = Some(id.into());
         inner.config.save(&self.config_file)?;
-        self.revoke_media_previews();
+        self.alpha.revoke_media_previews();
         inner.active = Some(active);
         drop(inner);
         if switching_hub {
@@ -377,37 +331,6 @@ impl Desktop {
 async fn desktop_bootstrap(state: State<'_, Desktop>) -> Result<Option<Session>, String> {
     state.bootstrap().await.map_err(|error| error.to_string())
 }
-/// Opens the official app through macOS Launch Services, without attaching to it.
-#[tauri::command]
-async fn desktop_open_official_wechat(state: State<'_, Desktop>) -> Result<(), String> {
-    if !state
-        .inner
-        .lock()
-        .await
-        .active
-        .as_ref()
-        .is_some_and(|active| active.connection.local)
-    {
-        return Err("WeChat preparation is only available on this device's hub".into());
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        let status = tokio::process::Command::new("/usr/bin/open")
-            .args(["-b", "com.tencent.xinWeChat"])
-            .status()
-            .await
-            .map_err(|_| "Could not open WeChat")?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err("Could not open WeChat".into())
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    Err("Opening WeChat is only supported on macOS".into())
-}
-
 #[tauri::command]
 async fn desktop_local(state: State<'_, Desktop>) -> Result<Session, String> {
     let result = async {
@@ -473,108 +396,6 @@ async fn desktop_remote(
     .await;
     result.map_err(|error: anyhow::Error| error.to_string())
 }
-#[derive(serde::Serialize)]
-struct PreviewLease {
-    ticket: String,
-    url: String,
-}
-
-#[tauri::command]
-async fn desktop_media_preview_open(
-    window: tauri::WebviewWindow,
-    state: State<'_, Desktop>,
-    connection_id: String,
-    account_id: String,
-    asset_id: String,
-    content_type: String,
-    byte_length: u64,
-    sha256: String,
-) -> Result<Option<PreviewLease>, String> {
-    if !cfg!(target_os = "macos") || window.label() != "main" {
-        return Ok(None);
-    }
-    Ok(open_media_preview(
-        &state, connection_id, account_id, asset_id, content_type, byte_length, sha256,
-    )
-    .await)
-}
-
-async fn open_media_preview(
-    state: &Desktop,
-    connection_id: String,
-    account_id: String,
-    asset_id: String,
-    content_type: String,
-    byte_length: u64,
-    sha256: String,
-) -> Option<PreviewLease> {
-    if sha256.len() != 64
-        || !sha256
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
-        return None;
-    }
-    let active = state
-        .inner
-        .lock()
-        .await
-        .active
-        .as_ref()
-        .filter(|a| a.connection.id == connection_id && a.connection.local)
-        .cloned()?;
-    let target = preview_http::Target {
-        client: active.http.clone(),
-        key: active.key.clone(),
-        url: preview_http::Target::path(
-            crate::config::endpoint(&active.connection.endpoint).ok()?,
-            &account_id,
-            &asset_id,
-        )?,
-        content_type,
-        length: byte_length,
-        etag: format!("\"{sha256}\""),
-    };
-    // Opening a chat can request many images; keep simultaneous native
-    // integrity probes bounded rather than flooding the Hub's readers.
-    static PROBES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
-    let permit = tokio::time::timeout(std::time::Duration::from_secs(2), PROBES.acquire())
-        .await
-        .ok()?
-        .ok()?;
-    let verified = target.probe().await;
-    drop(permit);
-    if !verified {
-        return None;
-    }
-    let server = state
-        .media_previews
-        .get_or_try_init(preview_http::Proxy::start)
-        .await
-        .ok()?;
-    let inner = state.inner.lock().await;
-    if !inner
-        .active
-        .as_ref()
-        .is_some_and(|now| Arc::ptr_eq(now, &active))
-        || state.quit.load(std::sync::atomic::Ordering::Acquire) != 0
-    {
-        return None;
-    }
-    let (ticket, url) = server.issue(target)?;
-    Some(PreviewLease {
-        ticket: ticket.to_string(),
-        url,
-    })
-}
-
-#[tauri::command]
-fn desktop_media_preview_close(state: State<'_, Desktop>, ticket: String) {
-    if let (Some(server), Ok(id)) = (state.media_previews.get(), uuid::Uuid::parse_str(&ticket)) {
-        server.revoke(id);
-    }
-}
-
 #[tauri::command]
 async fn desktop_select(state: State<'_, Desktop>, id: String) -> Result<Session, String> {
     state.activate(&id).await.map_err(|error| error.to_string())
@@ -621,42 +442,6 @@ async fn desktop_settings(state: State<'_, Desktop>) -> Result<Settings, String>
             .as_ref()
             .is_some_and(|error| error.leftover),
     })
-}
-#[tauri::command]
-async fn desktop_screenshot_settings(
-    app: tauri::AppHandle,
-    state: State<'_, Desktop>,
-    settings: screenshot::ScreenshotSettings,
-) -> Result<(), String> {
-    let mut inner = state.inner.lock().await;
-    let mut next = inner.config.clone();
-    next.screenshot_shortcut_enabled = settings.enabled;
-    next.screenshot_mode = settings.mode;
-    next.screenshot_clipboard_only = settings.clipboard_only;
-    next.validate().map_err(|error| error.to_string())?;
-    next.save(&state.config_file)
-        .map_err(|error| error.to_string())?;
-    inner.config = next;
-    screenshot::sync_hotkey(&app, settings.enabled);
-    Ok(())
-}
-#[tauri::command]
-async fn desktop_capture_screenshot(
-    app: tauri::AppHandle,
-    state: State<'_, Desktop>,
-    mode: Option<String>,
-    clipboard_only: Option<bool>,
-) -> Result<screenshot::ScreenshotResult, String> {
-    let (mode, clipboard_only) = {
-        let inner = state.inner.lock().await;
-        (
-            mode.unwrap_or_else(|| inner.config.screenshot_mode.clone()),
-            clipboard_only.unwrap_or(inner.config.screenshot_clipboard_only),
-        )
-    };
-    screenshot::capture_with_settings(&app, &state.screenshot, &mode, clipboard_only)
-        .await
-        .map_err(|error| error.to_string())
 }
 /// Keeps this device's hub running while another hub is selected, or lets it
 /// stop then. The hub stops when the app quits either way.
@@ -896,24 +681,13 @@ struct TrayMenu {
 }
 /// Menu item IDs. Every Quit item stops the hub before the app exits.
 const MENU_SHOW: &str = "show";
-const MENU_SCREENSHOT: &str = "screenshot";
 const MENU_QUIT: &str = "quit";
 #[cfg(target_os = "macos")]
 const MENU_APP_QUIT: &str = "app-quit";
-fn tray_screenshot_label() -> String {
-    let translated = i18n::text("trayScreenshot");
-    if translated == "trayScreenshot" {
-        "Take Screenshot".into()
-    } else {
-        translated
-    }
-}
 fn menu_event(app: &tauri::AppHandle, event: tauri::menu::MenuEvent) {
     match event.id.as_ref() {
         MENU_SHOW => show_main_window(app),
-        MENU_SCREENSHOT => {
-            tauri::async_runtime::spawn(screenshot::trigger_configured_capture(app.clone()));
-        }
+        alpha::MENU_SCREENSHOT => alpha::capture_tray_screenshot(app),
         MENU_QUIT => request_quit(app.clone()),
         #[cfg(target_os = "macos")]
         MENU_APP_QUIT => request_quit(app.clone()),
@@ -968,7 +742,7 @@ async fn desktop_language(
     i18n::set_language(language);
     if let Some(tray) = app.try_state::<TrayMenu>() {
         let _ = tray.show.set_text(i18n::text("trayOpen"));
-        let _ = tray.screenshot.set_text(tray_screenshot_label());
+        let _ = tray.screenshot.set_text(alpha::tray_screenshot_label());
         let _ = tray.quit.set_text(i18n::text("trayQuit"));
         #[cfg(target_os = "macos")]
         let _ = tray.app_quit.set_text(i18n::text("trayQuit"));
@@ -1054,15 +828,11 @@ fn main() {
                 uploads: Mutex::new(HashMap::new()),
                 quit: AtomicU8::new(0),
                 hub_pid: AtomicU32::new(0),
-                performance: performance::PerformanceRuntime::new(startup_began),
-                media_previews: tokio::sync::OnceCell::new(),
                 notifications: notifications::Notifications::default(),
                 calls: calls::CallManager::default(),
-                screenshot: screenshot::ScreenshotController::default(),
+                alpha: alpha::AlphaDesktop::new(startup_began),
             });
-            #[cfg(target_os = "macos")]
-            performance::start_sampling(app.handle().clone());
-            screenshot::sync_hotkey(app.handle(), screenshot_enabled);
+            alpha::AlphaDesktop::setup(app.handle(), screenshot_enabled);
             notifications::start(app.handle().clone())?;
             let show = tauri::menu::MenuItem::with_id(
                 app,
@@ -1071,13 +841,7 @@ fn main() {
                 true,
                 None::<&str>,
             )?;
-            let screenshot = tauri::menu::MenuItem::with_id(
-                app,
-                MENU_SCREENSHOT,
-                tray_screenshot_label(),
-                cfg!(target_os = "macos"),
-                None::<&str>,
-            )?;
+            let screenshot = alpha::screenshot_menu_item(app)?;
             let quit = tauri::menu::MenuItem::with_id(
                 app,
                 MENU_QUIT,
@@ -1132,7 +896,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             desktop_bootstrap,
-            desktop_open_official_wechat,
+            alpha::desktop_open_official_wechat,
             wechat_capture::desktop_wechat_profiles,
             wechat_capture::desktop_wechat_profile_readiness,
             wechat_capture::desktop_capture_wechat_keys,
@@ -1146,10 +910,10 @@ fn main() {
             performance::desktop_performance_storage,
             performance::desktop_performance_mark_ready,
             performance::desktop_performance_runtime,
-            desktop_media_preview_open,
-            desktop_media_preview_close,
-            desktop_screenshot_settings,
-            desktop_capture_screenshot,
+            alpha::desktop_media_preview_open,
+            alpha::desktop_media_preview_close,
+            alpha::desktop_screenshot_settings,
+            alpha::desktop_capture_screenshot,
             desktop_language,
             desktop_save_local,
             desktop_keep_local_hub,
@@ -1208,7 +972,7 @@ fn main() {
             // Reached without ExitRequested when the system ends the app, as
             // macOS does for Quit from the Dock, logging out or shutting down.
             tauri::RunEvent::Exit => {
-                screenshot::unregister_hotkey();
+                alpha::AlphaDesktop::shutdown();
                 let desktop = app.state::<Desktop>();
                 desktop.calls.cancel_now();
                 desktop.stop_hub_now();
@@ -1236,11 +1000,9 @@ mod tests {
             requests: Arc::new(Mutex::new(HashMap::new())),
             quit: AtomicU8::new(0),
             hub_pid: AtomicU32::new(0),
-            performance: performance::PerformanceRuntime::default(),
-            media_previews: tokio::sync::OnceCell::new(),
             notifications: notifications::Notifications::default(),
             calls: calls::CallManager::default(),
-            screenshot: screenshot::ScreenshotController::default(),
+            alpha: alpha::AlphaDesktop::default(),
         }
     }
 
@@ -1347,11 +1109,9 @@ mod tests {
                 requests: Arc::new(Mutex::new(HashMap::new())),
                 quit: AtomicU8::new(quit),
                 hub_pid: AtomicU32::new(0),
-                performance: performance::PerformanceRuntime::default(),
-                media_previews: tokio::sync::OnceCell::new(),
                 notifications: notifications::Notifications::default(),
                 calls: calls::CallManager::default(),
-                screenshot: screenshot::ScreenshotController::default(),
+                alpha: alpha::AlphaDesktop::default(),
             };
             let mut inner = desktop.inner.lock().await;
             assert!(desktop
@@ -1410,11 +1170,9 @@ mod tests {
             requests: Arc::new(Mutex::new(HashMap::new())),
             quit: AtomicU8::new(0),
             hub_pid: AtomicU32::new(0),
-            performance: performance::PerformanceRuntime::default(),
-            media_previews: tokio::sync::OnceCell::new(),
             notifications: notifications::Notifications::default(),
             calls: calls::CallManager::default(),
-            screenshot: screenshot::ScreenshotController::default(),
+            alpha: alpha::AlphaDesktop::default(),
         };
         // Off by default: the local hub runs only while it is selected.
         desktop.resume_local().await.unwrap();

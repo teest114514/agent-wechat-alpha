@@ -92,7 +92,7 @@ pub async fn trigger_configured_capture(app: tauri::AppHandle) {
             inner.config.screenshot_clipboard_only,
         )
     };
-    match capture_with_settings(&app, &desktop.screenshot, &mode, clipboard_only).await {
+    match capture_with_settings(&app, &desktop.alpha.screenshot, &mode, clipboard_only).await {
         Ok(result) => {
             let _ = app.emit("desktop-screenshot-result", &result);
         }

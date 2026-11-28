@@ -267,7 +267,7 @@ async fn wcdb_status(
     let status = tokio::task::spawn_blocking(move || {
         app.core.store.account(&a)?;
         let own = app.core.profile_username(&a).ok().flatten();
-        let mut status = app.wcdb_sync.ensure_auto_configured_from_chatlog(
+        let mut status = app.alpha.wcdb_sync.ensure_auto_configured_from_chatlog(
             app.core.store.clone(),
             &a,
             own,
@@ -292,6 +292,7 @@ async fn wcdb_key_readiness(
     // Disconnecting or timing out a request cannot cancel filesystem work
     // already running on a blocking worker. Hold the slot until it finishes.
     let permit = app
+        .alpha
         .wcdb_readiness_slots
         .clone()
         .try_acquire_owned()
@@ -300,7 +301,7 @@ async fn wcdb_key_readiness(
         let _permit = permit;
         app.core.store.account(&a)?;
         let own = app.core.profile_username(&a).ok().flatten();
-        app.wcdb_sync.key_readiness(
+        app.alpha.wcdb_sync.key_readiness(
             &app.core.store.root,
             &a,
             own.as_deref(),
@@ -324,7 +325,7 @@ async fn wcdb_save_image_key(
     let readiness = tokio::task::spawn_blocking(move || {
         app.core.store.account(&a)?;
         let own = app.core.profile_username(&a).ok().flatten();
-        app.wcdb_sync.save_local_image_key(
+        app.alpha.wcdb_sync.save_local_image_key(
             &app.core.store.root,
             &a,
             own.as_deref(),
@@ -353,7 +354,7 @@ async fn wcdb_import_chatlog(
         tokio::task::spawn_blocking(move || {
             app.core.store.account(&a)?;
             let own = app.core.profile_username(&a).ok().flatten();
-            let status = app.wcdb_sync.auto_configure_from_chatlog(
+            let status = app.alpha.wcdb_sync.auto_configure_from_chatlog(
                 app.core.store.clone(),
                 &a,
                 req.chatlog_account.as_deref(),
@@ -366,7 +367,7 @@ async fn wcdb_import_chatlog(
     };
     let run_result = if sync_now {
         let store = app.core.store.clone();
-        let sync_mgr = app.wcdb_sync.clone();
+        let sync_mgr = app.alpha.wcdb_sync.clone();
         let acc = a.clone();
         tokio::task::spawn_blocking(move || sync_mgr.sync_now(&store, &acc, own.as_deref()))
             .await
@@ -377,6 +378,7 @@ async fn wcdb_import_chatlog(
     };
     let refreshed = tokio::task::spawn_blocking(move || {
         let mut refreshed = app
+            .alpha
             .wcdb_sync
             .status(&app.core.store.root, &a)
             .unwrap_or(status);
@@ -402,6 +404,7 @@ async fn wcdb_configure(
         app.core.store.account(&a)?;
         let own = app.core.profile_username(&a).ok().flatten();
         let mut status = app
+            .alpha
             .wcdb_sync
             .configure(app.core.store.clone(), &a, config, own)?;
         attach_agent_sync_rate(&app.core, &a, &mut status)?;
@@ -456,7 +459,7 @@ async fn wcdb_sync_now(
     c.require(Some(&a), "read")?;
     app.core.store.account(&a)?;
     let store = app.core.store.clone();
-    let sync_mgr = app.wcdb_sync.clone();
+    let sync_mgr = app.alpha.wcdb_sync.clone();
     let own = app.core.profile_username(&a).ok().flatten();
     let acc = a.clone();
     let res =
@@ -480,7 +483,7 @@ async fn wcdb_list_diffs(
     if !WcdbSyncStore::exists_for_account(&app.core.store.root, &a) {
         return Ok(Json(json!({"items": []})));
     }
-    let sync_store = app.wcdb_sync.open_store(&app.core.store.root, &a)?;
+    let sync_store = app.alpha.wcdb_sync.open_store(&app.core.store.root, &a)?;
     let kind = q.kind.as_deref().map(WcdbDiffKind::parse);
     let items = sync_store.list_diffs(q.thread_id.as_deref(), kind, q.limit.unwrap_or(100))?;
     Ok(Json(json!({ "items": items })))
@@ -518,27 +521,33 @@ async fn thread_wcdb_overlay(
             // source or computing account-wide statistics.
             if before_ts.is_none() {
                 let own = app.core.profile_username(&a).ok().flatten();
-                let configured = app.wcdb_sync.is_running(&a)
+                let configured = app.alpha.wcdb_sync.is_running(&a)
                     || (WcdbSyncStore::exists_for_account(&app.core.store.root, &a)
-                        && app.wcdb_sync.open_store(&app.core.store.root, &a)
+                        && app
+                            .alpha
+                            .wcdb_sync
+                            .open_store(&app.core.store.root, &a)
                             .and_then(|mirror| mirror.load_config())
                             .is_ok_and(|config| config.is_some()));
                 if !configured {
-                    let _ = app.wcdb_sync.ensure_auto_configured_from_chatlog(
+                    let _ = app.alpha.wcdb_sync.ensure_auto_configured_from_chatlog(
                         app.core.store.clone(),
                         &a,
                         own.clone(),
                     );
                 }
-                let _ = app
-                    .wcdb_sync
-                    .sync_thread_now(&app.core.store, &a, &thread, own.as_deref());
+                let _ = app.alpha.wcdb_sync.sync_thread_now(
+                    &app.core.store,
+                    &a,
+                    &thread,
+                    own.as_deref(),
+                );
             }
             if !WcdbSyncStore::exists_for_account(&app.core.store.root, &a) {
                 let recalled = app.core.list_recalled_snapshots(&a, Some(&thread), limit)?;
                 return Ok((None, Some(recalled)));
             }
-            let mirror = app.wcdb_sync.open_store(&app.core.store.root, &a)?;
+            let mirror = app.alpha.wcdb_sync.open_store(&app.core.store.root, &a)?;
             let source = mirror.source_generation()?;
             let (messages, has_more) = mirror.native_messages_for_thread_page(
                 &thread,
@@ -824,7 +833,7 @@ async fn wcdb_sticker_proxy(
         }
     }
     let core = app.core.clone();
-    let sync_mgr = app.wcdb_sync.clone();
+    let sync_mgr = app.alpha.wcdb_sync.clone();
     let acc = a.clone();
     let (mime, bytes) = tokio::task::spawn_blocking(move || {
         let mut req = wechat_core::StickerFetchRequest::default();
@@ -873,7 +882,7 @@ async fn message_sticker_fallback(
     c.require(Some(&a), "read")?;
     app.core.store.account(&a)?;
     let core = app.core.clone();
-    let sync_mgr = app.wcdb_sync.clone();
+    let sync_mgr = app.alpha.wcdb_sync.clone();
     let acc = a.clone();
     let msg_id = id.clone();
 
@@ -993,7 +1002,7 @@ async fn wcdb_media(
 
     let core = app.core.clone();
     let store = app.core.store.clone();
-    let sync_mgr = app.wcdb_sync.clone();
+    let sync_mgr = app.alpha.wcdb_sync.clone();
     let own = app.core.profile_username(&a).ok().flatten();
     let acc = a.clone();
     let md5 = q.md5;
@@ -1690,7 +1699,7 @@ pub(crate) fn routes() -> Router<App> {
 #[cfg(test)]
 mod wcdb_overlay_tests {
     use super::*;
-    use crate::wcdb_test_support::{fixture, get, TOKEN};
+    use crate::alpha_ext::wcdb_test_support::{fixture, get, TOKEN};
     use axum::{body::Body, http::Request};
     use http_body_util::BodyExt;
     use sha2::{Digest, Sha256};

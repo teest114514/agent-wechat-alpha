@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { baseKey, checkUi, desktopKeyLiterals, firstArguments, flatten, keyLiterals, placeholders } from './index.mjs';
+import { baseKey, checkUi, desktopKeyLiterals, firstArguments, flatten, keyLiterals, loadUi, placeholders, stampLanguage } from './index.mjs';
+import { hash } from './docs.mjs';
 
 const config = {
   locales: 'locales',
@@ -9,14 +10,18 @@ const config = {
   registries: { 'src/i18n.ts': /tag: "([^"]+)"/g },
 };
 
-/** Runs the check over an in-memory tree: `{ path: text }`. */
-function run(tree) {
+/** Reads an in-memory tree: `{ path: text }`. */
+function fixture(tree) {
   const read = path => {
     if (!(path in tree)) throw new Error(`no file ${path}`);
     return tree[path];
   };
   const list = (dir, extensions) => Object.keys(tree).filter(path => path.startsWith(`${dir}/`) && extensions.some(extension => path.endsWith(extension)));
-  return checkUi({ read, list, config }).map(({ file, key, message }) => `${file}${key ? `: ${key}` : ''}: ${message}`);
+  return { read, list };
+}
+
+function run(tree) {
+  return checkUi({ ...fixture(tree), config }).map(({ file, key, message }) => `${file}${key ? `: ${key}` : ''}: ${message}`);
 }
 
 const en = { app: { hello: 'Hello {{name}}', items_one: '{{count}} item', items_other: '{{count}} items' }, desktopShell: { trayOpen: 'Open' } };
@@ -63,6 +68,44 @@ test('every catalog is registered and every registered language has a catalog', 
   assert.deepEqual(run(base), ['src/i18n.ts: lists zh-CN but locales/zh-CN.json does not exist']);
 });
 
+test('alpha catalogs and metadata override leaf keys without adding language tags', () => {
+  const tree = {
+    // Put overlays first to ensure listing order does not control precedence.
+    'locales/alpha.en.json': JSON.stringify({ app: { hello: 'Hi {{who}}', extra: 'Extra' } }),
+    'locales/alpha.zh-CN.json': JSON.stringify({ app: { hello: '您好 {{who}}', extra: '附加' } }),
+    'locales/alpha.zh-CN.meta.json': JSON.stringify({ 'app.hello': { source: hash('Hi {{who}}') } }),
+    ...base,
+    'locales/zh-CN.json': JSON.stringify({ app: { hello: '你好 {{name}}', items_other: '{{count}} 项' } }),
+    'locales/zh-CN.meta.json': JSON.stringify({ 'app.hello': { source: hash('Hello {{name}}') }, 'app.items_other': { source: hash('{{count}} items') } }),
+    'src/main.ts': 't("app.hello", { who }); t("app.items", { count }); t("app.extra");',
+  };
+  const { catalogs, metas } = loadUi({ ...fixture(tree), config });
+  assert.deepEqual(Object.keys(catalogs), ['en', 'zh-CN']);
+  assert.equal(catalogs.en['app.hello'], 'Hi {{who}}');
+  assert.equal(catalogs.en['app.items_one'], '{{count}} item');
+  assert.equal(catalogs['zh-CN']['app.hello'], '您好 {{who}}');
+  assert.equal(metas['zh-CN']['app.hello'].source, hash('Hi {{who}}'));
+  assert.equal(metas['zh-CN']['app.items_other'].source, hash('{{count}} items'));
+  assert.deepEqual(run(tree), []);
+  assert.deepEqual(run({ ...tree, 'locales/alpha.zh-CN.json': '{"app":{"hello":"您好"}}' }), [
+    'locales/alpha.zh-CN.json: app.hello: placeholders differ from English (missing {{who}})',
+  ]);
+});
+
+test('stamping an alpha key updates only the alpha metadata', async () => {
+  const locales = 'packages/client-ui/locales';
+  const tree = {
+    [`${locales}/en.json`]: '{"app":{"hello":"Hello","base":"Base"}}',
+    [`${locales}/alpha.en.json`]: '{"app":{"hello":"Hi"}}',
+    [`${locales}/zh-CN.json`]: '{"app":{"hello":"你好","base":"基础"}}',
+    [`${locales}/zh-CN.meta.json`]: JSON.stringify({ 'app.hello': { source: hash('Hello') }, 'app.base': { source: hash('Base') } }),
+  };
+  const written = {};
+  const write = (path, text) => { written[path] = JSON.parse(text); };
+  assert.deepEqual(await stampLanguage('zh-CN', { items: ['app.hello'] }, { ...fixture(tree), write }), ['app.hello']);
+  assert.deepEqual(written, { [`${locales}/alpha.zh-CN.meta.json`]: { 'app.hello': { source: hash('Hi') } } });
+});
+
 test('desktop keys are read from the Rust text functions', () => {
   const problems = run({ ...base, 'locales/zh-CN.json': '{}', 'rs/main.rs': 'text("trayOpen"); text_with("missing", &[("error", e)]); text_in(language, "alsoMissing");' });
   assert.deepEqual(problems, [
@@ -82,8 +125,7 @@ test('helpers', () => {
 });
 
 test('a stale translation is exempt from placeholder checks; status reports it', async () => {
-  const { statusUi, stampLanguage } = await import('./index.mjs');
-  const { hash } = await import('./docs.mjs');
+  const { statusUi } = await import('./index.mjs');
   const renamed = { ...en, app: { ...en.app, hello: 'Hello {{who}}' } };
   const zh = { app: { hello: '你好 {{name}}', items_other: '{{count}} 项' } };
   const meta = { 'app.hello': { source: hash('Hello {{name}}') }, 'app.items_other': { source: hash('{{count}} items'), machine: hash('{{count}} 项') } };

@@ -11,6 +11,7 @@ pub use push_summary::*;
 mod checkpoint;
 mod contact_mutations;
 pub mod copy;
+mod extensions_db;
 mod group_mutations;
 pub use contact_mutations::*;
 mod media;
@@ -247,7 +248,7 @@ pub struct Store {
     db: Mutex<Connection>,
     admitted: Mutex<ControlState>,
     _lease: Arc<Lease>,
-    snapshot: Option<(String, Mutex<Connection>)>,
+    snapshot: Option<read_snapshot::ReadSnapshot>,
 }
 
 impl Store {

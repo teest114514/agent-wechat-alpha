@@ -1,6 +1,6 @@
 /**
- * UI translations. English (`locales/en.json`) is the source and the fallback:
- * a key missing or empty in another language shows the English text.
+ * UI translations. Alpha catalogs are layered over the upstream catalogs.
+ * A key missing or empty in the chosen language falls back to English.
  *
  * To add a language, add `locales/<tag>.json` and one entry to `languages`.
  */
@@ -8,11 +8,38 @@ import i18next, { type ParseKeys } from "i18next";
 import { createElement, Fragment, useSyncExternalStore, type ReactNode } from "react";
 import en from "../locales/en.json" with { type: "json" };
 import zhCN from "../locales/zh-CN.json" with { type: "json" };
+import alphaEn from "../locales/alpha.en.json" with { type: "json" };
+import alphaZhCN from "../locales/alpha.zh-CN.json" with { type: "json" };
+
+type Catalog = { [key: string]: string | Catalog };
+type MergeDeep<Base, Overlay> = Base extends Catalog
+  ? Overlay extends Catalog
+    ? {
+        [Key in keyof Base | keyof Overlay]: Key extends keyof Overlay
+          ? Key extends keyof Base ? MergeDeep<Base[Key], Overlay[Key]> : Overlay[Key]
+          : Key extends keyof Base ? Base[Key] : never;
+      }
+    : Overlay
+  : Overlay;
+type MergedTranslation = MergeDeep<typeof en, typeof alphaEn>;
+
+function mergeCatalogs<Base extends Catalog, Overlay extends Catalog>(base: Base, overlay: Overlay): MergeDeep<Base, Overlay>;
+function mergeCatalogs(base: Catalog, overlay: Catalog): Catalog {
+  const result = { ...base };
+  for (const [key, value] of Object.entries(overlay)) {
+    const existing = base[key];
+    result[key] = typeof existing === "object" && typeof value === "object"
+      ? mergeCatalogs(existing, value)
+      : value;
+  }
+  return result;
+}
 
 declare module "i18next" {
   interface CustomTypeOptions {
     defaultNS: "translation";
-    resources: { translation: typeof en };
+    strictKeyChecks: true;
+    resources: { translation: MergedTranslation };
   }
 }
 
@@ -26,7 +53,10 @@ export type Language = (typeof languages)[number]["tag"];
 export type LanguagePreference = "system" | Language;
 
 const STORAGE_KEY = "agentwechat-lang";
-const resources = { en: { translation: en }, "zh-CN": { translation: zhCN } };
+const resources = {
+  en: { translation: mergeCatalogs(en, alphaEn) },
+  "zh-CN": { translation: mergeCatalogs(zhCN, alphaZhCN) },
+};
 
 /** Pick the shipped language that matches a BCP 47 tag, if any. */
 export function matchLanguage(tag: string | undefined | null): Language | null {
@@ -76,7 +106,7 @@ void i18next.init({
   interpolation: { escapeValue: false },
 });
 
-/** Translate a key from `locales/en.json`. */
+/** Translate a key from the combined English catalog. */
 export const t = i18next.t.bind(i18next);
 
 /**
@@ -86,7 +116,7 @@ export const t = i18next.t.bind(i18next);
  */
 export function richText(key: ParseKeys, parts: Record<string, ReactNode>): ReactNode[] {
   const marks = Object.fromEntries(Object.keys(parts).map((name) => [name, `\u0000${name}\u0000`]));
-  return (t as (key: string, options: object) => string)(key, marks)
+  return (t as (key: ParseKeys, options: object) => string)(key, marks)
     .split("\u0000")
     .map((piece, index) => (index % 2 ? createElement(Fragment, { key: index }, parts[piece]) : piece));
 }

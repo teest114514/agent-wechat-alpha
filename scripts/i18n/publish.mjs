@@ -12,7 +12,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { baseKey, checkUi, flatten, loadUi, root, stampLanguage, status, ui } from './index.mjs';
+import { alphaUiBases, baseKey, checkUi, flatten, loadUi, root, stampLanguage, status, ui } from './index.mjs';
 import { compareDocs, docs, hash, stamp } from './docs.mjs';
 
 /**
@@ -30,11 +30,14 @@ export function allowedPath(path, { tags, folders }) {
  * The work list from `status`: per language, UI keys and docs pages that are missing
  * or out of date, with the English text and the current translation.
  */
-export function planWork(result, { en, catalogs, pages }) {
+export function planWork(result, { en, catalogs, overlays = {}, pages }) {
   const work = {};
   for (const [tag, { ui: u, docs: d }] of Object.entries(result)) {
     const entry = { ui: [], docs: [] };
+    const alphaBases = alphaUiBases(overlays, tag);
     for (const [key, state] of [...(u?.missing ?? []).map(key => [key, 'missing']), ...(u?.stale ?? []).map(key => [key, 'stale'])]) {
+      // The upstream bot only writes base catalogs; alpha translations stay in overlays.
+      if (alphaBases.has(key)) continue;
       const forms = Object.keys(en).filter(name => baseKey(name) === key);
       const current = Object.entries(catalogs[tag] ?? {}).filter(([name]) => baseKey(name) === key);
       entry.ui.push({ key, state, english: Object.fromEntries(forms.map(name => [name, en[name]])), current: Object.fromEntries(current) });
@@ -59,9 +62,9 @@ const listExt = (dir, extensions) => list(dir).filter(path => extensions.some(ex
 
 async function plan(file) {
   const result = await status();
-  const { catalogs } = loadUi({ read: path => read(path), list: listExt });
+  const { catalogs, overlays } = loadUi({ read, list: listExt });
   const pages = Object.fromEntries(listExt(docs.content, ['.md', '.mdx']).map(path => [path.slice(docs.content.length + 1), read(path)]));
-  const work = planWork(result, { en: catalogs.en, catalogs, pages });
+  const work = planWork(result, { en: catalogs.en, catalogs, overlays, pages });
   writeFileSync(file, `${JSON.stringify(work, null, 2)}\n`);
   console.log(count(work));
 }

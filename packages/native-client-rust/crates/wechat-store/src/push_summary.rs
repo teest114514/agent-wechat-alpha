@@ -1,5 +1,5 @@
 //! Persistent storage for local/remote MCP settings, keyword message push,
-//! and scheduled chat summaries (modeled after `chatlog_alpha-private`).
+//! and scheduled chat summaries.
 use crate::Store;
 use anyhow::{bail, ensure, Result};
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
@@ -187,7 +187,7 @@ impl Store {
     // ── MCP Settings ────────────────────────────────────────────────────────
 
     pub fn load_mcp_settings(&self, account: &str) -> Result<Option<McpAccountSettings>> {
-        self.control(account, |db| {
+        self.with_extensions_db(account, |db| {
             let row = db
                 .query_row(
                     "SELECT enabled,writes_enabled,local_token,remote_enabled,remote_token,remote_origin,imported_from_chatlog,updated_at \
@@ -213,7 +213,7 @@ impl Store {
 
     pub fn save_mcp_settings(&self, account: &str, cfg: &McpAccountSettings) -> Result<()> {
         let now = chrono::Utc::now().to_rfc3339();
-        self.control(account, |db| {
+        self.with_extensions_db(account, |db| {
             db.execute(
                 "INSERT INTO mcp_settings(singleton,enabled,writes_enabled,local_token,remote_enabled,remote_token,remote_origin,imported_from_chatlog,updated_at) \
                  VALUES(1,?1,?2,?3,?4,?5,?6,?7,?8) \
@@ -244,7 +244,7 @@ impl Store {
     // ── Keyword Push Config & Logs ──────────────────────────────────────────
 
     pub fn load_keyword_push_config(&self, account: &str) -> Result<KeywordPushConfig> {
-        self.control(account, |db| {
+        self.with_extensions_db(account, |db| {
             let row = db
                 .query_row(
                     "SELECT paused,keywords,keyword_mode,notify_mode,native_targets,post_url,before_count,after_count,forward_all,forward_contacts,forward_chatrooms,effective_at,updated_at \
@@ -275,7 +275,7 @@ impl Store {
 
     pub fn save_keyword_push_config(&self, account: &str, cfg: &KeywordPushConfig) -> Result<()> {
         let now = chrono::Utc::now().to_rfc3339();
-        self.control(account, |db| {
+        self.with_extensions_db(account, |db| {
             db.execute(
                 "INSERT INTO keyword_push_config(singleton,paused,keywords,keyword_mode,notify_mode,native_targets,post_url,before_count,after_count,forward_all,forward_contacts,forward_chatrooms,effective_at,updated_at) \
                  VALUES(1,?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13) \
@@ -330,7 +330,7 @@ impl Store {
         created_at: i64,
     ) -> Result<Option<i64>> {
         let now = chrono::Utc::now().to_rfc3339();
-        self.control(account, |db| {
+        self.with_extensions_db(account, |db| {
             let tx = db.transaction()?;
             let inserted = tx.execute(
                 "INSERT OR IGNORE INTO keyword_push_logs(\
@@ -372,7 +372,7 @@ impl Store {
         error: Option<&str>,
     ) -> Result<()> {
         let now = chrono::Utc::now().to_rfc3339();
-        self.control(account, |db| {
+        self.with_extensions_db(account, |db| {
             db.execute(
                 "UPDATE keyword_push_logs SET status=?2, error=?3, updated_at=?4 WHERE id=?1",
                 params![id, status, error, now],
@@ -387,7 +387,7 @@ impl Store {
         limit: usize,
     ) -> Result<Vec<KeywordPushLog>> {
         let limit = limit.clamp(1, 200);
-        self.control(account, |db| {
+        self.with_extensions_db(account, |db| {
             let mut stmt = db.prepare(
                 "SELECT id,event_key,thread_id,server_id,sender_id,matched_keyword,channel,target,body_preview,status,error,created_at,updated_at \
                  FROM keyword_push_logs ORDER BY created_at DESC, id DESC LIMIT ?1",
@@ -416,7 +416,7 @@ impl Store {
     // ── Scheduled Summary LLM Config, Rules & Jobs ──────────────────────────
 
     pub fn load_summary_llm_config(&self, account: &str) -> Result<SummaryLlmConfig> {
-        self.control(account, |db| {
+        self.with_extensions_db(account, |db| {
             let row = db
                 .query_row(
                     "SELECT provider,base_url,model,api_key,updated_at FROM summary_llm_config WHERE singleton=1",
@@ -438,7 +438,7 @@ impl Store {
 
     pub fn save_summary_llm_config(&self, account: &str, cfg: &SummaryLlmConfig) -> Result<()> {
         let now = chrono::Utc::now().to_rfc3339();
-        self.control(account, |db| {
+        self.with_extensions_db(account, |db| {
             db.execute(
                 "INSERT INTO summary_llm_config(singleton,provider,base_url,model,api_key,updated_at) \
                  VALUES(1,?1,?2,?3,?4,?5) \
@@ -455,7 +455,7 @@ impl Store {
     }
 
     pub fn list_summary_rules(&self, account: &str) -> Result<Vec<ScheduledSummaryRule>> {
-        self.control(account, |db| {
+        self.with_extensions_db(account, |db| {
             let mut stmt = db.prepare(
                 "SELECT id,name,enabled,timezone,schedule,time_hhmm,weekday,hours,window_kind,custom_start,custom_end,auto_send,sources_json,recipients_json,focus,combined,next_at,updated_at \
                  FROM scheduled_summary_rules ORDER BY name ASC, id ASC",
@@ -470,7 +470,7 @@ impl Store {
         account: &str,
         id: &str,
     ) -> Result<Option<ScheduledSummaryRule>> {
-        self.control(account, |db| {
+        self.with_extensions_db(account, |db| {
             let row = db
                 .query_row(
                     "SELECT id,name,enabled,timezone,schedule,time_hhmm,weekday,hours,window_kind,custom_start,custom_end,auto_send,sources_json,recipients_json,focus,combined,next_at,updated_at \
@@ -490,7 +490,7 @@ impl Store {
         let now = chrono::Utc::now().to_rfc3339();
         let sources_json = serde_json::to_string(&rule.sources)?;
         let recipients_json = serde_json::to_string(&rule.recipients)?;
-        self.control(account, |db| {
+        self.with_extensions_db(account, |db| {
             db.execute(
                 "INSERT INTO scheduled_summary_rules(\
                     id,name,enabled,timezone,schedule,time_hhmm,weekday,hours,window_kind,custom_start,custom_end,auto_send,sources_json,recipients_json,focus,combined,next_at,updated_at\
@@ -539,7 +539,7 @@ impl Store {
     }
 
     pub fn delete_summary_rule(&self, account: &str, id: &str) -> Result<bool> {
-        self.control(account, |db| {
+        self.with_extensions_db(account, |db| {
             let changed = db.execute("DELETE FROM scheduled_summary_rules WHERE id=?1", [id])?;
             Ok(changed > 0)
         })
@@ -552,7 +552,7 @@ impl Store {
             .as_ref()
             .map(serde_json::to_string)
             .transpose()?;
-        self.control(account, |db| {
+        self.with_extensions_db(account, |db| {
             let tx = db.transaction()?;
             tx.execute(
                 "INSERT INTO scheduled_summary_jobs(\
@@ -600,7 +600,7 @@ impl Store {
             .as_ref()
             .map(serde_json::to_string)
             .transpose()?;
-        self.control(account, |db| {
+        self.with_extensions_db(account, |db| {
             Ok(db.execute(
                 "UPDATE scheduled_summary_jobs SET state=?2, preview=?3, summary_text=?4,
                  summary_json=?5, message_count=?6, delivery_status=?7, error=?8, updated_at=?9
@@ -621,7 +621,7 @@ impl Store {
     }
 
     pub fn get_summary_job(&self, account: &str, id: &str) -> Result<Option<ScheduledSummaryJob>> {
-        self.control(account, |db| {
+        self.with_extensions_db(account, |db| {
             let mut job = db
                 .query_row(
                     &format!(
@@ -669,7 +669,7 @@ impl Store {
         sent_at: i64,
     ) -> Result<i64> {
         let now = chrono::Utc::now().to_rfc3339();
-        self.control(account, |db| {
+        self.with_extensions_db(account, |db| {
             let tx = db.transaction()?;
             let inserted = tx.execute(
                 "INSERT INTO scheduled_summary_deliveries(job_id,rule_id,rule_name,recipient_id,status,error,is_test,sent_at,created_at)
@@ -695,7 +695,7 @@ impl Store {
         account: &str,
         job_ids: &[String],
     ) -> Result<BTreeMap<String, Vec<ScheduledSummaryDelivery>>> {
-        self.control(account, |db| summary_deliveries_for_jobs(db, job_ids))
+        self.with_extensions_db(account, |db| summary_deliveries_for_jobs(db, job_ids))
     }
 
     /// List account-local jobs with optional status, rule and substring filters.
@@ -707,7 +707,7 @@ impl Store {
         let needle = trimmed(query.query.as_deref()).map(str::to_lowercase);
         let status = summary_delivery_filter(query.delivery_status.as_deref())?;
         let limit = query.limit.unwrap_or(30).clamp(1, 200);
-        self.control(account, |db| {
+        self.with_extensions_db(account, |db| {
             let mut statement = db.prepare(&format!(
                 "SELECT {SUMMARY_JOB_COLUMNS} FROM scheduled_summary_jobs {SUMMARY_JOB_FILTER}
                  ORDER BY created_at DESC,rowid DESC LIMIT ?3"
@@ -747,7 +747,7 @@ impl Store {
 
     /// Delete one summary job and its delivery attempts atomically.
     pub fn delete_summary_job(&self, account: &str, job_id: &str) -> Result<bool> {
-        self.control(account, |db| {
+        self.with_extensions_db(account, |db| {
             let tx = db.transaction()?;
             tx.execute(
                 "DELETE FROM scheduled_summary_deliveries WHERE job_id=?1",
@@ -774,7 +774,7 @@ impl Store {
             "empty_summary_history_filter"
         );
         let status = summary_delivery_filter(delivery_status)?;
-        self.control(account, |db| {
+        self.with_extensions_db(account, |db| {
             let tx = db.transaction()?;
             let filters = params![trimmed(rule_id), status];
             tx.execute(
@@ -926,37 +926,10 @@ mod tests {
     }
 
     #[test]
-    fn migrates_from_v17_without_losing_jobs() -> Result<()> {
-        let (_dir, store) = fixture();
-        store.save_summary_job("test", &job("original", "one", "none", 1))?;
-        let path = store.account_dir("test")?.join("agent/control.sqlite");
-        {
-            let db = Connection::open(path)?;
-            db.execute_batch("DROP TABLE scheduled_summary_deliveries; PRAGMA user_version=17;")?;
-        }
-        store.control("test", |db| {
-            let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
-            assert_eq!(version, 18);
-            let indexes: i64 = db.query_row(
-                "SELECT count(*) FROM sqlite_schema WHERE type='index' AND tbl_name='scheduled_summary_deliveries'",
-                [], |row| row.get(0),
-            )?;
-            assert_eq!(indexes, 2);
-            Ok(())
-        })?;
-        assert!(store
-            .get_summary_job("test", "original")?
-            .unwrap()
-            .deliveries
-            .is_empty());
-        Ok(())
-    }
-
-    #[test]
     fn delivery_history_retains_the_latest_attempts() -> Result<()> {
         let (_dir, store) = fixture();
         store.save_summary_job("test", &job("job", "one", "none", 1))?;
-        store.control("test", |db| {
+        store.with_extensions_db("test", |db| {
             db.execute(
                 "WITH RECURSIVE sequence(n) AS (
                     SELECT 1 UNION ALL SELECT n+1 FROM sequence WHERE n<?1

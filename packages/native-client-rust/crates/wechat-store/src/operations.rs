@@ -14,7 +14,7 @@ pub(crate) fn migrate(db: &mut Connection) -> Result<()> {
     Ok(())
 }
 /// The account `control.sqlite` schema version after every migration.
-pub(crate) const ACCOUNT_SCHEMA_VERSION: i64 = 18;
+pub(crate) const ACCOUNT_SCHEMA_VERSION: i64 = 15;
 pub fn unix_seconds() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -282,9 +282,10 @@ impl Store {
         id: &str,
         f: impl FnOnce(&mut Connection) -> Result<T>,
     ) -> Result<T> {
-        if let Some((account, db)) = &self.snapshot {
-            anyhow::ensure!(account == id, "read snapshot account mismatch");
-            let mut db = db
+        if let Some(snapshot) = &self.snapshot {
+            anyhow::ensure!(snapshot.account == id, "read snapshot account mismatch");
+            let mut db = snapshot
+                .control
                 .lock()
                 .map_err(|_| anyhow::anyhow!("read snapshot unavailable"))?;
             return f(&mut db);
@@ -321,12 +322,7 @@ impl Store {
             }
         }
         if !admitted.control_conns.contains_key(id) {
-            let (conn, ()) = crate::admission::open_prepared(
-                &path,
-                Some(&admitted.admission),
-                ACCOUNT_SCHEMA_VERSION,
-                Self::prepare_account,
-            )?;
+            let conn = self.open_account_control(id, &path, &admitted.admission)?;
             let data_version = CachedControl::data_version(&conn)?;
             let family = CachedControl::stamp_family(&path, &fs::symlink_metadata(&path)?)?;
             crate::admission::remember(&mut admitted.admission, &path)?;
@@ -381,9 +377,41 @@ impl Store {
         }
         result
     }
-    pub(crate) fn prepare_account(db: &mut Connection) -> Result<()> {
+    pub(crate) fn open_account_control(
+        &self,
+        account: &str,
+        path: &Path,
+        cache: &admission::AdmissionCache,
+    ) -> Result<Connection> {
+        let (db, ()) = admission::open_prepared_with(
+            path,
+            Some(cache),
+            ACCOUNT_SCHEMA_VERSION,
+            Self::prepare_account,
+            |db| {
+                db.busy_timeout(std::time::Duration::from_secs(2))?;
+                let version = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+                if extensions_db::is_legacy_alpha_control_schema(db, version)? {
+                    return self.migrate_and_strip_legacy_extensions(account, path, db);
+                }
+                Self::migrate_account_schema(db, version)
+            },
+        )?;
+        Ok(db)
+    }
+
+    fn prepare_account(db: &mut Connection) -> Result<()> {
         db.busy_timeout(std::time::Duration::from_secs(2))?;
         let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if extensions_db::is_legacy_alpha_control_schema(db, version)? {
+            // Admission validates this change on a scratch copy. The original
+            // uses open_account_control's separate, migration-gated callback.
+            return extensions_db::strip_legacy_alpha_control_tables(db);
+        }
+        Self::migrate_account_schema(db, version)
+    }
+
+    fn migrate_account_schema(db: &mut Connection, version: i64) -> Result<()> {
         if !(1..=ACCOUNT_SCHEMA_VERSION).contains(&version) {
             bail!("unsupported account sidecar schema");
         }
@@ -471,27 +499,6 @@ impl Store {
         if version < 15 {
             let tx = db.transaction()?;
             tx.execute_batch(include_str!("../migrations/account/V015__retired_keys.sql"))?;
-            tx.commit()?;
-        }
-        if version < 16 {
-            let tx = db.transaction()?;
-            tx.execute_batch(include_str!(
-                "../migrations/account/V016__chatlog_features.sql"
-            ))?;
-            tx.commit()?;
-        }
-        if version < 17 {
-            let tx = db.transaction()?;
-            tx.execute_batch(include_str!(
-                "../migrations/account/V017__push_and_summary.sql"
-            ))?;
-            tx.commit()?;
-        }
-        if version < 18 {
-            let tx = db.transaction()?;
-            tx.execute_batch(include_str!(
-                "../migrations/account/V018__summary_delivery_history.sql"
-            ))?;
             tx.commit()?;
         }
         Ok(())

@@ -42,6 +42,10 @@ struct Member {
     changed: (i64, i64),
 }
 pub(crate) struct Family(BTreeMap<&'static str, Member>);
+pub(crate) fn validate_family(path: &Path) -> Result<()> {
+    Family::read(path).map(drop)
+}
+
 fn member_path(path: &Path, suffix: &str) -> Result<PathBuf> {
     let mut name = path
         .file_name()
@@ -254,6 +258,18 @@ pub(crate) fn open_prepared<T>(
     current: i64,
     prepare: impl Fn(&mut Connection) -> Result<T>,
 ) -> Result<(Connection, T)> {
+    open_prepared_with(path, cache, current, &prepare, &prepare)
+}
+
+/// Use a distinct callback for the original when a validated schema change
+/// requires work outside the database before it can be applied.
+pub(crate) fn open_prepared_with<T>(
+    path: &Path,
+    cache: Option<&AdmissionCache>,
+    current: i64,
+    validate_schema: impl Fn(&mut Connection) -> Result<T>,
+    prepare: impl Fn(&mut Connection) -> Result<T>,
+) -> Result<(Connection, T)> {
     // Permission failures should be rejected before SQLite can recover or clean
     // companions. This check opens a handle without writing any source bytes.
     let permission_probe = wechat_platform::OpenOptions::new()
@@ -324,7 +340,7 @@ pub(crate) fn open_prepared<T>(
     let validate = || -> Result<()> {
         let mut db = connect(&probe)?;
         check(&db)?;
-        prepare(&mut db)?;
+        validate_schema(&mut db)?;
         check(&db)?;
         db.close().map_err(|(_, error)| error)?;
         Ok(())

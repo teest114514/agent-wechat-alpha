@@ -6,6 +6,7 @@ import {
   formatLocale,
   languagePreference,
   matchLanguage,
+  richText,
   setLanguagePreference,
   subscribeLanguage,
   t,
@@ -58,4 +59,17 @@ test("a key missing from a translation falls back to English", (context) => {
   assert.equal(t(/** @type {any} */ ("ui.doesNotExist")), "ui.doesNotExist");
   // English-only plural form: zh-CN has no `_one`, Chinese uses `_other` for every count.
   assert.equal(t("attachmentPicker.attachmentCount", { count: 1 }), "1 个附件");
+});
+
+test("alpha and upstream keys coexist in the same namespace in each language", (context) => {
+  context.after(() => setLanguagePreference("system"));
+  setLanguagePreference("en");
+  assert.equal(t("desktopUi.messageNotifications"), "Message notifications");
+  assert.equal(t("desktopUi.screenshotSettings"), "Screenshots");
+  assert.deepEqual(richText("desktopUi.screenshotSaved", { path: "/example.png" }).map(
+    (part) => typeof part === "string" ? part : part.props.children,
+  ), ["Screenshot saved to ", "/example.png", "."]);
+  setLanguagePreference("zh-CN");
+  assert.equal(t("desktopUi.messageNotifications"), "消息通知");
+  assert.equal(t("desktopUi.screenshotSettings"), "截图设置");
 });

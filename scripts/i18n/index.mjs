@@ -5,8 +5,8 @@
 //   pnpm i18n check                             fail on English-side errors and broken translations
 //   pnpm i18n stamp <lang> [--machine] [items]  record that translations match the current English
 //
-// English is the source: packages/client-ui/locales/en.json for the UI and the pages in
-// docs/src/content/docs/ for the docs. A translation may be incomplete: a missing key
+// English is the source: packages/client-ui/locales/en.json plus alpha.en.json for the
+// UI, and the pages in docs/src/content/docs/ for the docs. A missing translation
 // or page shows English, so missing never fails. What fails: code using a key English
 // lacks, English keys no code uses, and a translation that would render wrongly (bad
 // JSON, unknown keys, placeholders that differ from English, missing plural forms,
@@ -115,34 +115,51 @@ export function desktopKeyLiterals(source) {
   return found;
 }
 
-/**
- * Checks the UI catalogs. `read(path)` returns a file's text, relative to the repository
- * root, and `list(dir, extensions)` lists files; both are swappable for tests.
- * Returns a list of problems, each `{ file, key?, message }`.
- */
 /** Reads every UI catalog and its meta file. Parse errors are returned as problems. */
 export function loadUi({ read, list, config = ui }) {
   const problems = [];
   const catalogs = {};
   const metas = {};
-  for (const file of list(config.locales, ['.json']).filter(file => !file.endsWith('.meta.json'))) {
-    const tag = basename(file, '.json');
+  const baseMetas = {};
+  const overlays = {};
+  const localeFiles = new Set(list(config.locales, ['.json']));
+  function parse(file, optional = false) {
     try {
-      catalogs[tag] = flatten(JSON.parse(read(file)));
+      return JSON.parse(read(file));
     } catch (error) {
-      problems.push({ file, message: `does not parse: ${error.message}` });
-      continue;
-    }
-    if (tag === 'en') continue;
-    const metaFile = `${config.locales}/${tag}.meta.json`;
-    try {
-      metas[tag] = JSON.parse(read(metaFile));
-    } catch (error) {
-      metas[tag] = {};
-      if (!/no file|ENOENT/.test(error.message)) problems.push({ file: metaFile, message: `does not parse: ${error.message}` });
+      if (!optional || !/no file|ENOENT/.test(error.message))
+        problems.push({ file, message: `does not parse: ${error.message}` });
     }
   }
-  return { catalogs, metas, problems };
+  for (const file of localeFiles) {
+    const name = basename(file);
+    if (name.startsWith('alpha.')) {
+      const baseFile = join(dirname(file), name.slice('alpha.'.length).replace(/\.meta\.json$/, '.json'));
+      if (!localeFiles.has(baseFile)) problems.push({ file, message: `overlay has no base catalog (${baseFile})` });
+      continue;
+    }
+    if (name.endsWith('.meta.json')) continue;
+    const tag = basename(name, '.json');
+    const base = parse(file);
+    if (base === undefined) continue;
+    const alphaFile = `${config.locales}/alpha.${tag}.json`;
+    const alphaMetaFile = `${config.locales}/alpha.${tag}.meta.json`;
+    const catalog = localeFiles.has(alphaFile) ? flatten(parse(alphaFile)) : {};
+    const meta = localeFiles.has(alphaMetaFile) ? parse(alphaMetaFile) ?? {} : {};
+    overlays[tag] = { catalog, meta };
+    catalogs[tag] = { ...flatten(base), ...catalog };
+    if (tag !== 'en') {
+      baseMetas[tag] = parse(`${config.locales}/${tag}.meta.json`, true) ?? {};
+      metas[tag] = { ...baseMetas[tag], ...meta };
+    }
+  }
+  return { catalogs, metas, baseMetas, overlays, problems };
+}
+
+/** Keys (without plural suffixes) whose text or metadata belongs to an alpha overlay. */
+export function alphaUiBases(overlays, tag) {
+  return new Set([overlays.en?.catalog, overlays[tag]?.catalog, overlays[tag]?.meta]
+    .flatMap(layer => Object.keys(layer ?? {}).map(baseKey)));
 }
 
 /** The English text a translated key was made from: plural forms compare with `_other`. */
@@ -151,12 +168,18 @@ const sourceText = (en, key) => en[key] ?? en[`${baseKey(key)}_other`];
 /** Whether a translated key's recorded English differs from the current English. */
 const isStale = (meta, en, key) => meta?.[key]?.source !== undefined && meta[key].source !== hash(sourceText(en, key) ?? '');
 
+/**
+ * Checks the UI catalogs. `read(path)` and `list(dir, extensions)` are swappable for tests.
+ * Returns a list of problems, each `{ file, key?, message }`.
+ */
 export function checkUi({ read, list, config = ui }) {
-  const { catalogs, metas, problems } = loadUi({ read, list, config });
+  const { catalogs, metas, overlays, problems } = loadUi({ read, list, config });
   const en = catalogs.en;
   if (!en) return [...problems, { file: `${config.locales}/en.json`, message: 'English catalog is missing' }];
 
   const enBases = new Set(Object.keys(en).map(baseKey));
+  const alphaEnBases = alphaUiBases(overlays, 'en');
+  const catalogPath = (tag, alpha) => `${config.locales}/${alpha ? 'alpha.' : ''}${tag}.json`;
 
   // English side: every key code uses exists, and every English key is used.
   const used = new Set();
@@ -175,10 +198,10 @@ export function checkUi({ read, list, config = ui }) {
     }
   }
   for (const key of enBases) {
-    if (!used.has(key)) problems.push({ file: `${config.locales}/en.json`, key, message: 'not used by any code' });
+    if (!used.has(key)) problems.push({ file: catalogPath('en', alphaEnBases.has(key)), key, message: 'not used by any code' });
   }
   for (const [key, value] of Object.entries(en)) {
-    if (typeof value !== 'string' || !value.trim()) problems.push({ file: `${config.locales}/en.json`, key, message: 'English text is empty' });
+    if (typeof value !== 'string' || !value.trim()) problems.push({ file: catalogPath('en', Object.hasOwn(overlays.en.catalog, key)), key, message: 'English text is empty' });
   }
 
   // Every catalog is registered in the UI and the desktop app, and nothing else is.
@@ -192,16 +215,17 @@ export function checkUi({ read, list, config = ui }) {
   // Translations: only render-breaking problems fail.
   for (const [tag, catalog] of Object.entries(catalogs)) {
     if (tag === 'en') continue;
-    const file = `${config.locales}/${tag}.json`;
+    const baseFile = catalogPath(tag, false);
     let categories;
     try {
       categories = new Intl.PluralRules(tag).resolvedOptions().pluralCategories;
     } catch {
-      problems.push({ file, message: `${tag} is not a valid language tag` });
+      problems.push({ file: baseFile, message: `${tag} is not a valid language tag` });
       continue;
     }
     const translatedPlurals = new Map();
     for (const [key, value] of Object.entries(catalog)) {
+      const file = catalogPath(tag, Object.hasOwn(overlays[tag].catalog, key));
       const base = baseKey(key);
       const isPlural = base !== key;
       if (!enBases.has(base) || (!isPlural && !(key in en))) {
@@ -230,7 +254,10 @@ export function checkUi({ read, list, config = ui }) {
     }
     for (const [base, forms] of translatedPlurals) {
       const missingForms = categories.filter(form => !forms.includes(form));
-      if (missingForms.length) problems.push({ file, key: base, message: `missing plural forms: ${missingForms.join(', ')}` });
+      if (missingForms.length) {
+        const file = catalogPath(tag, forms.some(form => Object.hasOwn(overlays[tag].catalog, `${base}_${form}`)));
+        problems.push({ file, key: base, message: `missing plural forms: ${missingForms.join(', ')}` });
+      }
     }
   }
   return problems;
@@ -336,22 +363,34 @@ async function showStatus(json) {
  */
 export async function stampLanguage(tag, { machine = false, items = [] } = {}, { read = fsRead, list = fsList, write = (path, text) => writeFileSync(join(root, path), text) } = {}) {
   const changed = [];
-  const { catalogs, metas } = loadUi({ read, list });
+  const { catalogs, metas, baseMetas, overlays } = loadUi({ read, list });
   const catalog = catalogs[tag];
-  if (catalog) {
+  if (catalog && tag !== 'en') {
     const en = catalogs.en;
-    const meta = { ...metas[tag] };
+    const alphaBases = alphaUiBases(overlays, tag);
+    const layers = [
+      { file: `${tag}.meta.json`, meta: baseMetas[tag], dirty: false },
+      { file: `alpha.${tag}.meta.json`, meta: overlays[tag].meta, dirty: false },
+    ];
     for (const key of Object.keys(catalog)) {
       const named = items.includes(key) || items.includes(baseKey(key));
-      if (items.length ? !named : meta[key]?.source !== undefined) continue;
-      meta[key] = { source: hash(sourceText(en, key) ?? ''), ...(machine ? { machine: hash(catalog[key]) } : {}) };
+      if (items.length ? !named : metas[tag][key]?.source !== undefined) continue;
+      const layer = layers[alphaBases.has(baseKey(key)) ? 1 : 0];
+      layer.meta[key] = { source: hash(sourceText(en, key) ?? ''), ...(machine ? { machine: hash(catalog[key]) } : {}) };
+      layer.dirty = true;
       changed.push(key);
     }
-    for (const key of Object.keys(meta)) if (!(key in catalog)) delete meta[key];
-    const sorted = Object.fromEntries(Object.keys(meta).sort().map(key => [key, meta[key]]));
-    // One line per key keeps diffs readable.
-    const lines = Object.entries(sorted).map(([key, value]) => `  ${JSON.stringify(key)}: ${JSON.stringify(value)}`);
-    write(`${ui.locales}/${tag}.meta.json`, `{\n${lines.join(',\n')}\n}\n`);
+    for (const layer of layers) {
+      for (const key of Object.keys(layer.meta)) {
+        if (Object.hasOwn(catalog, key)) continue;
+        delete layer.meta[key];
+        layer.dirty = true;
+      }
+      if (!layer.dirty) continue;
+      // One line per key keeps diffs readable.
+      const lines = Object.keys(layer.meta).sort().map(key => `  ${JSON.stringify(key)}: ${JSON.stringify(layer.meta[key])}`);
+      write(`${ui.locales}/${layer.file}`, `{\n${lines.join(',\n')}\n}\n`);
+    }
   }
   const folders = await docsLocaleMap();
   const folder = Object.keys(folders).find(name => folders[name] === tag);

@@ -7,22 +7,32 @@ use serde_json::Value;
 use std::sync::{OnceLock, RwLock};
 
 /// Shipped catalogs. Keep in step with `languages` in `client-ui/src/i18n.ts`.
-const CATALOGS: &[(&str, &str)] = &[
-    ("en", include_str!("../../../client-ui/locales/en.json")),
+const CATALOGS: &[(&str, &str, &str)] = &[
+    (
+        "en",
+        include_str!("../../../client-ui/locales/en.json"),
+        include_str!("../../../client-ui/locales/alpha.en.json"),
+    ),
     (
         "zh-CN",
         include_str!("../../../client-ui/locales/zh-CN.json"),
+        include_str!("../../../client-ui/locales/alpha.zh-CN.json"),
     ),
 ];
 
 static LANGUAGE: RwLock<&str> = RwLock::new("en");
 
-fn catalogs() -> &'static [(&'static str, Value)] {
-    static PARSED: OnceLock<Vec<(&'static str, Value)>> = OnceLock::new();
+fn catalogs() -> &'static [(&'static str, [Value; 2])] {
+    static PARSED: OnceLock<Vec<(&'static str, [Value; 2])>> = OnceLock::new();
     PARSED.get_or_init(|| {
         CATALOGS
             .iter()
-            .map(|(tag, text)| (*tag, serde_json::from_str(text).unwrap_or(Value::Null)))
+            .map(|(tag, base, alpha)| {
+                (
+                    *tag,
+                    [alpha, base].map(|text| serde_json::from_str(text).unwrap_or(Value::Null)),
+                )
+            })
             .collect()
     })
 }
@@ -31,7 +41,7 @@ fn catalogs() -> &'static [(&'static str, Value)] {
 pub fn supported(tag: &str) -> Option<&'static str> {
     CATALOGS
         .iter()
-        .map(|(shipped, _)| *shipped)
+        .map(|(shipped, _, _)| *shipped)
         .find(|shipped| *shipped == tag)
 }
 
@@ -52,12 +62,18 @@ pub fn language() -> &'static str {
 }
 
 fn lookup(language: &str, key: &str) -> Option<&'static str> {
-    let (_, catalog) = catalogs().iter().find(|(tag, _)| *tag == language)?;
-    let mut node = catalog.get("desktopShell")?;
-    for part in key.split('.') {
-        node = node.get(part)?;
-    }
-    node.as_str().filter(|text| !text.is_empty())
+    let (_, layers) = catalogs().iter().find(|(tag, _)| *tag == language)?;
+    layers
+        .iter()
+        .find_map(|catalog| {
+            let mut node = catalog.get("desktopShell")?;
+            for part in key.split('.') {
+                node = node.get(part)?;
+            }
+            Some(node)
+        })
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
 }
 
 /// `desktopShell.<key>` in `language`, falling back to English and then to the key.
@@ -86,18 +102,21 @@ mod tests {
 
     #[test]
     fn every_catalog_parses_and_english_has_every_desktop_key() {
-        let english = lookup("en", "trayOpen");
-        assert_eq!(english, Some("Open AgentWechat"));
-        for (tag, catalog) in catalogs() {
-            assert!(catalog.is_object(), "{tag} catalog does not parse");
-            let Some(desktop) = catalog["desktopShell"].as_object() else {
-                continue;
-            };
-            for key in desktop.keys() {
-                assert!(
-                    lookup("en", key).is_some(),
-                    "{tag} has desktopShell.{key} but English does not"
-                );
+        assert_eq!(lookup("en", "trayOpen"), Some("Open AgentWechat"));
+        assert_eq!(lookup("en", "trayScreenshot"), Some("Screenshot (⌃Z)"));
+        assert_eq!(lookup("zh-CN", "trayScreenshot"), Some("截图 (⌃Z)"));
+        for (tag, layers) in catalogs() {
+            for catalog in layers {
+                assert!(catalog.is_object(), "{tag} catalog does not parse");
+                let Some(desktop) = catalog["desktopShell"].as_object() else {
+                    continue;
+                };
+                for key in desktop.keys() {
+                    assert!(
+                        lookup("en", key).is_some(),
+                        "{tag} has desktopShell.{key} but English does not"
+                    );
+                }
             }
         }
     }

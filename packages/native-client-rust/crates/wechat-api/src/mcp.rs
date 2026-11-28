@@ -6,6 +6,7 @@
 //! - Dedicated per-account local MCP token and independent remote MCP token
 //! - Remote HTTPS origin binding & CORS headers
 //! - Automatic import of `~/.chatlog/mcp/<sha256(account)>.json` and `~/.chatlog/remote-access/`
+use crate::alpha_ext::messages_with_wcdb;
 use crate::{ApiError, ApiResult, ApiRoute, App, Claims};
 use axum::{
     extract::{Path, State},
@@ -579,7 +580,7 @@ async fn dispatch_tool(app: &App, claims: &Claims, name: &str, args: &Value) -> 
             match app
                 .core
                 .read(&account.clone(), move |core| {
-                    crate::messages_with_wcdb(core, &account, Some(&thread), &query, true)
+                    messages_with_wcdb(core, &account, Some(&thread), &query, true)
                 })
                 .await
             {
@@ -614,7 +615,7 @@ async fn dispatch_tool(app: &App, claims: &Claims, name: &str, args: &Value) -> 
             match app
                 .core
                 .read(&account.clone(), move |core| {
-                    crate::messages_with_wcdb(core, &account, thread.as_deref(), &query, false)
+                    messages_with_wcdb(core, &account, thread.as_deref(), &query, false)
                 })
                 .await
             {
@@ -671,7 +672,7 @@ async fn dispatch_tool(app: &App, claims: &Claims, name: &str, args: &Value) -> 
             if claims.require(Some(&account), "read").is_err() {
                 return tool_error("forbidden: read scope required for this account");
             }
-            match app.wcdb_sync.status(&app.core.store.root, &account) {
+            match app.alpha.wcdb_sync.status(&app.core.store.root, &account) {
                 Ok(status) => tool_text(&serde_json::to_value(status).unwrap_or(Value::Null)),
                 Err(e) => tool_error(e.to_string()),
             }
@@ -684,7 +685,11 @@ async fn dispatch_tool(app: &App, claims: &Claims, name: &str, args: &Value) -> 
             if claims.require(Some(&account), "read").is_err() {
                 return tool_error("forbidden: read scope required for this account");
             }
-            let sync_store = match app.wcdb_sync.open_store(&app.core.store.root, &account) {
+            let sync_store = match app
+                .alpha
+                .wcdb_sync
+                .open_store(&app.core.store.root, &account)
+            {
                 Ok(s) => s,
                 Err(e) => return tool_error(e.to_string()),
             };
@@ -1360,7 +1365,7 @@ mod tests {
 
     #[tokio::test]
     async fn mcp_messages_and_search_include_wcdb_only_rows() {
-        let (_tmp, _core, app) = crate::wcdb_test_support::fixture(false);
+        let (_tmp, _core, app) = crate::alpha_ext::wcdb_test_support::fixture(false);
         for (name, args, expected) in [
             (
                 "wechat_messages",
@@ -1383,7 +1388,7 @@ mod tests {
                 .uri("/mcp")
                 .header(
                     "authorization",
-                    format!("Bearer {}", crate::wcdb_test_support::TOKEN),
+                    format!("Bearer {}", crate::alpha_ext::wcdb_test_support::TOKEN),
                 )
                 .header("content-type", "application/json")
                 .body(Body::from(
