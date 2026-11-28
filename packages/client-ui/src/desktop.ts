@@ -263,7 +263,10 @@ export function desktopFetch(session: DesktopSession): typeof fetch {
         if (finished) return;
         if (packet instanceof ArrayBuffer) {
           const view = new Uint8Array(packet);
-          if (view.byteLength === 0) return;
+          if (view.byteLength === 0) {
+            interrupt();
+            return;
+          }
           switch (view[0]) {
             case FRAME_DATA:
               queued.push(view.subarray(1));

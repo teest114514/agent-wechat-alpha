@@ -2,7 +2,7 @@ use crate::{Active, Desktop};
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, future::Future, sync::Arc, time::Duration};
-use tauri::{ipc::Channel, State};
+use tauri::{http::HeaderValue, ipc::Channel, State};
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio_util::{io::ReaderStream, sync::CancellationToken};
 
@@ -113,7 +113,11 @@ async fn send_request(
     let refreshed = if active.connection.local {
         // Never send the saved bearer key to a loopback listener after a
         // failed recovery: another process might now hold the port.
-        refresh_local.await.map_err(|_| UNREACHABLE.to_string())?
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err("Request cancelled".into()),
+            refreshed = refresh_local => refreshed.map_err(|_| UNREACHABLE.to_string())?,
+        }
     } else {
         active.clone()
     };
@@ -187,24 +191,29 @@ pub async fn http_body_begin(state: State<'_, Desktop>, id: String) -> Result<()
     );
     Ok(())
 }
-#[tauri::command]
-pub async fn http_body_chunk(
-    state: State<'_, Desktop>,
-    request: tauri::ipc::Request<'_>,
-) -> Result<(), String> {
-    let id = request
-        .headers()
-        .get("x-upload-id")
+fn parse_upload_chunk<'a>(
+    id_header: Option<&'a HeaderValue>,
+    body: &'a tauri::ipc::InvokeBody,
+) -> Result<(&'a str, &'a [u8]), String> {
+    let id = id_header
         .and_then(|value| value.to_str().ok())
         .ok_or("Invalid request identity")?;
     request_id(id).map_err(|_| "Invalid request identity")?;
-    let bytes = match request.body() {
+    let bytes = match body {
         tauri::ipc::InvokeBody::Raw(bytes) => bytes.as_slice(),
         tauri::ipc::InvokeBody::Json(_) => return Err("Binary upload chunk is required".into()),
     };
     if bytes.len() > UPLOAD_CHUNK_BYTES {
         return Err("Upload chunk is too large".into());
     }
+    Ok((id, bytes))
+}
+#[tauri::command]
+pub async fn http_body_chunk(
+    state: State<'_, Desktop>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<(), String> {
+    let (id, bytes) = parse_upload_chunk(request.headers().get("x-upload-id"), request.body())?;
     let mut uploads = state.uploads.lock().await;
     let upload = uploads.get_mut(id).ok_or("Upload was cancelled")?;
     if upload.length + bytes.len() > 513 * 1024 * 1024 {
@@ -378,6 +387,8 @@ mod tests {
         assert_eq!(bytes, [0, 0, 128, 255]);
     }
 
+    const UPLOAD_ID: &str = "c4bea3cb-06bc-4e78-b4ec-608ece103b2a";
+
     #[test]
     fn control_frames_contain_only_their_tag() {
         for (tag, expected) in [(FRAME_END, [1]), (FRAME_ERROR, [2])] {
@@ -386,6 +397,49 @@ mod tests {
             };
             assert_eq!(bytes, expected);
         }
+    }
+
+    #[test]
+    fn upload_chunk_accepts_raw_bytes() {
+        let header = HeaderValue::from_static(UPLOAD_ID);
+        let body = tauri::ipc::InvokeBody::Raw(vec![0, 128, 255]);
+        assert_eq!(
+            parse_upload_chunk(Some(&header), &body).unwrap(),
+            (UPLOAD_ID, &[0, 128, 255][..])
+        );
+    }
+
+    #[test]
+    fn upload_chunk_rejects_missing_or_invalid_upload_ids() {
+        let invalid_uuid = HeaderValue::from_static("not-a-uuid");
+        let invalid_utf8 = HeaderValue::from_bytes(&[0xff]).unwrap();
+        let body = tauri::ipc::InvokeBody::Raw(vec![0]);
+        for header in [None, Some(&invalid_uuid), Some(&invalid_utf8)] {
+            assert_eq!(
+                parse_upload_chunk(header, &body).unwrap_err(),
+                "Invalid request identity"
+            );
+        }
+    }
+
+    #[test]
+    fn upload_chunk_rejects_json() {
+        let header = HeaderValue::from_static(UPLOAD_ID);
+        let body = tauri::ipc::InvokeBody::Json(serde_json::json!([0, 128, 255]));
+        assert_eq!(
+            parse_upload_chunk(Some(&header), &body).unwrap_err(),
+            "Binary upload chunk is required"
+        );
+    }
+
+    #[test]
+    fn upload_chunk_rejects_oversized_raw_bytes() {
+        let header = HeaderValue::from_static(UPLOAD_ID);
+        let body = tauri::ipc::InvokeBody::Raw(vec![0; UPLOAD_CHUNK_BYTES + 1]);
+        assert_eq!(
+            parse_upload_chunk(Some(&header), &body).unwrap_err(),
+            "Upload chunk is too large"
+        );
     }
 
     async fn read_request_headers(socket: TcpStream, method: &str) -> TcpStream {

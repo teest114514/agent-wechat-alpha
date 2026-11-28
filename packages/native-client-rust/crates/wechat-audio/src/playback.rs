@@ -137,7 +137,6 @@ impl PlaybackHandle {
     /// Drop queued audio and old resampling history. This cannot retract samples
     /// already submitted to an OS/hardware buffer; the backend flushes next poll.
     pub fn clear(&self) -> Result<PlaybackToken, AudioError> {
-        let mut producer = self.0.producer.lock().map_err(|_| AudioError::Closed)?;
         let mut queue = self.0.queue.lock().map_err(|_| AudioError::Closed)?;
         if queue.closed {
             return Err(AudioError::Closed);
@@ -146,8 +145,13 @@ impl PlaybackHandle {
         queue.samples.clear();
         let generation = queue.generation;
         drop(queue);
-        producer.resampler = None;
-        producer.generation = generation;
+
+        // A producer may already have started resampling in the new generation.
+        let mut producer = self.0.producer.lock().map_err(|_| AudioError::Closed)?;
+        if producer.generation < generation {
+            producer.resampler = None;
+            producer.generation = generation;
+        }
         Ok(PlaybackToken(generation))
     }
     pub(crate) fn close(&self) {
@@ -216,6 +220,99 @@ impl PlaybackHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    fn wait_for_queue_fence(
+        playback: &PlaybackHandle,
+        fenced: impl Fn(&QueueState) -> bool,
+    ) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        // Do not block on the queue: the worker might hold it while waiting for
+        // the producer lock if the lock order regresses.
+        while Instant::now() < deadline {
+            if playback
+                .0
+                .queue
+                .try_lock()
+                .is_ok_and(|queue| fenced(&queue))
+            {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        false
+    }
+
+    #[test]
+    fn close_fences_queue_while_producer_is_held() {
+        let playback = PlaybackHandle::new(48_000, 100).unwrap();
+        let token = playback.token().unwrap();
+        playback.enqueue(token, &[0.1; 160], 16_000).unwrap();
+        let producer = playback.0.producer.lock().unwrap();
+        assert!(producer.resampler.is_some());
+        assert!(!playback.0.queue.lock().unwrap().samples.is_empty());
+
+        let worker = playback.clone();
+        let closer = thread::spawn(move || worker.close());
+        let drained = wait_for_queue_fence(&playback, |queue| queue.closed)
+            .then(|| playback.drain_available(&mut [0.0; 480]).unwrap());
+        drop(producer);
+        closer.join().unwrap();
+
+        assert_eq!(drained, Some((0, token.0)));
+        assert!(playback.0.producer.lock().unwrap().resampler.is_none());
+        assert!(matches!(
+            playback.enqueue(token, &[0.1; 160], 16_000),
+            Err(AudioError::Closed)
+        ));
+    }
+
+    #[test]
+    fn clear_fences_queue_immediately_and_resets_resampler_once() {
+        for new_producer_started in [false, true] {
+            let playback = PlaybackHandle::new(48_000, 100).unwrap();
+            let old = playback.token().unwrap();
+            playback.enqueue(old, &[0.1; 160], 16_000).unwrap();
+            let mut producer = playback.0.producer.lock().unwrap();
+            assert!(producer.resampler.is_some());
+            assert!(!playback.0.queue.lock().unwrap().samples.is_empty());
+
+            let worker = playback.clone();
+            let clearer = thread::spawn(move || worker.clear());
+            let generation = old.0 + 1;
+            let fenced = wait_for_queue_fence(&playback, |queue| {
+                queue.generation == generation && queue.samples.is_empty()
+            });
+            if fenced && new_producer_started {
+                // Model a new-generation enqueue winning the producer lock.
+                let mut resampler = Resampler::new(16_000, 48_000).unwrap();
+                assert!(resampler.process(&[0.2; 80]).unwrap().is_empty());
+                producer.resampler = Some((16_000, resampler));
+                producer.generation = generation;
+            }
+            drop(producer);
+            let current = clearer.join().unwrap().unwrap();
+
+            assert!(
+                fenced,
+                "clear must fence the queue before waiting for the producer"
+            );
+            assert_eq!(current, PlaybackToken(generation));
+            assert_eq!(
+                playback.0.producer.lock().unwrap().resampler.is_some(),
+                new_producer_started
+            );
+            assert!(matches!(
+                playback.enqueue(old, &[0.1; 80], 16_000),
+                Err(AudioError::StalePlayback)
+            ));
+            playback.enqueue(current, &[0.3; 80], 16_000).unwrap();
+            let (count, _) = playback.drain_available(&mut [0.0; 480]).unwrap();
+            assert_eq!(count, if new_producer_started { 480 } else { 0 });
+        }
+    }
+
     #[test]
     fn old_producer_cannot_refill_after_clear_or_close() {
         let queue = PlaybackHandle::new(48_000, 100).unwrap();

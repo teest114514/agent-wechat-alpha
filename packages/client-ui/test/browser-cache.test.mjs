@@ -222,6 +222,39 @@ test("a persisted media hit updates only the recency row, never the bytes", asyn
   assert.equal(await peek("mediaMeta"), undefined);
 });
 
+test("an unreadable legacy media Blob removes its payload and metadata", async (t) => {
+  const { factory, open } = setup(t);
+  const cache = open();
+  const db = await idbResult(factory.open("agent-wechat-cache", 2));
+  t.after(() => db.close());
+  const key = ["https://hub.test", "hub-1", "a", "image"];
+  const scope = JSON.stringify(key.slice(0, -1));
+  const blob = new Blob(["photo"]);
+  const tx = db.transaction(["media", "mediaMeta"], "readwrite");
+  await Promise.all([
+    idbResult(
+      tx.objectStore("media").put({ key, scope, data: { blob, checkedAt: 1 } }),
+    ),
+    idbResult(
+      tx.objectStore("mediaMeta").put({ key, scope, lastUsed: 1, bytes: blob.size }),
+    ),
+  ]);
+  assert.equal((await cache.stats("a")).bytes, blob.size);
+  const arrayBuffer = t.mock.method(Blob.prototype, "arrayBuffer", async () => {
+    throw new DOMException("Backing file is unreadable", "NotReadableError");
+  });
+
+  assert.equal(await cache.blob("media", "a", "image"), undefined);
+  assert.equal(arrayBuffer.mock.callCount(), 1);
+  for (const store of ["media", "mediaMeta"]) {
+    const row = db.transaction(store).objectStore(store).get(key);
+    assert.equal(await idbResult(row), undefined, `${store} row was not removed`);
+  }
+  const stats = await cache.stats("a");
+  assert.equal(stats.available, true);
+  assert.equal(stats.bytes, 0);
+});
+
 test("v1 upgrade preserves the payload and backfills scoped metadata for LRU and invalidation", async (t) => {
   const { factory, open } = setup(t, { mediaBudget: 8, now: () => 30 });
   const v1 = factory.open("agent-wechat-cache", 1);
@@ -256,6 +289,55 @@ test("v1 upgrade preserves the payload and backfills scoped metadata for LRU and
   assert.equal(await (await cache.blob("media", "b", "other")).blob.text(), "safe");
   assert.equal((await cache.stats("a")).bytes, 0);
   assert.equal((await cache.stats("b")).bytes, 4);
+});
+
+test("a v2 upgrade waits for a v1 tab up to the blocked timeout", async (t) => {
+  for (const closesInTime of [true, false]) {
+    const name = closesInTime
+      ? "tab closes before timeout"
+      : "tab stays open past timeout";
+    await t.test(name, async (t) => {
+      const blockedTimeoutMs = 20;
+      const { factory, open } = setup(t, { blockedTimeoutMs });
+      const v1 = await idbResult(factory.open("agent-wechat-cache", 1));
+      t.after(() => v1.close());
+      t.mock.timers.enable({ apis: ["setTimeout"] });
+      const blocked = Promise.withResolvers();
+      const upgraded = Promise.withResolvers();
+      const openDatabase = factory.open.bind(factory);
+      t.mock.method(factory, "open", (...args) => {
+        const request = openDatabase(...args);
+        request.addEventListener("blocked", blocked.resolve, { once: true });
+        request.addEventListener("success", () => upgraded.resolve(request.result), {
+          once: true,
+        });
+        return request;
+      });
+
+      const cache = open();
+      const stats = cache.stats("a");
+      await blocked.promise;
+      t.mock.timers.tick(blockedTimeoutMs - 1);
+      assert.equal(cache.available, true);
+
+      if (closesInTime) {
+        v1.close();
+        assert.equal((await stats).available, true);
+        t.mock.timers.tick(blockedTimeoutMs);
+        assert.equal(cache.available, true);
+      } else {
+        t.mock.timers.tick(1);
+        assert.equal((await stats).available, false);
+        assert.equal(cache.available, false);
+        v1.close();
+        const lateDb = await upgraded.promise;
+        assert.throws(() => lateDb.transaction("media"), {
+          name: "InvalidStateError",
+        });
+        assert.equal((await cache.stats("a")).available, false);
+      }
+    });
+  }
 });
 
 test("blocked browser storage falls back without losing this session's draft or receipt", async (t) => {

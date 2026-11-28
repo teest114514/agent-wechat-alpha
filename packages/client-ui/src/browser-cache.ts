@@ -96,6 +96,7 @@ export class BrowserCache {
       now?: () => number;
       mediaBudget?: number;
       broadcast?: boolean;
+      blockedTimeoutMs?: number;
     } = {},
   ) {
     this.namespace = [new URL(origin).origin, hubId];
@@ -117,7 +118,25 @@ export class BrowserCache {
         resolve(null);
         return;
       }
+      let settled = false;
+      let blockedTimer: ReturnType<typeof setTimeout> | undefined;
+      const clearBlockedTimer = () => {
+        if (blockedTimer === undefined) return;
+        clearTimeout(blockedTimer);
+        blockedTimer = undefined;
+      };
+      const settle = (db: IDBDatabase | null) => {
+        if (settled) return;
+        settled = true;
+        resolve(db);
+      };
+      const failOpen = () => {
+        if (settled) return;
+        this.failed = true;
+        settle(null);
+      };
       open.onupgradeneeded = (event) => {
+        clearBlockedTimer();
         for (const name of stores) {
           if (open.result.objectStoreNames.contains(name)) continue;
           const store = open.result.createObjectStore(name, { keyPath: "key" });
@@ -145,25 +164,26 @@ export class BrowserCache {
         }
       };
       open.onerror = () => {
-        this.failed = true;
-        resolve(null);
+        clearBlockedTimer();
+        failOpen();
       };
       open.onblocked = () => {
-        this.failed = true;
-        resolve(null);
+        if (settled || blockedTimer !== undefined) return;
+        blockedTimer = setTimeout(failOpen, options.blockedTimeoutMs ?? 3000);
       };
       open.onsuccess = () => {
+        clearBlockedTimer();
         const db = open.result;
-        if (this.closed || this.failed) {
+        if (settled || this.closed) {
           db.close();
-          resolve(null);
+          settle(null);
           return;
         }
         db.onversionchange = () => {
           db.close();
           this.failed = true;
         };
-        resolve(db);
+        settle(db);
       };
     });
     if (
@@ -471,7 +491,7 @@ export class BrowserCache {
       kind === "media" ? ["media", "mediaMeta"] : ["avatars"];
     const data = await this.transaction(names, "readwrite", async (tx) => {
       const store = tx.objectStore(kind);
-      const row = await request<MediaRow | undefined>(store.get(key));
+      const row = await request<Row | MediaRow | undefined>(store.get(key));
       if (!row) return;
       const lastUsed = this.now();
       if (kind === "media") {
