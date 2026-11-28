@@ -229,6 +229,7 @@ pub struct NegotiatedMedia {
 pub struct NativePersonalSession {
     ignored_controls: u64,
     app: Option<AppSession>,
+    auth_spent: bool,
     authority: AppAuthority,
     own_username: String,
     parameters: VoiceParameters,
@@ -299,6 +300,7 @@ impl NativePersonalSession {
     ) -> Self {
         Self {
             ignored_controls: 0,
+            auth_spent: app.is_some(),
             app,
             authority,
             own_username: state.own_username.clone(),
@@ -323,13 +325,25 @@ impl NativePersonalSession {
         host_task: u32,
         device32: [u8; 32],
     ) -> Result<&AppSession> {
+        ensure!(
+            matches!(
+                self.phase,
+                PersonalPhase::Idle
+                    | PersonalPhase::Ringing
+                    | PersonalPhase::Joined
+                    | PersonalPhase::TerminalPending
+            ),
+            "App authentication unavailable in current call phase"
+        );
         self.check(state, current)?;
         if self.app.is_none() {
+            ensure!(!self.auth_spent, "App authentication already spent");
             ensure!(
                 host_task != 0 && self.host_tasks.len() < 4096,
                 "Invalid or exhausted app auth task"
             );
             ensure!(self.host_tasks.insert(host_task), "Call task already spent");
+            self.auth_spent = true;
             self.app = Some(Self::authenticate_app(
                 client, state, current, host_task, device32,
             )?);
@@ -2305,9 +2319,12 @@ mod tests {
             .unwrap();
         assert_eq!(session.phase(), PersonalPhase::Ringing);
         assert!(session.app_session().is_none());
-        assert!(session
-            .ensure_authenticated(&transport, &mut state, authority(), 1, [9; 32])
-            .is_err());
+        let duplicate_task =
+            session.ensure_authenticated(&transport, &mut state, authority(), 1, [9; 32]);
+        assert_eq!(
+            duplicate_task.err().unwrap().to_string(),
+            "Call task already spent"
+        );
         assert_eq!(
             session
                 .ensure_authenticated(&transport, &mut state, authority(), 2, [9; 32])
@@ -2346,6 +2363,41 @@ mod tests {
             .unwrap();
         assert_eq!(session.phase(), PersonalPhase::Finished);
         assert!(transport.0.borrow().is_empty());
+    }
+
+    #[test]
+    fn app_auth_is_single_attempt_and_only_available_in_live_phases() {
+        let transport = FakeTransport(std::cell::RefCell::new(
+            [(CallHostRoute::AppAuth, vec![])].into(),
+        ));
+        let mut state = state();
+        let mut session =
+            NativePersonalSession::new_unauthenticated(&state, authority(), parameters()).unwrap();
+        for phase in [
+            PersonalPhase::Finished,
+            PersonalPhase::Ending,
+            PersonalPhase::Uncertain,
+        ] {
+            session.phase = phase;
+            let result =
+                session.ensure_authenticated(&transport, &mut state, authority(), 1, [9; 32]);
+            assert_eq!(
+                result.err().unwrap().to_string(),
+                "App authentication unavailable in current call phase"
+            );
+            assert_eq!(transport.0.borrow().len(), 1);
+        }
+        session.phase = PersonalPhase::Idle;
+        assert!(session
+            .ensure_authenticated(&transport, &mut state, authority(), 1, [9; 32])
+            .is_err());
+        assert!(transport.0.borrow().is_empty());
+        assert!(session.app_session().is_none());
+        let retry = session.ensure_authenticated(&transport, &mut state, authority(), 2, [9; 32]);
+        assert_eq!(
+            retry.err().unwrap().to_string(),
+            "App authentication already spent"
+        );
     }
 
     #[test]

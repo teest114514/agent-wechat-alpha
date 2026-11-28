@@ -1098,6 +1098,11 @@ impl FencedTransport {
                         .finish_interrupted_live_sync(account, call_id, action)?;
                     return Ok(());
                 }
+                if route == CallHostRoute::AppAuth {
+                    core.store
+                        .finish_unconfirmed_app_auth(account, call_id, action)?;
+                    return Ok(());
+                }
                 core.store
                     .finish_call_action(account, call_id, action, "needs_review", None)?;
                 Ok(())
@@ -1167,9 +1172,14 @@ impl FencedTransport {
         {
             return Err(CallRpcNotSubmitted.into());
         }
-        let teardown = is_teardown_request(route, request)?
-            || (route == CallHostRoute::AppAuth
-                && matches!(self.admission, ControlAdmission::OutgoingAppAuthCleanup));
+        let teardown = if matches!(self.admission, ControlAdmission::OutgoingAppAuthCleanup) {
+            if route != CallHostRoute::AppAuth {
+                return Err(CallRpcNotSubmitted.into());
+            }
+            true
+        } else {
+            is_teardown_request(route, request)?
+        };
         let rejecting = is_reject_request(route, request)?;
         if !self.admits(teardown, rejecting) {
             return Err(CallRpcNotSubmitted.into());

@@ -6,22 +6,30 @@
 
 > 每次功能、架构或上游同步变动均按日期时间倒序置顶记录，方便快速掌握对 **macOS 桌面端（Tauri）**、**前端 UI**、**本地原生 Rust 后端（`wx`）** 等各层的影响范围与构建要求。
 
-### 2026-11-28 10:31 — 同步上游 `origin/main` 至 `53b9badc`（无头通话会话 CLI、纯语音静音信令、对端状态上报与 i18n/构建同步）
+### 2026-11-28 10:59 — 通话延迟优化提交上游 PR `#745` 并回补冷拨号 `AppAuth` 取消保护与回归测试
 
 #### 架构分层影响范围
 
 | 架构层 | 影响程度 | 平台相关性 | 核心变化概要 |
 | --- | --- | --- | --- |
-| **原生 Rust 后端 — 通话核心与 CLI（`wechat-calls`、`wechat-core`、`wechat-api`、`wx`）** | **中** | 跨平台守护进程与 CLI | 合并上游 `#738`（`wx calls session` 无头通话会话控制、单聊对端 `peer_status` 上报、纯语音单聊 `SwitchAV` 静音同步、挂断收尾抗竞态、v4/v3 控制协议协商），并在 `wechat-core/src/calls/native.rs` 无损保留本地 `AppSession` 缓存、延迟 `AppAuth` 与主叫响铃期 UDP 预连接优化 |
-| **前端 UI / 多语言 / 文档（`packages/client-ui/`、`docs/`）** | **低** | 跨平台 | 合并上游 `#742` 翻译同步与 `#738` 未知通话事件前向兼容；所有已解耦的本地多语言、场景、扩展库、API 与桌面入口均实现零冲突自动合并 |
-| **构建与远程脚本（`scripts/`）** | **低** | 跨平台 | 合并上游 `#743` 远程构建工具脚本 |
+| **原生 Rust 后端 — 通话核心与存储（`wechat-store`、`wechat-calls`、`wechat-core`、`interfaces/crates/`）** | **中** | 跨平台守护进程 | 修复冷拨号响铃阶段 `AppAuth` 发送后超时/失败误将 `call_sessions.state` 置为 `needs_review` 导致阻断 `session.cancel` 的缺陷（新增 `Store::finish_unconfirmed_app_auth`）；为 `ensure_authenticated` 补齐阶段校验与 `auth_spent` 单次尝试守卫；同步 `interfaces/crates/wechat-protocol.txt`（`AppSession: Clone`）并新增 6 组合成回归测试；同步向上游 `thisnick/agent-wechat` 提交 PR `#745` |
+| **前端 UI / macOS 桌面外壳 / OpenClaw 扩展 / 容器部署** | **无** | — | 均未改动 |
 
 #### 各层具体改动与影响拆解
 
-- **通话核心无损合并（`packages/native-client-rust/crates/wechat-core/src/calls/native.rs`）**
-  - 44 个上游改动文件中 43 个零冲突自动合并；仅 `native.rs` 主叫单聊路径存在 3 处相邻行冲突，均采用叠加保留策略：拨号受理与进入 `Joined` 时补齐上游 `sink.peer_status(code)` 上报并保留 `start_caller_preconnect` / `PreconnectHandle` 预连接复用；通话控制循环采纳上游移除 `if is_video` 限制与 `let cam = is_video && cam;`（补齐纯语音单聊静音同步）并保留本地 `invalidate_app_session_on_error` 缓存失效保护。
-- **验证情况**
-  - `pnpm i18n check`、`pnpm typecheck`（7/7）、`pnpm build`（6/6）、`pnpm interfaces http ui storage --check`、`@agent-wechat/client-ui` 与 `@agent-wechat/agent-wechat` JS 测试、`agent-wechat-desktop`（69/69）、`wechat-api`（98/98）、`wechat-calls` / `wechat-store` / `wx-native` 与 `wechat-core::calls` 全部通过。
+- **冷拨号 `AppAuth` 异常取消保护（`wechat-store/src/call_actions.rs`、`wechat-core/src/calls/native.rs`）**
+  - 新增 `Store::finish_unconfirmed_app_auth`（限定路由 `7994`，仅标记 `call_actions.outcome = 'needs_review'` 而不污染 `call_sessions.state`），在 `FencedTransport::retain_host_result` 中用于 `CallHostRoute::AppAuth`，使响铃阶段 `AppAuth` 发送后失败时 `session.cancel` 可正常发出 `Cancel` 结束对端响铃；非响铃阶段失败仍沿用外层 `needs_review` 语义。
+- **状态机防重入与回归测试（`wechat-calls/src/session.rs`、`session/incoming.rs`、`wechat-core/src/calls/native/transport_tests.rs`）**
+  - `NativePersonalSession::ensure_authenticated` 新增 `auth_spent` 与活跃阶段检查，禁止终态调用或失败后重复发起 `AppAuth`。
+  - 新增 `AppSession` 缓存失效/权限撤销、`OutgoingAppAuthCleanup` 准入、冷/热拨号 RPC 顺序、响铃期 `AppAuth` 发送后失败自动 `Cancel` 与 `NativeIncomingSession::from_authenticated` 权限校验等回归测试。
+
+<details>
+<summary><strong>2026-11-28 10:31 — 同步上游 <code>origin/main</code> 至 <code>53b9badc</code>（无头通话会话 CLI、纯语音静音信令、对端状态上报与 i18n/构建同步）（<code>ecffbe07</code>）</strong></summary>
+
+- **通话核心与 CLI（`wechat-calls`、`wechat-core`、`wechat-api`、`wx`）**：合并上游 `#738`（`wx calls session`、单聊 `peer_status` 上报、纯语音单聊 `SwitchAV` 静音同步、挂断抗竞态、v4/v3 控制协议协商），并在 `native.rs` 无损保留本地 `AppSession` 缓存、延迟 `AppAuth` 与主叫响铃期 UDP 预连接优化。
+- **多语言、文档与脚本（`packages/client-ui/`、`docs/`、`scripts/`）**：合并 `#742` 与 `#743`，所有已解耦模块均实现零冲突自动合并。
+
+</details>
 
 <details>
 <summary><strong>2026-11-28 10:02 — 扩展库连接池复用与 WCDB 提及单事务批量写入优化（<code>905d63fd</code>）</strong></summary>

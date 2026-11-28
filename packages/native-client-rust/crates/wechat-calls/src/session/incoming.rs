@@ -974,6 +974,40 @@ mod tests {
         )
         .unwrap()
     }
+    #[test]
+    fn from_authenticated_reuses_only_matching_app_authority() {
+        let state = state();
+        let authority = authority();
+        let app = PendingAppAuth::new(authority, [9; 32])
+            .unwrap()
+            .complete(&auth_reply(), authority)
+            .unwrap();
+        let invite = notification();
+        let mismatched = AppAuthority {
+            logout_epoch: 1,
+            ..authority
+        };
+        assert!(NativeIncomingSession::from_authenticated(
+            &state,
+            mismatched,
+            app.clone(),
+            parameters(),
+            &invite,
+            "peer"
+        )
+        .is_err());
+        let session = NativeIncomingSession::from_authenticated(
+            &state,
+            authority,
+            app,
+            parameters(),
+            &invite,
+            "peer",
+        )
+        .unwrap();
+        assert_eq!(session.app_session().unwrap().app_uin(), 17);
+    }
+
     fn ack_reply() -> Vec<u8> {
         host_reply(&p::bytes(
             1,
