@@ -147,7 +147,6 @@ function desktopMediaPreview(connectionId: string): OpenMediaPreview {
     return { url: lease.url, release };
   };
 }
-
 const UPLOAD_CHUNK_BYTES = 256 * 1024;
 const FRAME_DATA = 0;
 const FRAME_END = 1;
@@ -251,48 +250,48 @@ export function desktopFetch(session: DesktopSession): typeof fetch {
         },
         { highWaterMark: 0 },
       );
-      type LegacyPacket =
-        | { type: "data"; bytes: string }
-        | { type: "end" | "error" };
-      const channel = new Channel<ArrayBuffer | LegacyPacket>();
+      const channel = new Channel<ArrayBuffer | number[]>();
       const interrupt = () => {
         cancel();
         controller!.error(new Error("The hub connection was interrupted"));
       };
       channel.onmessage = (packet) => {
         if (finished) return;
+        let view: Uint8Array;
         if (packet instanceof ArrayBuffer) {
-          const view = new Uint8Array(packet);
-          if (view.byteLength === 0) {
-            interrupt();
-            return;
-          }
-          switch (view[0]) {
-            case FRAME_DATA:
-              queued.push(view.subarray(1));
-              pump();
-              break;
-            case FRAME_END:
-              ended = true;
-              pump();
-              break;
-            case FRAME_ERROR:
-            default:
-              interrupt();
-          }
-          return;
-        }
-        if (packet.type === "data") {
-          const raw = atob(packet.bytes);
-          queued.push(
-            Uint8Array.from(raw, (character) => character.charCodeAt(0)),
-          );
-          pump();
-        } else if (packet.type === "end") {
-          ended = true;
-          pump();
+          view = new Uint8Array(packet);
+        } else if (
+          Array.isArray(packet) &&
+          packet.every(
+            (byte) =>
+              typeof byte === "number" &&
+              Number.isInteger(byte) &&
+              byte >= 0 &&
+              byte <= 255,
+          )
+        ) {
+          // Tauri's postMessage fallback delivers raw channel frames as byte arrays.
+          view = Uint8Array.from(packet);
         } else {
           interrupt();
+          return;
+        }
+        if (view.byteLength === 0) {
+          interrupt();
+          return;
+        }
+        switch (view[0]) {
+          case FRAME_DATA:
+            queued.push(view.subarray(1));
+            pump();
+            break;
+          case FRAME_END:
+            ended = true;
+            pump();
+            break;
+          case FRAME_ERROR:
+          default:
+            interrupt();
         }
       };
       const headers = Object.fromEntries(

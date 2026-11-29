@@ -1,12 +1,14 @@
 use crate::{Active, Desktop};
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, future::Future, sync::Arc, time::Duration};
+use std::{borrow::Cow, collections::BTreeMap, future::Future, sync::Arc, time::Duration};
 use tauri::{http::HeaderValue, ipc::Channel, State};
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio_util::{io::ReaderStream, sync::CancellationToken};
 
-const STREAM_CHUNK_BYTES: usize = 256 * 1024;
+const STREAM_CHUNK_BYTES: usize = 128 * 1024;
+const STREAM_CREDITS: usize = 8;
+const MAX_ACTIVE_REQUESTS: usize = 64;
 const UPLOAD_CHUNK_BYTES: usize = 256 * 1024;
 const FRAME_DATA: u8 = 0;
 const FRAME_END: u8 = 1;
@@ -194,18 +196,35 @@ pub async fn http_body_begin(state: State<'_, Desktop>, id: String) -> Result<()
 fn parse_upload_chunk<'a>(
     id_header: Option<&'a HeaderValue>,
     body: &'a tauri::ipc::InvokeBody,
-) -> Result<(&'a str, &'a [u8]), String> {
+) -> Result<(&'a str, Cow<'a, [u8]>), String> {
     let id = id_header
         .and_then(|value| value.to_str().ok())
         .ok_or("Invalid request identity")?;
     request_id(id).map_err(|_| "Invalid request identity")?;
     let bytes = match body {
-        tauri::ipc::InvokeBody::Raw(bytes) => bytes.as_slice(),
+        tauri::ipc::InvokeBody::Raw(bytes) => {
+            if bytes.len() > UPLOAD_CHUNK_BYTES {
+                return Err("Upload chunk is too large".into());
+            }
+            Cow::Borrowed(bytes.as_slice())
+        }
+        // Tauri's postMessage fallback JSON-encodes a Uint8Array payload as a byte array.
+        tauri::ipc::InvokeBody::Json(serde_json::Value::Array(items)) => {
+            if items.len() > UPLOAD_CHUNK_BYTES {
+                return Err("Upload chunk is too large".into());
+            }
+            let mut decoded = Vec::with_capacity(items.len());
+            for item in items {
+                let byte = item
+                    .as_u64()
+                    .and_then(|value| u8::try_from(value).ok())
+                    .ok_or("Binary upload chunk is required")?;
+                decoded.push(byte);
+            }
+            Cow::Owned(decoded)
+        }
         tauri::ipc::InvokeBody::Json(_) => return Err("Binary upload chunk is required".into()),
     };
-    if bytes.len() > UPLOAD_CHUNK_BYTES {
-        return Err("Upload chunk is too large".into());
-    }
     Ok((id, bytes))
 }
 #[tauri::command]
@@ -221,7 +240,7 @@ pub async fn http_body_chunk(
     }
     upload
         .file
-        .write_all(bytes)
+        .write_all(bytes.as_ref())
         .await
         .map_err(|_| "Cannot store upload")?;
     upload.length += bytes.len();
@@ -238,7 +257,7 @@ pub async fn http_cancel(state: State<'_, Desktop>, id: String) -> Result<(), St
 #[tauri::command]
 pub async fn http_ack(state: State<'_, Desktop>, id: String) -> Result<(), String> {
     if let Some(control) = state.requests.lock().await.get(&id) {
-        if control.credits.available_permits() < 8 {
+        if control.credits.available_permits() < STREAM_CREDITS {
             control.credits.add_permits(1);
         }
     }
@@ -296,10 +315,10 @@ pub async fn http_request(
         return Err("Unexpected request body".into());
     }
     let cancel = CancellationToken::new();
-    let credits = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
+    let credits = std::sync::Arc::new(tokio::sync::Semaphore::new(STREAM_CREDITS));
     {
         let mut requests = state.requests.lock().await;
-        if requests.len() >= 128 || requests.contains_key(&request.id) {
+        if requests.len() >= MAX_ACTIVE_REQUESTS || requests.contains_key(&request.id) {
             return Err("Too many active requests".into());
         }
         requests.insert(
@@ -376,8 +395,8 @@ pub async fn http_request(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::{AsyncBufReadExt, BufReader};
-    use tokio::net::{TcpListener, TcpStream};
+
+    const UPLOAD_ID: &str = "c4bea3cb-06bc-4e78-b4ec-608ece103b2a";
 
     #[test]
     fn data_frames_prefix_the_binary_payload() {
@@ -386,8 +405,6 @@ mod tests {
         };
         assert_eq!(bytes, [0, 0, 128, 255]);
     }
-
-    const UPLOAD_ID: &str = "c4bea3cb-06bc-4e78-b4ec-608ece103b2a";
 
     #[test]
     fn control_frames_contain_only_their_tag() {
@@ -403,10 +420,9 @@ mod tests {
     fn upload_chunk_accepts_raw_bytes() {
         let header = HeaderValue::from_static(UPLOAD_ID);
         let body = tauri::ipc::InvokeBody::Raw(vec![0, 128, 255]);
-        assert_eq!(
-            parse_upload_chunk(Some(&header), &body).unwrap(),
-            (UPLOAD_ID, &[0, 128, 255][..])
-        );
+        let (id, bytes) = parse_upload_chunk(Some(&header), &body).unwrap();
+        assert_eq!(id, UPLOAD_ID);
+        assert_eq!(bytes.as_ref(), &[0, 128, 255][..]);
     }
 
     #[test]
@@ -423,13 +439,51 @@ mod tests {
     }
 
     #[test]
-    fn upload_chunk_rejects_json() {
+    fn upload_chunk_accepts_postmessage_fallback_json_byte_array() {
         let header = HeaderValue::from_static(UPLOAD_ID);
         let body = tauri::ipc::InvokeBody::Json(serde_json::json!([0, 128, 255]));
+        let (id, bytes) = parse_upload_chunk(Some(&header), &body).unwrap();
+        assert_eq!(id, UPLOAD_ID);
+        assert_eq!(bytes.as_ref(), &[0, 128, 255][..]);
+
+        let oversized = tauri::ipc::InvokeBody::Json(serde_json::Value::Array(vec![
+            serde_json::Value::from(0);
+            UPLOAD_CHUNK_BYTES + 1
+        ]));
         assert_eq!(
-            parse_upload_chunk(Some(&header), &body).unwrap_err(),
-            "Binary upload chunk is required"
+            parse_upload_chunk(Some(&header), &oversized).unwrap_err(),
+            "Upload chunk is too large"
         );
+    }
+
+    #[test]
+    fn upload_chunk_rejects_invalid_json() {
+        let header = HeaderValue::from_static(UPLOAD_ID);
+        for body in [
+            tauri::ipc::InvokeBody::Json(serde_json::json!({ "bytes": [0, 1] })),
+            tauri::ipc::InvokeBody::Json(serde_json::json!([256])),
+            tauri::ipc::InvokeBody::Json(serde_json::json!([-1])),
+            tauri::ipc::InvokeBody::Json(serde_json::json!(["0"])),
+        ] {
+            assert_eq!(
+                parse_upload_chunk(Some(&header), &body).unwrap_err(),
+                "Binary upload chunk is required"
+            );
+        }
+    }
+
+    #[test]
+    fn upload_chunk_accepts_empty_and_max_sized_raw_bytes() {
+        let header = HeaderValue::from_static(UPLOAD_ID);
+        let empty = tauri::ipc::InvokeBody::Raw(Vec::new());
+        let (id, bytes) = parse_upload_chunk(Some(&header), &empty).unwrap();
+        assert_eq!(id, UPLOAD_ID);
+        assert!(bytes.is_empty());
+        let max = vec![0x5a; UPLOAD_CHUNK_BYTES];
+        let body = tauri::ipc::InvokeBody::Raw(max.clone());
+        let (id, bytes) = parse_upload_chunk(Some(&header), &body).unwrap();
+        assert_eq!(id, UPLOAD_ID);
+        assert_eq!(bytes.as_ref(), max.as_slice());
     }
 
     #[test]
@@ -442,8 +496,12 @@ mod tests {
         );
     }
 
-    async fn read_request_headers(socket: TcpStream, method: &str) -> TcpStream {
-        let mut socket = BufReader::new(socket);
+    async fn read_request_headers(
+        socket: tokio::net::TcpStream,
+        method: &str,
+    ) -> tokio::net::TcpStream {
+        use tokio::io::AsyncBufReadExt;
+        let mut socket = tokio::io::BufReader::new(socket);
         let mut line = String::new();
         socket.read_line(&mut line).await.unwrap();
         assert_eq!(line.split_whitespace().next(), Some(method));
@@ -464,12 +522,10 @@ mod tests {
             ("POST", false, false),
             ("GET", true, false),
         ] {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let endpoint = format!("http://{}", listener.local_addr().unwrap());
             let server = tokio::spawn(async move {
                 let (first, _) = listener.accept().await.unwrap();
-                // Wait until the first send is on the wire, then close
-                // without sending any HTTP response bytes.
                 drop(read_request_headers(first, method).await);
                 let Ok(second) =
                     tokio::time::timeout(Duration::from_secs(2), listener.accept()).await

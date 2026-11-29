@@ -6,20 +6,31 @@
 
 > 每次功能、架构或上游同步变动均按日期时间倒序置顶记录，方便快速掌握对 **macOS 桌面端（Tauri）**、**前端 UI**、**本地原生 Rust 后端（`wx`）** 等各层的影响范围与构建要求。
 
-### 2026-11-28 11:51 — 提交上游 PR `#746`/`#747`/`#748` 并回补独立审查加固与回归测试
+### 2026-11-29 09:12 — 同步上游 `v3.3.0`（`65431954`）：合入 4 项上游 PR 维护者加固版及守护进程诊断/安装/媒体修复
 
 #### 架构分层影响范围
 
 | 架构层 | 影响程度 | 平台相关性 | 核心变化概要 |
 | --- | --- | --- | --- |
-| **原生 Rust 音频层（`wechat-audio`）** | **低** | 跨平台桌面/CLI | 回补上游 PR `#746` 审查改进：`PlaybackHandle::clear()` 镜像 `close()` 立即清空队列并递增代际，再释放旧重采样器（不覆盖新代际），新增并发 `clear`/`close` 单测 |
-| **前端 UI 层（`packages/client-ui/`）** | **低** | 跨平台（Web + 桌面 WebView） | 回补上游 PR `#747`/`#748` 审查加固：IndexedDB `v1 → v2` 多标签页升级 `open.onblocked` 改为 3 秒有界超时等待避免永久降级，补齐坏 Blob 双表清理与多标签页测试；0 字节异常二进制 IPC 帧立即中断流并取消原生请求 |
-| **macOS 桌面外壳（`packages/desktop/src-tauri/`）** | **低** | 桌面端（macOS/Linux/Windows） | 回补上游 PR `#748` 审查加固：在 `send_request` 中将 `refresh_local` 纳入 `tokio::select!` 取消分支避免挂起；抽出 `parse_upload_chunk` 并新增 4 项上传分片校验单测 |
+| **原生 Rust 后端 — 通话/音频/媒体/存储/CLI（`wechat-calls`、`wechat-audio`、`wechat-core`、`wechat-store`、`wechat-api`、`wx`）** | **中** | 跨平台守护进程与 CLI | 合并上游 `v3.3.0`（`65431954`），全面对齐版本号至 `3.3.0`（含 `wechat-wcdb-sync`）；采纳上游合入并加固的 `#745`（`AppSession` 15 分钟单调+墙钟双 TTL、20s 预连接生命周期、本地拦截不误清缓存）与 `#746`；接入 `#769`（`wx daemon doctor` 与账号存储统计路由）、`#765`（`wx daemon install/uninstall/restart`）、`#760`（3 字节 SQLite `-shm` 兼容）、`#775`/`#777`（CDN 转码原图 `_h.dat` 回写与 WXGF 解码内存限额放宽）；重生成 `interfaces/http/{routes.txt,openapi.json}` |
+| **前端 UI 与桌面外壳（`packages/client-ui/`、`packages/desktop/src-tauri/`）** | **中** | 跨平台（Web + 桌面端） | 采纳上游合入并加固的 `#747`（媒体缓存 LRU 元数据分离）与 `#748`（128 KiB 分片 / 8 并发信用 / 64 最大请求 / `postMessage` 字节数组降级兼容），并在 `desktop.ts` 与 `transport.rs` 无损保留本地回环媒体预览、截图设置及无体读断连重试 |
+| **npm CLI / 多语言 / 扩展库（`packages/cli/`、`locales/`、`extensions.sqlite`）** | **低** | 跨平台 | 接入 `#757`/`#758`/`#762`/`#764`/`#766`（原生二进制校验缓存、全局 PATH 修复、shell 补全、首次运行引导）；`ACCOUNT_SCHEMA_VERSION` 保持 `15`，所有解耦模块实现零冲突合并 |
 
 #### 各层具体改动与影响拆解
 
-- **上游 PR 汇总**：已向上游 `thisnick/agent-wechat` 独立提交 `#746`（音频回放锁拆分）、`#747`（媒体缓存 LRU 元数据分离）、`#748`（桌面端二进制 IPC 帧传输），与稍早的 `#745` 共 4 个互不冲突的 PR。
-- **本地 `alpha/dev` 回补验证**：通过 `wechat-audio`（10/10）、`agent-wechat-desktop` `transport::tests`（9/9）、`@agent-wechat/client-ui` `typecheck` 与全量单测。
+- **合并冲突处理（共 14 个文件，全部无损收敛）**
+  - 已合入上游的 4 个 PR 相关文件与 CLI 单测（11 个文件）直接采纳 `origin/main` 维护者加固版，同时大幅收窄本地与上游差异。
+  - `packages/client-ui/src/desktop.ts` 与 `packages/desktop/src-tauri/src/transport.rs` 保留上游 `#748` 完整二进制 IPC 加固基线并无损叠加本地预览/截图与 `send_request` 断连重试。
+  - `interfaces/http/{routes.txt,openapi.json}` 已通过 `pnpm interfaces http` 重新生成。
+- **验证结果**
+  - `pnpm interfaces ui storage --check`、`pnpm i18n check`、`pnpm typecheck`、`pnpm build`、`@agent-wechat/client-ui`、`@agent-wechat/agent-wechat`（484 passed）、`@agent-wechat/cli`（45/45）、`agent-wechat-desktop`（75/75）、`wechat-audio` / `wechat-calls` / `wechat-store` / `wechat-api` / `wx-native` 与 `wechat-core::calls` 全部通过。
+
+<details>
+<summary><strong>2026-11-28 11:51 — 提交上游 PR <code>#746</code>/<code>#747</code>/<code>#748</code> 并回补独立审查加固与回归测试（<code>72f1daf8</code>）</strong></summary>
+
+- **音频/前端/桌面外壳（`wechat-audio`、`packages/client-ui/`、`packages/desktop/src-tauri/`）**：向上游提交 `#746`、`#747`、`#748`（与 `#745` 共 4 个 PR，现已全部合入 `v3.3.0`），并回补了 `PlaybackHandle::clear()` 立即静音、`open.onblocked` 3 秒超时等待、0 字节帧中断与 `refresh_local` 取消监听。
+
+</details>
 
 <details>
 <summary><strong>2026-11-28 10:59 — 通话延迟优化提交上游 PR <code>#745</code> 并回补冷拨号 <code>AppAuth</code> 取消保护与回归测试（<code>35fbbc19</code>）</strong></summary>
