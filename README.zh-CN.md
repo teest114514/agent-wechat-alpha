@@ -6,24 +6,25 @@
 
 > 每次功能、架构或上游同步变动均按日期时间倒序置顶记录，方便快速掌握对 **macOS 桌面端（Tauri）**、**前端 UI**、**本地原生 Rust 后端（`wx`）** 等各层的影响范围与构建要求。
 
-### 2026-11-29 09:12 — 同步上游 `v3.3.0`（`65431954`）：合入 4 项上游 PR 维护者加固版及守护进程诊断/安装/媒体修复
+### 2026-11-29 09:37 — 清理 `wechat-store/src/call_actions.rs` 已废弃死代码并归零对齐 `v3.3.0`
 
 #### 架构分层影响范围
 
 | 架构层 | 影响程度 | 平台相关性 | 核心变化概要 |
 | --- | --- | --- | --- |
-| **原生 Rust 后端 — 通话/音频/媒体/存储/CLI（`wechat-calls`、`wechat-audio`、`wechat-core`、`wechat-store`、`wechat-api`、`wx`）** | **中** | 跨平台守护进程与 CLI | 合并上游 `v3.3.0`（`65431954`），全面对齐版本号至 `3.3.0`（含 `wechat-wcdb-sync`）；采纳上游合入并加固的 `#745`（`AppSession` 15 分钟单调+墙钟双 TTL、20s 预连接生命周期、本地拦截不误清缓存）与 `#746`；接入 `#769`（`wx daemon doctor` 与账号存储统计路由）、`#765`（`wx daemon install/uninstall/restart`）、`#760`（3 字节 SQLite `-shm` 兼容）、`#775`/`#777`（CDN 转码原图 `_h.dat` 回写与 WXGF 解码内存限额放宽）；重生成 `interfaces/http/{routes.txt,openapi.json}` |
-| **前端 UI 与桌面外壳（`packages/client-ui/`、`packages/desktop/src-tauri/`）** | **中** | 跨平台（Web + 桌面端） | 采纳上游合入并加固的 `#747`（媒体缓存 LRU 元数据分离）与 `#748`（128 KiB 分片 / 8 并发信用 / 64 最大请求 / `postMessage` 字节数组降级兼容），并在 `desktop.ts` 与 `transport.rs` 无损保留本地回环媒体预览、截图设置及无体读断连重试 |
-| **npm CLI / 多语言 / 扩展库（`packages/cli/`、`locales/`、`extensions.sqlite`）** | **低** | 跨平台 | 接入 `#757`/`#758`/`#762`/`#764`/`#766`（原生二进制校验缓存、全局 PATH 修复、shell 补全、首次运行引导）；`ACCOUNT_SCHEMA_VERSION` 保持 `15`，所有解耦模块实现零冲突合并 |
+| **原生 Rust 存储层（`wechat-store`）** | **低** | 跨平台守护进程 | 移除上游 `#745` 最终版已取消使用的 `Store::finish_unconfirmed_app_auth` 及其单测，使 `call_actions.rs` 与上游 `origin/main`（`v3.3.0`）实现 0 行差异 |
+| **前端 UI / 桌面外壳 / CLI / 容器部署** | **无** | — | 均未改动 |
 
 #### 各层具体改动与影响拆解
 
-- **合并冲突处理（共 14 个文件，全部无损收敛）**
-  - 已合入上游的 4 个 PR 相关文件与 CLI 单测（11 个文件）直接采纳 `origin/main` 维护者加固版，同时大幅收窄本地与上游差异。
-  - `packages/client-ui/src/desktop.ts` 与 `packages/desktop/src-tauri/src/transport.rs` 保留上游 `#748` 完整二进制 IPC 加固基线并无损叠加本地预览/截图与 `send_request` 断连重试。
-  - `interfaces/http/{routes.txt,openapi.json}` 已通过 `pnpm interfaces http` 重新生成。
-- **验证结果**
-  - `pnpm interfaces ui storage --check`、`pnpm i18n check`、`pnpm typecheck`、`pnpm build`、`@agent-wechat/client-ui`、`@agent-wechat/agent-wechat`（484 passed）、`@agent-wechat/cli`（45/45）、`agent-wechat-desktop`（75/75）、`wechat-audio` / `wechat-calls` / `wechat-store` / `wechat-api` / `wx-native` 与 `wechat-core::calls` 全部通过。
+- **存储层清理（`packages/native-client-rust/crates/wechat-store/src/call_actions.rs`）**：回退至 `origin/main` 精确版本，通过 `wechat-store call_actions::` 单测与 `wechat-core --tests` 编译验证。
+
+<details>
+<summary><strong>2026-11-29 09:12 — 同步上游 <code>v3.3.0</code>（<code>65431954</code>）：合入 4 项上游 PR 维护者加固版及守护进程诊断/安装/媒体修复（<code>34aea5be</code>）</strong></summary>
+
+- **全栈同步**：合并上游 `v3.3.0`（含已合入并加固的 `#745`–`#748`、`#769` `wx daemon doctor`、`#765` `wx daemon install`、`#760` 3 字节 `-shm`、`#775`/`#777` 媒体修复及 CLI 增强），重生成 `interfaces/http/*`，并更新本机 `/Applications/AgentWechat.app` 至 `3.3.0`。
+
+</details>
 
 <details>
 <summary><strong>2026-11-28 11:51 — 提交上游 PR <code>#746</code>/<code>#747</code>/<code>#748</code> 并回补独立审查加固与回归测试（<code>72f1daf8</code>）</strong></summary>
