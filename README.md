@@ -6,6 +6,12 @@ English | [简体中文](README.zh-CN.md)
 
 > 每次功能、架构或上游同步变动均按日期时间倒序置顶记录，方便快速掌握对 **macOS 桌面端（Tauri）**、**前端 UI**、**本地原生 Rust 后端（`wx`）** 等各层的影响范围与构建要求。
 
+### 2026-11-30 10:18 — 同步方案 A（macOS 事件驱动回退通知）及上游 PR #808/#810/#811 审查加固
+
+- **macOS 桌面端（`packages/desktop/src-tauri`）**：落地事件驱动 `macos_fallback_notifications`（`objc2` `NSUserNotificationCenterDelegate` + 主线程投递 + 有界 64 条目标缓存 + 仅主 bundle 生效的 `bundleIdentifier` 回退钩子），移除 `mac-notification-sys` 阻塞等待线程与 500ms `NSTimer` 轮询，同时保留未打包 `tauri dev` 点击通知跳转会话/来电。
+- **前端 UI（`packages/client-ui`）**：强化 `MediaOutbox` 已落库回执收敛逻辑，增加跨会话/跨账号 `threadId`/`accountId` 隔离、多消息部分确认保留及 `check()`/`watch()` 并发陈旧状态护栏，新增 19 组回归单测。
+- **原生通话解码（`wechat-calls` / `wechat-core`）**：为 FFmpeg HEVC/H.264 2 线程解码显式添加 `-thread_type slice`，避免 `FF_THREAD_FRAME` 引入帧级延迟，并修正背景恢复间隔边界单测。
+
 ### 2026-11-30 — 同步上游 `v3.4.1`（`7a9290f9`）
 
 - **全仓库**：采用 7 项已上游化的 PR，移除 13 处重复或过时的本地差异。

@@ -1663,7 +1663,7 @@ mod tests {
                 &mut state,
                 false,
                 true,
-                resume_t + Duration::from_millis(500)
+                resume_t + RESUMED_BACKGROUND_IREQ_INTERVAL - Duration::from_millis(1)
             ),
             RxRecoveryDecision::Pass
         );

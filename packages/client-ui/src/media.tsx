@@ -64,8 +64,9 @@ export function PendingAttachments({
   const outbox = connection.mediaOutbox(account);
   const pending = useSyncExternalStore(outbox.subscribe, outbox.snapshot);
   useEffect(() => {
-    if (messages.length > 0) outbox.reconcileMessages(messages);
-  }, [outbox, messages]);
+    // A receipt can become accepted after the matching history is displayed.
+    outbox.reconcileMessages(messages);
+  }, [outbox, messages, pending]);
   return (
     <>
       {pending
