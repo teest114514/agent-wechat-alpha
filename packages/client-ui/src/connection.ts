@@ -193,13 +193,6 @@ export async function connect(
   globalThis.document?.addEventListener("visibilitychange", resume);
   const logins = new Map<string, SavedLogin>();
   const media = new Map<string, MediaOutbox>();
-  const mediaCleanups = new Map<string, () => void>();
-  const closeMedia = (account: string) => {
-    mediaCleanups.get(account)?.();
-    mediaCleanups.delete(account);
-    media.get(account)?.close();
-    media.delete(account);
-  };
   const attachmentDrafts = new AttachmentDrafts();
   const avatars = new AvatarCache(
     client,
@@ -229,7 +222,8 @@ export async function connect(
     attachmentDrafts.clear(account);
     incomingMedia.clear(account);
     avatars.clear(account);
-    closeMedia(account);
+    media.get(account)?.close();
+    media.delete(account);
     callControllers.get(account)?.close();
     callControllers.delete(account);
     for (const [key, recall] of recalls)
@@ -316,10 +310,10 @@ export async function connect(
       stopCache();
       globalThis.removeEventListener?.("focus", resume);
       globalThis.document?.removeEventListener("visibilitychange", resume);
-      for (const account of media.keys()) closeMedia(account);
       session.close();
       attachmentDrafts.clear();
       void persistent.close();
+      for (const queue of media.values()) queue.close();
       avatars.close();
       stopMedia();
       stopSettings();
@@ -446,7 +440,7 @@ export async function connect(
       let outbox = media.get(account);
       if (!outbox) {
         const key = `agentwechat-media:${status.serverId}:${account}`;
-        const queue = new MediaOutbox(
+        outbox = new MediaOutbox(
           client,
           account,
           {
@@ -474,36 +468,9 @@ export async function connect(
               }
             },
           },
-          {
-            onMessageCommitted: (messageId) => {
-              void session.refreshMessage(account, messageId).catch(() => {});
-            },
-          },
+          (messageId) => session.loadSent(account, messageId),
         );
-        outbox = queue;
-        media.set(account, queue);
-        const reconcileMessages = () => {
-          const snapshot = session.snapshot();
-          if (snapshot.account === account) {
-            queue.reconcileMessages(snapshot.messages);
-          }
-        };
-        reconcileMessages();
-        const stopMessages = session.subscribe(reconcileMessages);
-        const stopEvents = session.onEvent((event, eventAccount) => {
-          if (
-            eventAccount === account &&
-            (event.kind === "message.committed" ||
-              event.kind === "message.updated") &&
-            typeof event.data.messageId === "string"
-          ) {
-            queue.markMessageCommitted(event.data.messageId);
-          }
-        });
-        mediaCleanups.set(account, () => {
-          stopMessages();
-          stopEvents();
-        });
+        media.set(account, outbox);
       }
       return outbox;
     },

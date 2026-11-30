@@ -2,8 +2,6 @@
 use crate::notifications::{CallActionTarget, Target};
 use anyhow::Result;
 
-#[cfg(target_os = "macos")]
-use crate::macos_fallback_notifications::{self, FallbackClick};
 #[cfg(windows)]
 use tauri_plugin_notification::NotificationExt;
 
@@ -159,12 +157,13 @@ fn show_group(
     Ok(())
 }
 
-/// Shows the alert and opens `target` when it is clicked.
+/// Shows the alert; in the bundled app, clicking it opens `target`.
 ///
 /// The bundled app posts through the UserNotifications framework: alerts are grouped
 /// by chat, a click works even after the app restarted, and a quotable message offers
 /// an inline Reply (see `macos_notifications`). Without a bundle, such as under
-/// `tauri dev`, it uses the legacy macOS notification center's delegate.
+/// `tauri dev`, it falls back to `mac-notification-sys`; those alerts do not open
+/// the chat when clicked.
 #[cfg(target_os = "macos")]
 pub async fn show(
     app: &tauri::AppHandle,
@@ -200,7 +199,7 @@ pub async fn show(
         });
         return Ok(());
     }
-    show_fallback(app, title, subtitle, body, target, sound)
+    show_fallback(app, title, subtitle, body, sound)
 }
 
 /// Shows an incoming-call alert using the bundled ringtone and Answer/Decline actions.
@@ -230,36 +229,65 @@ pub async fn show_call(
             request_id: Some(request_id.to_owned()),
         });
     }
-    macos_fallback_notifications::post(
-        app,
-        title,
-        None,
-        body,
-        sound.then_some(RING_SOUND_NAME),
-        Some(FallbackClick::Call(target)),
-    )?;
+    let _ = mac_notification_sys::set_application(if tauri::is_dev() {
+        "com.apple.Terminal"
+    } else {
+        &app.config().identifier
+    });
+    let (title, body) = (title.to_owned(), body.to_owned());
+    std::thread::Builder::new()
+        .name("call-notification".into())
+        .spawn(move || {
+            let mut notification = mac_notification_sys::Notification::new();
+            // Not waiting for a click: waiting would hold this thread and a timer
+            // until the alert is gone. The thread ends once delivery is confirmed.
+            notification.title(&title).message(&body).asynchronous(true);
+            if sound {
+                notification.sound(RING_SOUND_NAME);
+            }
+            let _ = notification.send();
+        })?;
     Ok(ActiveCallAlert { request_id: None })
 }
 
-/// Shows the alert outside a bundle and opens `target` on a click, including one
-/// later in Notification Center.
+/// Shows the alert outside a bundle. Clicking it does not open the chat.
+///
+/// The alert is shown and forgotten (`asynchronous`). Waiting for a click would keep
+/// a thread and a half-second timer alive for every alert nobody clicks.
 #[cfg(target_os = "macos")]
 fn show_fallback(
     app: &tauri::AppHandle,
     title: &str,
     subtitle: Option<&str>,
     body: &str,
-    target: Option<Target>,
     sound: bool,
 ) -> Result<()> {
-    macos_fallback_notifications::post(
-        app,
-        title,
-        subtitle,
-        body,
-        sound.then_some(SOUND_NAME),
-        target.map(FallbackClick::Message),
-    )
+    // The first call sets the identity for the life of the process.
+    let _ = mac_notification_sys::set_application(if tauri::is_dev() {
+        "com.apple.Terminal"
+    } else {
+        &app.config().identifier
+    });
+    let (title, subtitle, body) = (
+        title.to_owned(),
+        subtitle.map(str::to_owned),
+        body.to_owned(),
+    );
+    std::thread::Builder::new()
+        .name("notification".into())
+        .spawn(move || {
+            let mut notification = mac_notification_sys::Notification::new();
+            notification
+                .title(&title)
+                .maybe_subtitle(subtitle.as_deref())
+                .message(&body)
+                .asynchronous(true);
+            if sound {
+                notification.sound(SOUND_NAME);
+            }
+            let _ = notification.send();
+        })?;
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]

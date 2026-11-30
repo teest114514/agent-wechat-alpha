@@ -6,6 +6,11 @@
 
 > 每次功能、架构或上游同步变动均按日期时间倒序置顶记录，方便快速掌握对 **macOS 桌面端（Tauri）**、**前端 UI**、**本地原生 Rust 后端（`wx`）** 等各层的影响范围与构建要求。
 
+### 2026-11-30 20:42 — 同步上游 `v3.5.0`（`c718867d`）
+
+- **全仓库与已上游化 PR 归零**：吸收上游 `v3.5.0`（含已合入的 `#808`、`#809`、`#811` 以及替代 `#810` 的 `#822`），将 `calls/native/media.rs`、`video_codec.rs`、`account_operations.rs`、`notification_sound.rs`、`media-outbox.ts` 归零对齐上游，并移除本地 `macos_fallback_notifications.rs`。
+- **前端发送体验与通话稳定性**：合入上游 `#823`（发送中的文字与附件直接按最终气泡形态渲染并在加载历史期间保持可见）、视频通话开局上报 P2S、挂断期间忽略残留 PCM，以及空 WAL 已 checkpoint 时的存储启动修复。
+
 ### 2026-11-30 10:18 — 同步方案 A（macOS 事件驱动回退通知）及上游 PR #808/#810/#811 审查加固
 
 - **macOS 桌面端（`packages/desktop/src-tauri`）**：落地事件驱动 `macos_fallback_notifications`（`objc2` `NSUserNotificationCenterDelegate` + 主线程投递 + 有界 64 条目标缓存 + 仅主 bundle 生效的 `bundleIdentifier` 回退钩子），移除 `mac-notification-sys` 阻塞等待线程与 500ms `NSTimer` 轮询，同时保留未打包 `tauri dev` 点击通知跳转会话/来电。

@@ -255,7 +255,7 @@ export function WeChatPreparation({ account, cancel, proceed }: {
         ) : busy ? (
           <button type="button" className="quiet-button" onClick={() => {
             void desktopInvoke("desktop_cancel_wechat_capture", { captureId: job.current }).catch(() => {});
-          }}>{t("main.cancel")}</button>
+          }}>{t("automation.cancel")}</button>
         ) : (
           <button type="button" className="continue-button" disabled={!consent || locked}
             onClick={() => void capture()}>{t("wechatCapture.start")}</button>
