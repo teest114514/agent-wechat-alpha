@@ -5,6 +5,7 @@ mod business_contacts;
 pub mod call_types;
 
 pub mod calls;
+mod contact_cards;
 mod format;
 mod forwarded;
 mod links;
@@ -12,6 +13,11 @@ pub use links::{LinkCard, ShareSendRequest};
 mod locations;
 pub use locations::{LocationCard, LocationCoordinateSystem};
 mod media;
+mod message_summary;
+pub use message_summary::{
+    CallMedia, CallOutcome, ChannelsLiveStatus, ContactCardKind, MessageSummary, RedPacketScene,
+    RedPacketStatus, SplitBillInvolvement, TransferStatus,
+};
 mod mention_send;
 pub use mention_send::{TextMentionPosition, TextMentions};
 pub mod media_types;
@@ -31,6 +37,7 @@ mod quotes;
 mod read_view;
 pub use read_view::ReadTimings;
 mod long_link;
+mod readonly_summaries;
 mod sticker_control;
 mod sticker_handle;
 mod sticker_metadata_cache;
@@ -39,9 +46,9 @@ mod sticker_types;
 mod stickers;
 pub use quote_send::QuoteSendReference;
 pub use sticker_types::*;
+mod chatlog_features;
 mod recall_evidence;
 mod recalls;
-mod chatlog_features;
 pub use chatlog_features::{
     decode_sticker_bytes, StickerFetchRequest, WcdbRemoteCdnCandidate, WcdbRemoteMediaRequest,
     WcdbRemoteMediaResult,
@@ -121,7 +128,10 @@ impl Core {
         if indexes.len() >= 64 && !indexes.contains_key(account) {
             indexes.pop_first();
         }
-        indexes.insert(account.to_owned(), (generation.to_owned(), Arc::clone(&index)));
+        indexes.insert(
+            account.to_owned(),
+            (generation.to_owned(), Arc::clone(&index)),
+        );
         Ok(Some(index))
     }
 }

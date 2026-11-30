@@ -402,8 +402,9 @@ impl ProfileReader {
             let connection = self.snapshot.open(&db.relative_path)?;
             for table in schema.tables.iter().filter(|t| message_table(&t.name)) {
                 let quoted = quote_identifier(&table.name);
-                let mut stmt = connection
-                    .prepare(&format!("SELECT server_id FROM {quoted} WHERE server_id > 0"))?;
+                let mut stmt = connection.prepare(&format!(
+                    "SELECT server_id FROM {quoted} WHERE server_id > 0"
+                ))?;
                 let ids = index.entry(table.name.to_ascii_lowercase()).or_default();
                 for id in stmt.query_map([], |row| row.get::<_, i64>(0))? {
                     ids.insert(id?);

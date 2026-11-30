@@ -49,7 +49,9 @@ impl Core {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                     {
-                        let _ = self.store.put_runtime(account, "own-nickname", nick.as_bytes());
+                        let _ = self
+                            .store
+                            .put_runtime(account, "own-nickname", nick.as_bytes());
                         return Some(nick.to_owned());
                     }
                 }
@@ -73,10 +75,16 @@ impl Core {
         }
         let core = self.clone();
         tokio::spawn(async move {
-            if core.profile_nickname(&account, Some(&own_username)).is_some() {
+            if core
+                .profile_nickname(&account, Some(&own_username))
+                .is_some()
+            {
                 return;
             }
-            if let Ok(result) = core.lookup_contacts(&account, vec![own_username.clone()]).await {
+            if let Ok(result) = core
+                .lookup_contacts(&account, vec![own_username.clone()])
+                .await
+            {
                 let nick = result["items"]
                     .as_array()
                     .and_then(|items| items.first())
@@ -84,7 +92,9 @@ impl Core {
                     .map(str::trim)
                     .filter(|name| !name.is_empty() && *name != own_username.as_str());
                 if let Some(nick) = nick {
-                    let _ = core.store.put_runtime(&account, "own-nickname", nick.as_bytes());
+                    let _ = core
+                        .store
+                        .put_runtime(&account, "own-nickname", nick.as_bytes());
                     let _ = core.store.append_event(
                         &account,
                         "account.updated",

@@ -723,11 +723,9 @@ pub fn import_from_chatlog_config_at(
     };
 
     let account_dir = normalize_chatlog_account_dir(&chosen.data_dir);
-    let keys_path = if let Some(existing) = find_keys_file_for_chatlog_account(
-        &account_dir,
-        &chosen.work_dir,
-        config_dir,
-    ) {
+    let keys_path = if let Some(existing) =
+        find_keys_file_for_chatlog_account(&account_dir, &chosen.work_dir, config_dir)
+    {
         existing
     } else if is_valid_hex_key(&chosen.data_key) {
         let key_hex = Zeroizing::new(chosen.data_key.trim().to_lowercase());
@@ -794,12 +792,12 @@ fn collect_dbs_matching_single_key(
 
 /// Persist verified per-database keys atomically with owner-only `0600` permissions.
 pub fn save_all_keys_json(path: &Path, keys: &BTreeMap<String, Zeroizing<String>>) -> Result<()> {
-    let parent = path.parent().context("keys file needs a parent directory")?;
+    let parent = path
+        .parent()
+        .context("keys file needs a parent directory")?;
     wechat_platform::private_dir(parent)?;
-    let plain_map: BTreeMap<&str, &str> = keys
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
+    let plain_map: BTreeMap<&str, &str> =
+        keys.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
     let payload = Zeroizing::new(serde_json::to_vec_pretty(&plain_map)?);
     let mut tmp = wechat_platform::private_tempfile_in(parent, ".wcdb-keys-")?;
     use std::io::Write;
@@ -1040,13 +1038,18 @@ pub fn extract_keys_via_frida_macos(
         if let Some(rest) = line.strip_prefix("WCDB_KEY:") {
             if let Some((salt_hex, key_hex)) = rest.split_once(':') {
                 if salt_hex.len() == 32 && key_hex.len() == 64 {
-                    salt_to_key.insert(salt_hex.to_lowercase(), Zeroizing::new(key_hex.to_lowercase()));
+                    salt_to_key.insert(
+                        salt_hex.to_lowercase(),
+                        Zeroizing::new(key_hex.to_lowercase()),
+                    );
                 }
             }
         }
     }
     if salt_to_key.is_empty() {
-        bail!("no WCDB keys captured from Frida session; ensure WeChat logged in within the timeout");
+        bail!(
+            "no WCDB keys captured from Frida session; ensure WeChat logged in within the timeout"
+        );
     }
 
     let db_storage = data_dir.join("db_storage");
@@ -1270,7 +1273,14 @@ mod tests {
         for own in [Some("wxid_c"), None, Some(" ")] {
             let discovery = discover_local_chatlog_config_at_for(&cfg, own);
             assert!(!discovery.found);
-            assert_eq!(discovery.state, if own == Some("wxid_c") { ChatlogDiscoveryState::NoMatch } else { ChatlogDiscoveryState::AccountUnknown });
+            assert_eq!(
+                discovery.state,
+                if own == Some("wxid_c") {
+                    ChatlogDiscoveryState::NoMatch
+                } else {
+                    ChatlogDiscoveryState::AccountUnknown
+                }
+            );
             assert!(discovery.accounts.is_empty());
             assert!(discovery.last_account.is_none());
             assert_eq!(

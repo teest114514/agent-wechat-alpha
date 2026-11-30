@@ -7,7 +7,15 @@
 //! mini-program, finder/channel, transfer, and red envelope) into clean human-readable text.
 
 #[derive(
-    Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize, ts_rs::TS, schemars::JsonSchema,
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    Default,
+    serde::Serialize,
+    serde::Deserialize,
+    ts_rs::TS,
+    schemars::JsonSchema,
 )]
 #[serde(rename_all = "camelCase")]
 pub struct StickerMeta {
@@ -44,7 +52,15 @@ pub struct StickerMeta {
 }
 
 #[derive(
-    Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize, ts_rs::TS, schemars::JsonSchema,
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    Default,
+    serde::Serialize,
+    serde::Deserialize,
+    ts_rs::TS,
+    schemars::JsonSchema,
 )]
 #[serde(rename_all = "camelCase")]
 pub struct ForwardRecordItem {
@@ -85,7 +101,15 @@ pub struct ForwardRecordItem {
 }
 
 #[derive(
-    Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize, ts_rs::TS, schemars::JsonSchema,
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    Default,
+    serde::Serialize,
+    serde::Deserialize,
+    ts_rs::TS,
+    schemars::JsonSchema,
 )]
 #[serde(rename_all = "camelCase")]
 pub struct ForwardRecord {
@@ -99,7 +123,15 @@ pub struct ForwardRecord {
 
 /// One candidate WeChat CDN download tuple `(file_id, aes_key, file_type)`.
 #[derive(
-    Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize, ts_rs::TS, schemars::JsonSchema,
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    Default,
+    serde::Serialize,
+    serde::Deserialize,
+    ts_rs::TS,
+    schemars::JsonSchema,
 )]
 #[serde(rename_all = "camelCase")]
 pub struct NativeCdnCandidate {
@@ -115,7 +147,15 @@ pub struct NativeCdnCandidate {
 /// Stored in `wcdb_sync.sqlite` so the backend can fall back to `wechat-protocol` download when
 /// a historical media file is not cached locally on disk.
 #[derive(
-    Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize, ts_rs::TS, schemars::JsonSchema,
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    Default,
+    serde::Serialize,
+    serde::Deserialize,
+    ts_rs::TS,
+    schemars::JsonSchema,
 )]
 #[serde(rename_all = "camelCase")]
 pub struct NativeRemoteMedia {
@@ -151,7 +191,15 @@ pub struct NativeRemoteMedia {
 }
 
 #[derive(
-    Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize, ts_rs::TS, schemars::JsonSchema,
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    Default,
+    serde::Serialize,
+    serde::Deserialize,
+    ts_rs::TS,
+    schemars::JsonSchema,
 )]
 #[serde(rename_all = "camelCase")]
 pub struct NativeMediaInfo {
@@ -309,18 +357,22 @@ pub fn parse_native_message(
             };
             let tp_auth_key = non_empty_attr(trimmed, "img", "tpauthkey");
             let mut candidates: Vec<NativeCdnCandidate> = Vec::new();
-            let mut push_cand = |url: Option<String>, key: Option<String>, ft: u32, sz: Option<u64>| {
-                if let (Some(file_id), Some(aes)) = (url, key) {
-                    if !candidates.iter().any(|c| c.file_id == file_id && c.file_type == ft) {
-                        candidates.push(NativeCdnCandidate {
-                            file_id,
-                            aes_key: aes,
-                            file_type: ft,
-                            expected_bytes: sz,
-                        });
+            let mut push_cand =
+                |url: Option<String>, key: Option<String>, ft: u32, sz: Option<u64>| {
+                    if let (Some(file_id), Some(aes)) = (url, key) {
+                        if !candidates
+                            .iter()
+                            .any(|c| c.file_id == file_id && c.file_type == ft)
+                        {
+                            candidates.push(NativeCdnCandidate {
+                                file_id,
+                                aes_key: aes,
+                                file_type: ft,
+                                expected_bytes: sz,
+                            });
+                        }
                     }
-                }
-            };
+                };
             push_cand(cdn_mid.clone(), aes_key.clone(), 2, mid_size);
             push_cand(cdn_big.clone(), aes_key.clone(), 1, hd_size);
             push_cand(cdn_hd.clone(), aes_key.clone(), 1, hd_size);
@@ -337,7 +389,10 @@ pub fn parse_native_message(
                     tp_url,
                     tp_auth_key,
                     file_type: primary.as_ref().map(|c| c.file_type).or(Some(2)),
-                    expected_bytes: primary.as_ref().and_then(|c| c.expected_bytes).or(file_size),
+                    expected_bytes: primary
+                        .as_ref()
+                        .and_then(|c| c.expected_bytes)
+                        .or(file_size),
                     voice_format: None,
                     candidates,
                 })
@@ -495,7 +550,8 @@ pub fn parse_native_message(
         }
         // 47: Animated emoji / sticker (`<msg><emoji ... /></msg>`)
         47 => {
-            let raw_cdn = extract_attr(trimmed, "emoji", "cdnurl").filter(|u| is_safe_sticker_url(u));
+            let raw_cdn =
+                extract_attr(trimmed, "emoji", "cdnurl").filter(|u| is_safe_sticker_url(u));
             let extern_url =
                 extract_attr(trimmed, "emoji", "externurl").filter(|u| is_safe_sticker_url(u));
             let encrypt_url =
@@ -807,7 +863,11 @@ fn parse_appmsg(
                 .or_else(|| extract_tag_text(wcpay, "sendertitle").filter(|s| !s.is_empty()))
                 .or_else(|| (!title.is_empty()).then_some(title.clone()))
                 .unwrap_or_default();
-            let label = if sub_type == 2003 { "红包封面" } else { "红包" };
+            let label = if sub_type == 2003 {
+                "红包封面"
+            } else {
+                "红包"
+            };
             if env_title.is_empty() {
                 format!("[{label}]")
             } else {
@@ -1012,7 +1072,11 @@ fn parse_recordinfo_items(recordinfo_inner: &str, depth: usize) -> Vec<ForwardRe
                     "2" => Some(2u32),
                     "3" => Some(15u32),
                     "4" => Some(4u32),
-                    "8" => Some(if file_size.unwrap_or(0) > 25 * 1024 * 1024 { 7 } else { 5 }),
+                    "8" => Some(if file_size.unwrap_or(0) > 25 * 1024 * 1024 {
+                        7
+                    } else {
+                        5
+                    }),
                     _ => None,
                 };
                 let mut candidates = Vec::new();
@@ -1440,7 +1504,9 @@ pub fn unescape_xml(s: &str) -> String {
                         "quot" => Some('"'),
                         "apos" => Some('\''),
                         _ if entity.starts_with("#x") || entity.starts_with("#X") => {
-                            u32::from_str_radix(&entity[2..], 16).ok().and_then(char::from_u32)
+                            u32::from_str_radix(&entity[2..], 16)
+                                .ok()
+                                .and_then(char::from_u32)
                         }
                         _ if entity.starts_with('#') => {
                             entity[1..].parse::<u32>().ok().and_then(char::from_u32)
@@ -1514,7 +1580,8 @@ mod tests {
         let v = parse_native_message(34, None, Some(voice_xml), None, false);
         assert_eq!(v.body, "[语音 6\"]");
 
-        let loc_xml = r#"<msg><location x="28.0" y="116.0" poiname="人民广场" label="市中心" /></msg>"#;
+        let loc_xml =
+            r#"<msg><location x="28.0" y="116.0" poiname="人民广场" label="市中心" /></msg>"#;
         let l = parse_native_message(48, None, Some(loc_xml), None, false);
         assert_eq!(l.body, "[位置] 人民广场 · 市中心");
 

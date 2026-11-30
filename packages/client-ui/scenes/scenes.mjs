@@ -1,17 +1,31 @@
 // The scenes the visual review captures: a name, the simulator data it needs, the
 // route it opens and what to wait for. Plain data and functions with no browser
-// dependency, so scripts/scene-listing.mjs can list them without Playwright.
+// dependency, so scenes/check.mjs can validate them without Playwright.
 //
 // A scene opens `route` (a name from routeTable) with the parameters `target`
 // returns, once `setup` has seeded the simulator. `ready` waits for the screen to be
 // complete using roles and text; `actions` reaches states no address expresses.
-// Screenshots are named `<scene>@<viewport>`, which is how Argos matches them to the
-// baseline, so renaming a scene or a viewport shows up as removed plus added. Each
-// scene is also captured in every translation as `<scene>@<viewport>@<language>`
-// (see capture.spec.mjs); `ready` and `actions` stay in English.
+// Screenshots are named `<scene>@<viewport>`, which is how the visual review matches
+// them to main's, so renaming a scene or a viewport shows up as removed plus added. Each
+// scene is also captured in every translation at desktop size (its first viewport if it
+// has no desktop one) as `<scene>@<viewport>@<language>` (see capture.spec.mjs);
+// `ready` and `actions` stay in English.
+//
+// `coveredBy: "<scene>"` marks a scene that takes no screenshot because the named
+// scene's screenshot already shows its screen: the same layout and components,
+// differing at most in values its own checks assert (a switch state, a name, one more
+// item in a list). It still runs its setup, actions and checks. Use it for a scene that
+// exists to check behavior, such as a retry or a sync, never for one whose point is how
+// a state looks.
 import { createAlphaScenes } from "./alpha-scenes.mjs";
 import { ACCOUNT, SPARE } from "./accounts.mjs";
-import { desktopBridge, LEFTOVER_HUB_SETTINGS } from "./desktop.mjs";
+import {
+  CRASHED_HUB_SETTINGS,
+  LEFTOVER_HUB_SETTINGS,
+  OFFICIAL_CONFLICT_HUB_SETTINGS,
+  STOPPED_HUB_SETTINGS,
+  desktopBridge,
+} from "./desktop.mjs";
 import { readFile } from "node:fs/promises";
 
 /** Desktop, phone and compact phone sizes for visual review. */
@@ -364,6 +378,8 @@ export const scenes = [
     route: "chat",
     description: "A group conversation where each message names its sender, ending in a photo.",
     viewports: ["desktop"],
+    // chat-list opens the newest conversation, this group, beside the list.
+    coveredBy: "chat-list",
     setup: standardWorld,
     target: (world) => ({ account: ACCOUNT.id, thread: world.group }),
     ready: async ({ page, expect }) => {
@@ -416,6 +432,9 @@ export const scenes = [
     ready: async ({ page, expect }) => {
       await expect(row(page, "Mei Chen")).toBeVisible();
       await expect(row(page, "Neighborhood group")).toHaveCount(0);
+      // Mei Chen's conversation opens beside the list and is marked read. Wait for
+      // that before the group arrives, or the screenshot can catch its unread count.
+      await expect(row(page, "Mei Chen").locator(".count")).toHaveCount(0);
     },
     actions: async ({ page, expect, world }) => {
       await page.route(/\/threads(?:\?.*)?$/, async (route) => {
@@ -946,6 +965,7 @@ export const scenes = [
     name: "contact-privacy-cached", route: "contacts",
     description: "Contact details reopen with prefetched canonical privacy and no per-contact lookup.",
     viewports: ["desktop", "compact"], setup: standardWorld, target: () => ({ account: ACCOUNT.id }),
+    coveredBy: "contact-details",
     prepare: async ({ page }) => {
       await prepareContactScenes({ page });
       await page.route(/\/v1\/accounts\/[^/]+\/contacts\?/, async route => {
@@ -979,6 +999,8 @@ export const scenes = [
     name, route: "contacts",
     description: ({ "contact-details": "A saved contact card reached from the contact list by its keyboard-accessible Details action.", "contact-details-search": "Saved-contact search offers separate Message and Details actions; Details opens the shared card.", "contact-privacy-unavailable": "A contact card omits privacy controls when the hub has no settings.", "contact-privacy-refresh": "Refreshing a contact updates the displayed name and privacy together.", "contact-privacy-retry": "An uncertain privacy save locks edits and retries only the same inspected intent.", "contact-privacy-syncing": "One accepted PATCH waits through pending canonical GETs before showing saved settings, without another mutation." })[name],
     viewports: name === "contact-privacy-retry" ? ["desktop"] : ["desktop", "compact"],
+    // The same contact card as these scenes, with only switch states or a focus ring changed.
+    coveredBy: { "contact-details-search": "contact-details", "contact-privacy-refresh": "contact-details", "contact-privacy-retry": "contact-privacy-saved", "contact-privacy-syncing": "contact-privacy-saved" }[name],
     setup: standardWorld, target: () => ({ account: ACCOUNT.id }),
     prepare: async ({ page }) => {
       await prepareContactScenes({ page });
@@ -1427,6 +1449,72 @@ export const scenes = [
       await expect(page.getByRole("button", { name: "Stop leftover hub" })).toBeVisible();
     },
   },
+  {
+    name: "desktop-troubleshoot-crashed",
+    route: "servers",
+    description: "Desktop settings Troubleshoot section after this device's hub exited unexpectedly.",
+    viewports: ["desktop", "narrow"],
+    setup: async () => ({}),
+    prepare: ({ page }) =>
+      desktopBridge(page, {
+        bootstrapError: CRASHED_HUB_SETTINGS.localHubError,
+        settings: CRASHED_HUB_SETTINGS,
+      }),
+    target: () => ({}),
+    ready: async ({ page, expect }) => {
+      await expect(page.getByRole("heading", { name: "Welcome to AgentWechat" })).toBeVisible();
+    },
+    actions: async ({ page, expect }) => {
+      await page.getByRole("button", { name: "Desktop settings" }).click();
+      await expect(page.getByRole("region", { name: "Troubleshoot" })).toBeVisible();
+      await expect(page.getByRole("button", { name: "Restart hub" })).toBeVisible();
+      await expect(page.getByRole("link", { name: "Report issue" })).toBeVisible();
+    },
+  },
+  {
+    name: "desktop-troubleshoot-official-conflict",
+    route: "servers",
+    description: "Desktop settings Troubleshoot section when official WeChat is open on this device.",
+    viewports: ["desktop", "narrow"],
+    setup: async () => ({}),
+    prepare: ({ page }) =>
+      desktopBridge(page, {
+        bootstrapError: OFFICIAL_CONFLICT_HUB_SETTINGS.localHubError,
+        settings: OFFICIAL_CONFLICT_HUB_SETTINGS,
+      }),
+    target: () => ({}),
+    ready: async ({ page, expect }) => {
+      await expect(page.getByRole("heading", { name: "Welcome to AgentWechat" })).toBeVisible();
+    },
+    actions: async ({ page, expect }) => {
+      await page.getByRole("button", { name: "Desktop settings" }).click();
+      await expect(page.getByRole("region", { name: "Troubleshoot" })).toBeVisible();
+      await expect(page.getByText("Official WeChat is open on this device").first()).toBeVisible();
+      await expect(page.getByRole("button", { name: "Start hub" })).toBeVisible();
+    },
+  },
+  {
+    name: "desktop-troubleshoot-stopped",
+    route: "servers",
+    description: "Desktop settings Troubleshoot section after the user stopped this device's hub.",
+    viewports: ["desktop", "narrow"],
+    setup: async () => ({}),
+    prepare: ({ page }) =>
+      desktopBridge(page, {
+        bootstrapError: null,
+        settings: STOPPED_HUB_SETTINGS,
+      }),
+    target: () => ({}),
+    ready: async ({ page, expect }) => {
+      await expect(page.getByRole("heading", { name: "Welcome to AgentWechat" })).toBeVisible();
+    },
+    actions: async ({ page, expect }) => {
+      await page.getByRole("button", { name: "Desktop settings" }).click();
+      await expect(page.getByRole("region", { name: "Troubleshoot" })).toBeVisible();
+      await expect(page.getByText("This device’s hub is stopped")).toBeVisible();
+      await expect(page.getByRole("button", { name: "Start hub" })).toBeVisible();
+    },
+  },
 ];
 
 // Synthetic media responses exercise the real picker, dialogs and composer.
@@ -1554,6 +1642,8 @@ for (const mode of ['picker', 'edit', 'dragging', 'packs', 'pack-detail', 'impor
     route: 'chat',
     description: { loading: 'Added pack contents show loading until the response arrives, with empty state only after an empty response.', 'lazy-loading': 'Missing Saved originals and pack thumbnails load on visibility, including after scrolling.', picker: 'Composer-anchored Saved picker with labeled added-pack tabs.', edit: 'Saved edit mode stays inside the composer tray with removal, visible drag feedback, Escape cancellation and keyboard placement.', dragging: 'Holding a Saved sticker shows its existing image under the pointer, dims the source and marks its drop position without staging a send.', packs: 'Official pack browser shows added and available packs in one dialog.', 'pack-detail': 'Official pack detail has complete contents, captions, membership and a copyable ID.', import: 'Add to Saved shows each prepared file with its size, bytes and length, a size slider with a phone-size mark, a note when an image is shrunk to 1024 px, and smoothness, start and length for video, with one primary Add action.', 'import-adjust': 'Moving a slider prepares again after a pause, returns to an earlier setting without preparing it again, keeps Add off until the row matches its controls, and explains a result too large to send.','import-saved': 'A completed asynchronous import closes the dialog and selects Saved without reopening the picker or resubmitting the item.', 'import-retry': 'A partial import keeps its per-file results open; retry submits only the remaining item before returning to Saved.' }[mode],
     viewports: ['desktop', 'narrow', 'compact'],
+    // These imports end on the Saved picker with one more sticker in it.
+    coveredBy: { 'import-saved': 'stickers-picker', 'import-retry': 'stickers-picker' }[mode],
     preservePointer: mode === 'dragging',
     setup: standardWorld,
     target: world => ({ account: ACCOUNT.id, thread: world.mei }),
@@ -1595,7 +1685,51 @@ for (const mode of ['picker', 'edit', 'dragging', 'packs', 'pack-detail', 'impor
         expect(await page.locator('.sticker-cell img').count()).toBeLessThan(25);
         await page.locator('.sticker-cell').nth(24).scrollIntoViewIfNeeded();
         await expect(page.locator('.sticker-cell').nth(24).locator('img')).toBeVisible();
+        // Verify React preview-error wiring on Good vibes: failing thumbnails fire
+        // StickerImage's onPreviewError, rerun StickerTileImage's effect, and share one pack download.
+        let vibesArchiveReady = false;
+        const vibesPreviewAttempts = [], vibesFallbackDownloads = [];
+        const vibesGif = await readFile(new URL(stickerGif, import.meta.url));
+        const vibesAsset = id => ({ id: `sticker-vibes-${id}`, accountId: ACCOUNT.id, messageId: null, kind: 'sticker', variant: 'original', actualVariant: 'original', state: 'available', contentType: 'image/gif', byteLength: vibesGif.length, sha256: 'a'.repeat(64), filename: `${id}.gif`, retryable: false, contentUrl: `/v1/accounts/${ACCOUNT.id}/media/sticker-vibes-${id}/content`, officialWriteback: 'complete' });
+        const vibesIds = Array.from({ length: 12 }, (_, index) => String(index + 1).padStart(32, '0'));
+        const vibesItem = (id, index) => ({ id, packId: 'pack.vibes', ordinal: index + 1, caption: null, captions: [], original: vibesArchiveReady ? vibesAsset(id) : null, thumbnail: { ...vibesAsset(id), id: `sticker_preview_vibes_${id}`, state: 'pending' } });
+        const vibesListRoute = route => route.fulfill({ json: { packId: 'pack.vibes', items: vibesIds.map(vibesItem) } });
+        const vibesItemRoute = route => {
+          const id = new URL(route.request().url()).pathname.split('/').pop();
+          return route.fulfill({ json: vibesItem(id, Math.max(0, vibesIds.indexOf(id))) });
+        };
+        const vibesDownloadRoute = route => {
+          const input = route.request().postDataJSON();
+          if (input.assetId?.startsWith('sticker_preview_vibes_')) {
+            vibesPreviewAttempts.push(input.assetId);
+            const odd = Number(input.assetId.slice(-1)) % 2 === 1;
+            return route.fulfill({ status: 202, json: odd ? { id: 'scene-preview-fail', state: 'failed', reason: 'media_not_cached' } : { id: 'scene-preview-pending', state: 'available' } });
+          }
+          if (input.packId === 'pack.vibes') {
+            vibesFallbackDownloads.push(input);
+            vibesArchiveReady = true;
+            return route.fulfill({ status: 202, json: { id: 'scene-pack-fallback', state: 'available' } });
+          }
+          return route.fallback();
+        };
+        const vibesMediaRoute = route => route.fulfill({ json: { ...vibesAsset('preview'), id: new URL(route.request().url()).pathname.split('/').pop(), state: 'pending' } });
+        await page.route(/\/sticker-packs\/pack\.vibes\/stickers(?:\?.*)?$/, vibesListRoute);
+        await page.route(/\/sticker-packs\/pack\.vibes\/stickers\/[^/?]+(?:\?.*)?$/, vibesItemRoute);
+        await page.route(/\/sticker-downloads$/, vibesDownloadRoute);
+        await page.route(/\/media\/sticker_preview_vibes_[^/]+$/, vibesMediaRoute);
+        await page.getByRole('tab', { name: 'Good vibes' }).click();
+        await expect(page.locator('.sticker-cell img').first()).toBeVisible();
+        await expect.poll(() => page.locator('.sticker-cell img').count()).toBeGreaterThan(3);
+        expect(vibesPreviewAttempts.length).toBeGreaterThan(3);
+        expect(vibesFallbackDownloads).toEqual([{ packId: 'pack.vibes' }]);
+        // Switch tabs before unrouting so remaining Good vibes tiles unmount cleanly
+        // and reset .sticker-tabs scrollLeft so narrow/compact captures stay unchanged.
         await page.getByRole('tab',{name:'Cozy cats'}).click();
+        await page.locator('.sticker-tabs').evaluate(el => { el.scrollLeft = 0; });
+        await page.unroute(/\/sticker-packs\/pack\.vibes\/stickers(?:\?.*)?$/, vibesListRoute);
+        await page.unroute(/\/sticker-packs\/pack\.vibes\/stickers\/[^/?]+(?:\?.*)?$/, vibesItemRoute);
+        await page.unroute(/\/sticker-downloads$/, vibesDownloadRoute);
+        await page.unroute(/\/media\/sticker_preview_vibes_[^/]+$/, vibesMediaRoute);
         await page.locator('.sticker-grid').evaluate(el=>el.scrollTop=0);
         await expect(page.locator('.sticker-cell img').first()).toBeVisible();
         expect(await page.locator('.sticker-cell img').count()).toBeLessThan(48);
@@ -1770,7 +1904,7 @@ const CALL_SCENE_CAPABILITIES = {
 };
 const CALL_SCENE_AUDIO_FORMAT = { sampleRate: 16000, channels: 1, frameMs: 20 };
 
-function encodeWxcmJpeg(trackId, generation, jpegBytes, rotationFlag = 0) {
+export function encodeWxcmJpeg(trackId, generation, jpegBytes, rotationFlag = 0) {
   const buf = Buffer.alloc(36 + jpegBytes.length);
   buf.write("WXCM", 0, "ascii");
   buf[4] = 3; // protocol version
@@ -1785,7 +1919,8 @@ function encodeWxcmJpeg(trackId, generation, jpegBytes, rotationFlag = 0) {
   return buf;
 }
 
-async function prepareCallScene(page, options = {}) {
+export async function prepareCallScene(page, options = {}) {
+  let controlWs = null;
   const {
     availability = { busy: false, ownedByThisClient: false },
     currentOffer = null,
@@ -1892,6 +2027,7 @@ async function prepareCallScene(page, options = {}) {
   });
 
   await page.routeWebSocket(/\/v1\/accounts\/[^/]+\/calls\/socket(?:\?.*)?$/, (ws) => {
+    controlWs = ws;
     ws.onMessage((raw) => {
       const msg = JSON.parse(String(raw));
       if (msg.type === "call.hello") {
@@ -2037,6 +2173,12 @@ async function prepareCallScene(page, options = {}) {
       }
     });
   });
+
+  return {
+    sendCallState(call) {
+      controlWs?.send(JSON.stringify({ type: "call.state", call }));
+    },
+  };
 }
 
 async function expectConsistentHeaderActionGaps(page, expect) {
@@ -2107,6 +2249,44 @@ scenes.push(
       const strip = page.getByRole("region", { name: "Active voice call" });
       await expect(strip).toBeVisible();
       await expect(strip.getByText("00:00")).toBeVisible();
+    },
+  },
+  {
+    name: "call-video-ringing",
+    route: "chat",
+    description: "An outgoing direct video call while ringing showing full-stage mirrored self-view behind the peer status card, preview-only notice, and enabled camera toggle.",
+    viewports: ["desktop", "narrow"],
+    setup: standardWorld,
+    target: (world) => ({ account: ACCOUNT.id, thread: world.mei }),
+    prepare: async ({ page }) => {
+      await prepareCallScene(page, {
+        onDial: () => ({
+          callId: "video-ringing-scene-1",
+          revision: 2,
+          kind: "direct",
+          callType: "video",
+          direction: "outgoing",
+          state: "ringing",
+          ownedByThisClient: true,
+          controls: [],
+        }),
+      });
+    },
+    ready: async ({ page, expect }) => {
+      await expect(page.getByRole("button", { name: "Video call", exact: true })).toBeEnabled();
+    },
+    actions: async ({ page, expect }) => {
+      await page.getByRole("button", { name: "Video call", exact: true }).click();
+      await expect(page.getByRole("dialog", { name: "Video call with Mei Chen" })).toBeVisible();
+      await page.getByRole("button", { name: "Start video call" }).click();
+      const dialog = page.getByRole("dialog", { name: "Call with Mei Chen" });
+      await expect(dialog).toBeVisible();
+      await expect(dialog.locator(".call-direct-stage.is-ringing-self-view")).toBeVisible();
+      await expect(dialog.getByText("Preview only · not sent until connected")).toBeVisible();
+      await expect(dialog.getByRole("button", { name: "Camera on" })).toBeEnabled();
+      await expect
+        .poll(() => dialog.locator("video.call-local-video").evaluate((v) => v.readyState))
+        .toBeGreaterThanOrEqual(2);
     },
   },
   {
@@ -2327,6 +2507,196 @@ scenes.push(
     actions: async ({ page, expect }) => {
       await page.getByRole("button", { name: "Needs work" }).click();
       await expect(page.getByRole("link", { name: "Open GitHub Issue" })).toBeVisible();
+    },
+  },
+  {
+    name: "message-summaries",
+    route: "chat",
+    description: "Typed read-only message summary cards (payments, contact cards, call records, Mini Program, note, Channels Live, notices) with localized thread and quote previews.",
+    viewports: ["desktop", "narrow"],
+    setup: standardWorld,
+    target: (world) => ({ account: ACCOUNT.id, thread: world.mei }),
+    prepare: async ({ page, world }) => {
+      const summaryMessages = [
+        {
+          id: "scene-sum-transfer-accepted",
+          type: 49,
+          appMessageType: 2000,
+          direction: "outgoing",
+          senderId: "sim_self",
+          body: "[Transfer]\n¥0.01 · Accepted",
+          summary: { kind: "transfer", status: "accepted", amountText: "¥0.01", isGroup: false },
+        },
+        {
+          id: "scene-sum-splitbill",
+          type: 49,
+          appMessageType: 2001,
+          direction: "incoming",
+          senderId: world.mei,
+          body: "[Split Bill]\nTeam dinner",
+          summary: { kind: "split_bill", title: "Team dinner", involvement: "payer" },
+        },
+        {
+          id: "scene-sum-card-oa",
+          type: 42,
+          direction: "incoming",
+          senderId: world.mei,
+          body: "[Shared contact]\nWeChat Team",
+          summary: { kind: "contact_card", cardKind: "official_account", nickname: "WeChat Team", username: "gh_example", verified: true, certInfo: "Official support updates" },
+        },
+        {
+          id: "scene-sum-call-voice",
+          type: 50,
+          direction: "incoming",
+          senderId: world.mei,
+          body: "[Voice call]\nCall canceled by other user",
+          summary: { kind: "call", media: "voice", outcome: "canceled_by_peer" },
+        },
+        {
+          id: "scene-sum-note",
+          type: 49,
+          appMessageType: 24,
+          direction: "incoming",
+          senderId: world.mei,
+          body: "[Note]\nWeekend packing list",
+          summary: { kind: "note", title: "Weekend packing list", excerpt: "Passport, charger, rain jacket" },
+        },
+        {
+          id: "scene-sum-live",
+          type: 49,
+          appMessageType: 63,
+          direction: "incoming",
+          senderId: world.mei,
+          body: "[Channels Live]\nStudio Live\nEvening acoustic session",
+          summary: { kind: "channels_live", hostName: "Studio Live", title: "Evening acoustic session" },
+        },
+        {
+          id: "scene-sum-transfer-pending",
+          type: 49,
+          appMessageType: 2000,
+          direction: "incoming",
+          senderId: world.mei,
+          body: "[Transfer]\n¥0.01 · Pending\nLunch split",
+          summary: { kind: "transfer", status: "pending", amountText: "¥0.01", memo: "Lunch split", isGroup: false },
+        },
+        {
+          id: "scene-sum-redpacket",
+          type: 49,
+          appMessageType: 2001,
+          direction: "incoming",
+          senderId: world.mei,
+          body: "[Red Packet]\nBest wishes!",
+          summary: { kind: "red_packet", scene: "ordinary", status: "unknown", greeting: "Best wishes!" },
+        },
+        {
+          id: "scene-sum-card-wecom",
+          type: 66,
+          direction: "incoming",
+          senderId: world.mei,
+          body: "[Shared contact]\nChen Wei",
+          summary: { kind: "contact_card", cardKind: "wecom", nickname: "Chen Wei", username: "chenwei@openim", organization: "Acme Corp" },
+        },
+        {
+          id: "scene-sum-call-video",
+          type: 50,
+          direction: "outgoing",
+          senderId: "sim_self",
+          body: "[Video call]\nDuration 02:14",
+          summary: { kind: "call", media: "video", outcome: "connected", durationSeconds: 134 },
+        },
+        {
+          id: "scene-sum-miniprogram",
+          type: 49,
+          appMessageType: 33,
+          direction: "incoming",
+          senderId: world.mei,
+          body: "[Mini Program]\nCoffee Express\nGroup order: Iced Oat Latte",
+          summary: { kind: "mini_program", appName: "Coffee Express", title: "Group order: Iced Oat Latte", description: "Tap on your phone to join", isProfileCard: false },
+        },
+        {
+          id: "scene-sum-quote",
+          type: 49,
+          appMessageType: 57,
+          direction: "outgoing",
+          senderId: "sim_self",
+          body: "Got the transfer, thanks!",
+          quote: {
+            serverId: "990100",
+            type: 49,
+            appMessageType: 2000,
+            state: "embedded",
+            senderId: world.mei,
+            direction: "incoming",
+            embeddedText: "[Transfer]\n¥0.01 · Pending",
+            embeddedSummary: { kind: "transfer", status: "pending", amountText: "¥0.01", memo: "Lunch split", isGroup: false },
+            embeddedImage: false,
+          },
+        },
+      ];
+      const patchThread = (thread, idx) =>
+        thread.id === world.mei
+          ? {
+              ...thread,
+              lastMessage: {
+                ...thread.lastMessage,
+                type: 49,
+                direction: "incoming",
+                text: "[Transfer] ¥0.01 · Pending",
+                summary: { kind: "transfer", status: "pending", amountText: "¥0.01", memo: "Lunch split", isGroup: false },
+              },
+            }
+          : idx === 1 && thread.lastMessage
+          ? {
+              ...thread,
+              lastMessage: {
+                ...thread.lastMessage,
+                type: 50,
+                direction: "incoming",
+                text: "Video call",
+                summary: { kind: "call", media: "video", outcome: "connected", durationSeconds: 134 },
+              },
+            }
+          : thread;
+      await page.route(/\/threads(?:\?.*)?$/, async (route) => {
+        const response = await route.fetch();
+        const body = await response.json();
+        const items = (body.items ?? []).map((thread, idx) => patchThread(thread, idx));
+        await route.fulfill({ response, json: { ...body, items } });
+      });
+      await page.route(/\/threads\/[^/]+(?:\?.*)?$/, async (route) => {
+        const response = await route.fetch();
+        if (!response.ok()) return route.fulfill({ response });
+        const body = await response.json();
+        await route.fulfill({ response, json: body?.id ? patchThread(body, -1) : body });
+      });
+      await page.route(/\/threads\/[^/]+\/messages(?:\?.*)?$/, async (route) => {
+        const response = await route.fetch();
+        const body = await response.json();
+        const template = body.items?.[0];
+        if (!template) return route.fulfill({ response, json: body });
+        const baseMs = Date.parse("2023-11-14T10:00:00.000Z");
+        const items = summaryMessages
+          .map((item, idx) => ({
+            ...template,
+            ...item,
+            createdAt: new Date(baseMs + idx * 60_000).toISOString(),
+            serverId: String(990200 + idx),
+            quote: item.quote ?? null,
+            link: null,
+            location: undefined,
+            recall: undefined,
+            media: [],
+          }))
+          .reverse();
+        await route.fulfill({ response, json: { ...body, items } });
+      });
+    },
+    ready: async ({ page, expect }) => {
+      await expect(page.getByText("Got the transfer, thanks!")).toBeVisible();
+      await expect(page.locator(".summary-transfer")).toHaveCount(3);
+      await expect(page.locator(".summary-redpacket")).toHaveCount(1);
+      await expect(page.locator(".summary-contact-card")).toHaveCount(2);
+      await expect(page.locator(".summary-call")).toHaveCount(2);
     },
   },
 );

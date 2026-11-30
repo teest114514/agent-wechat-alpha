@@ -7,12 +7,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{bail, Context, Result};
 use tauri::State;
 use tokio::sync::OnceCell;
-use zeroize::Zeroizing;
 
-use crate::{credentials, hub, i18n, performance, preview_http, screenshot, Active, Desktop};
+use crate::{i18n, performance, preview_http, screenshot, Desktop, Inner, STOP_NONE};
 
 pub(crate) struct AlphaDesktop {
     pub performance: performance::PerformanceRuntime,
@@ -60,47 +58,6 @@ impl AlphaDesktop {
 impl Default for AlphaDesktop {
     fn default() -> Self {
         Self::new(Instant::now())
-    }
-}
-
-impl Desktop {
-    pub(crate) async fn ensure_local_hub_running(&self) -> Result<Arc<Active>> {
-        let mut inner = self.inner.lock().await;
-        let active = inner
-            .active
-            .clone()
-            .filter(|active| active.connection.local)
-            .context("This device's hub is no longer selected")?;
-        if self.quit.load(Ordering::Acquire) != 0 {
-            bail!("The desktop app is shutting down");
-        }
-        if let Some(owned) = inner.hub.as_mut() {
-            if owned.child.try_wait()?.is_none() {
-                return Ok(active);
-            }
-            inner.hub = None;
-            self.hub_pid.store(0, Ordering::Release);
-        }
-        let key = credentials::read(&inner.config.installation_id, &active.connection.id)?
-            .context("The local hub access key is missing; restore it before starting this hub")?;
-        self.start_local(&mut inner, Zeroizing::new(key.to_string()))
-            .await?;
-        let owned = inner.hub.as_ref().context("Missing owned local hub")?;
-        let mut connection = owned.connection.clone();
-        connection.server_id = Some(
-            owned.identity["serverId"]
-                .as_str()
-                .context("Missing hub identity")?
-                .into(),
-        );
-        let active = Arc::new(Active {
-            http: hub::http(&connection)?,
-            connection,
-            key,
-        });
-        self.alpha.revoke_media_previews();
-        inner.active = Some(active.clone());
-        Ok(active)
     }
 }
 
@@ -210,14 +167,15 @@ async fn open_media_preview(
     {
         return None;
     }
-    let active = state
-        .inner
-        .lock()
-        .await
-        .active
-        .as_ref()
-        .filter(|a| a.connection.id == connection_id && a.connection.local)
-        .cloned()?;
+    let (active, generation) = {
+        let inner = state.inner.lock().await;
+        let active = inner
+            .active
+            .as_ref()
+            .filter(|a| a.connection.id == connection_id && a.connection.local)
+            .cloned()?;
+        (active, preview_hub_generation(&inner)?)
+    };
     let target = preview_http::Target {
         client: active.http.clone(),
         key: active.key.clone(),
@@ -249,11 +207,13 @@ async fn open_media_preview(
         .await
         .ok()?;
     let inner = state.inner.lock().await;
-    if !inner
-        .active
-        .as_ref()
-        .is_some_and(|now| Arc::ptr_eq(now, &active))
-        || state.quit.load(std::sync::atomic::Ordering::Acquire) != 0
+    // The hub or selected connection may have changed while the probe was in flight.
+    if preview_hub_generation(&inner) != Some(generation)
+        || !inner
+            .active
+            .as_ref()
+            .is_some_and(|now| Arc::ptr_eq(now, &active))
+        || state.quit.load(Ordering::Acquire) != 0
     {
         return None;
     }
@@ -262,6 +222,14 @@ async fn open_media_preview(
         ticket: ticket.to_string(),
         url,
     })
+}
+
+fn preview_hub_generation(inner: &Inner) -> Option<u64> {
+    inner
+        .hub
+        .as_ref()
+        .filter(|hub| *hub.stop_intent.borrow() == STOP_NONE)
+        .map(|hub| hub.generation)
 }
 
 #[tauri::command]

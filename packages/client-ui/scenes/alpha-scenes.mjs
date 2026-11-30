@@ -570,7 +570,12 @@ export const createAlphaScenes = ({ standardWorld, FIXED_TIME }) => [
     viewports: ["desktop", "narrow"],
     setup: async () => ({}),
     prepare: ({ page }) => desktopBridge(page, {
-      settings: { ...LEFTOVER_HUB_SETTINGS, localHubError: null, leftoverHub: false },
+      settings: {
+        ...LEFTOVER_HUB_SETTINGS,
+        localHubError: null,
+        leftoverHub: false,
+        localHubStatus: { state: "running", reason: null, leftover: false, portInUseByOther: false },
+      },
       performance: DESKTOP_PERFORMANCE,
     }),
     target: () => ({}),

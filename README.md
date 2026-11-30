@@ -6,6 +6,12 @@ English | [简体中文](README.zh-CN.md)
 
 > 每次功能、架构或上游同步变动均按日期时间倒序置顶记录，方便快速掌握对 **macOS 桌面端（Tauri）**、**前端 UI**、**本地原生 Rust 后端（`wx`）** 等各层的影响范围与构建要求。
 
+### 2026-11-30 — 同步上游 `v3.4.1`（`7a9290f9`）
+
+- **全仓库**：采用 7 项已上游化的 PR，移除 13 处重复或过时的本地差异。
+- **桌面端与 UI**：合入结构化 `MessageSummary` 卡片和振铃自览；拆分视频采集与编码，VideoToolbox 不可用时回退到软件编码；新增本地 Hub 退出检测与「设置 → 故障排查」控制。
+- **原生后端与媒体**：合入 `mmbiz` 表情 CDN 兼容修复及失败下载续试；保留 Alpha 的 WCDB、截图、性能监控与本地预览扩展。
+
 ### 2026-11-29 09:37 — 清理 `wechat-store/src/call_actions.rs` 已废弃死代码并归零对齐 `v3.3.0`
 
 #### 架构分层影响范围
@@ -334,6 +340,12 @@ for the protocol, profiles, and calls, published on crates.io. `wechat-protocol`
 can be built without OpenSSL and for WebAssembly (`wasm32`).
 
 Upgrading an older installation? Follow the [migration guide](https://thisnick.github.io/agent-wechat/setup/migrate/) and retain your profiles and backups.
+
+## Related projects
+
+- [LiteTalk (小而美)](https://github.com/teest114514/LiteTalk) is an independent
+  SwiftUI client for iPhone built on Agent WeChat and `agent-wechat-alpha`.
+  It connects directly to WeChat without an always-on desktop service or Hub.
 
 ## Explore and contribute
 

@@ -1100,9 +1100,8 @@ impl WcdbSyncStore {
         before_ts: Option<i64>,
         limit: usize,
     ) -> Result<Vec<NativeWcdbMessage>> {
-        let (items, _) = self.native_messages_for_thread_page(
-            thread_id, after_ts, before_ts, None, limit,
-        )?;
+        let (items, _) =
+            self.native_messages_for_thread_page(thread_id, after_ts, before_ts, None, limit)?;
         Ok(items)
     }
 
@@ -1283,7 +1282,11 @@ pub fn diff_server_id_indexes(
 ) -> (i64, i64, i64) {
     let matched = agent
         .iter()
-        .filter_map(|(table, ids)| mirror.get(table).map(|other| ids.intersection(other).count()))
+        .filter_map(|(table, ids)| {
+            mirror
+                .get(table)
+                .map(|other| ids.intersection(other).count())
+        })
         .sum::<usize>() as i64;
     let native_total = mirror.values().map(|ids| ids.len() as i64).sum::<i64>();
     let agent_total = agent.values().map(|ids| ids.len() as i64).sum::<i64>();

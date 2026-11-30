@@ -412,10 +412,21 @@ fn fields(message: &AddMessage, body: &[u8], sort: i64) -> Result<(RawFields, St
             .and_then(crate::quotes::contact_card_text)
             .unwrap_or_default(),
         49 => title.unwrap_or_default(),
-        50 => std::str::from_utf8(body)
-            .ok()
-            .and_then(crate::profile::voip_call_text)
-            .unwrap_or_else(|| "[语音/视频通话]".to_owned()),
+        50 => {
+            let summary = std::str::from_utf8(body).ok().and_then(|text| {
+                crate::message_summary::parse_call_message_summary(
+                    message.message_type.into(),
+                    text,
+                )
+            });
+            match summary {
+                Some(crate::MessageSummary::Call {
+                    display_text: Some(text),
+                    ..
+                }) => format!("[语音/视频通话] {text}"),
+                _ => "[语音/视频通话]".to_owned(),
+            }
+        }
         _ => String::new(),
     };
     Ok((fields, summary))
@@ -1441,7 +1452,9 @@ impl Core {
     /// micro-videos 62, and system notices 11000). Raw bytes were sealed under
     /// `sync-control:{receipt}` when originally skipped.
     pub(crate) fn replay_skipped_supported_messages(&self, account: &str) -> Result<usize> {
-        let skipped = self.store.runtime_prefix(account, "skipped-control:", 500)?;
+        let skipped = self
+            .store
+            .runtime_prefix(account, "skipped-control:", 500)?;
         let mut replayed = 0usize;
         for (key, raw_label) in skipped {
             let Some(receipt) = key.strip_prefix("skipped-control:") else {
@@ -1733,6 +1746,22 @@ mod tests {
             fields.get("download_status"),
             Some(&SqlValue::Integer("0".into()))
         );
+    }
+    #[test]
+    fn projected_call_preview_uses_typed_display_text_with_a_plain_fallback() {
+        let mut message = example();
+        message.message_type = 50;
+        message.content =
+            b"member:\n<voipmsg><VoIPBubbleMsg><msg>Call ended</msg></VoIPBubbleMsg></voipmsg>"
+                .to_vec();
+        let (_, body) = envelope(&message).unwrap();
+        let (_, summary) = fields(&message, body, 100000).unwrap();
+        assert_eq!(summary, "[语音/视频通话] Call ended");
+
+        message.content = b"member:\n<unknown/>".to_vec();
+        let (_, body) = envelope(&message).unwrap();
+        let (_, summary) = fields(&message, body, 100000).unwrap();
+        assert_eq!(summary, "[语音/视频通话]");
     }
     #[test]
     fn malformed_group_or_app_metadata_and_unmapped_sequence_fail() {

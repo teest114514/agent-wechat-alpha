@@ -486,7 +486,10 @@ fn decrypt_aes_128_ecb_strict(ciphertext: &[u8], key: &[u8; 16]) -> Result<Vec<u
         return Ok(Vec::new());
     }
     if ciphertext.len() % 16 != 0 {
-        bail!("AES ciphertext length {} is not a multiple of 16", ciphertext.len());
+        bail!(
+            "AES ciphertext length {} is not a multiple of 16",
+            ciphertext.len()
+        );
     }
     let mut crypter = Crypter::new(Cipher::aes_128_ecb(), Mode::Decrypt, key, None)?;
     crypter.pad(false);
@@ -587,9 +590,16 @@ fn convert_wxgf_to_image(data: &[u8]) -> Option<(&'static str, Vec<u8>)> {
         }
         if let Some((start, len)) = best {
             let slice = &data[start..start + len];
-            for bin in ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "ffmpeg"] {
+            for bin in [
+                "/opt/homebrew/bin/ffmpeg",
+                "/usr/local/bin/ffmpeg",
+                "ffmpeg",
+            ] {
                 if let Ok(mut child) = Command::new(bin)
-                    .args(["-i", "-", "-vframes", "1", "-c:v", "mjpeg", "-q:v", "4", "-f", "image2", "-"])
+                    .args([
+                        "-i", "-", "-vframes", "1", "-c:v", "mjpeg", "-q:v", "4", "-f", "image2",
+                        "-",
+                    ])
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::null())
@@ -641,10 +651,7 @@ fn try_decode_legacy_v3_xor(data: &[u8]) -> Option<(&'static str, Vec<u8>)> {
 }
 
 /// Decode a local WeChat 4.x `.dat` or plain image file into browser-renderable image bytes.
-pub fn decode_wechat_image(
-    raw: &[u8],
-    native_data_dir: &Path,
-) -> Result<(&'static str, Vec<u8>)> {
+pub fn decode_wechat_image(raw: &[u8], native_data_dir: &Path) -> Result<(&'static str, Vec<u8>)> {
     decode_wechat_image_with_key(raw, native_data_dir, None, None)
 }
 
@@ -981,7 +988,10 @@ pub fn load_native_voice(
             continue;
         };
         let lower = name.to_ascii_lowercase();
-        if let Some(rest) = lower.strip_prefix("media_").and_then(|s| s.strip_suffix(".db")) {
+        if let Some(rest) = lower
+            .strip_prefix("media_")
+            .and_then(|s| s.strip_suffix(".db"))
+        {
             if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
                 shards.push((normalize_db_key(&format!("message/{name}")), path));
             }

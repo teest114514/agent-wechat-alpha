@@ -25,6 +25,53 @@ export const LEFTOVER_HUB_SETTINGS = {
   keepLocalHubRunning: false,
   localHubError: "An earlier AgentWechat session left its hub running on port 6174",
   leftoverHub: true,
+  localHubStatus: {
+    state: "failed",
+    reason: "An earlier AgentWechat session left its hub running on port 6174",
+    leftover: true,
+    portInUseByOther: false,
+  },
+};
+
+export const CRASHED_HUB_SETTINGS = {
+  ...LEFTOVER_HUB_SETTINGS,
+  localHubError:
+    "The local hub exited unexpectedly (signal 9). Existing profiles were preserved.",
+  leftoverHub: false,
+  localHubStatus: {
+    state: "crashed",
+    reason:
+      "The local hub exited unexpectedly (signal 9). Existing profiles were preserved.",
+    leftover: false,
+    portInUseByOther: false,
+  },
+};
+
+export const OFFICIAL_CONFLICT_HUB_SETTINGS = {
+  ...LEFTOVER_HUB_SETTINGS,
+  localHubError:
+    "Official WeChat is running on this device. Quit official WeChat before starting this device's hub so only one app writes to your profile.",
+  leftoverHub: false,
+  localHubStatus: {
+    state: "official_conflict",
+    reason:
+      "Official WeChat is running on this device. Quit official WeChat before starting this device's hub so only one app writes to your profile.",
+    leftover: false,
+    portInUseByOther: false,
+  },
+};
+
+export const STOPPED_HUB_SETTINGS = {
+  ...LEFTOVER_HUB_SETTINGS,
+  localHubError: null,
+  leftoverHub: false,
+  localHubStatus: {
+    state: "stopped",
+    reason:
+      "This device's hub was stopped and will not restart automatically.",
+    leftover: false,
+    portInUseByOther: false,
+  },
 };
 
 export const DESKTOP_PERFORMANCE = {
@@ -69,9 +116,24 @@ export async function desktopBridge(page, { bootstrapError = null, settings, loc
       let startupReady = false;
       const captured = new Set();
       const handlers = new Map();
+      const listeners = new Map();
       const requests = [];
+      let currentSettings = settings;
+      function setHubStatus(state, reason = null) {
+        const payload = { state, reason, leftover: false, portInUseByOther: false };
+        currentSettings = { ...currentSettings, localHubStatus: payload, localHubError: null, leftoverHub: false };
+        for (const [id, event] of listeners) {
+          if (event === "desktop-hub-status") handlers.get(id)?.({ event, id, payload });
+        }
+      }
       if (localSession) { window.sceneDesktopRequests = requests; window.sceneDesktopActions = []; }
       globalThis.isTauri = true;
+      window.__TAURI_EVENT_PLUGIN_INTERNALS__ = {
+        unregisterListener: (_event, id) => {
+          listeners.delete(id);
+          handlers.delete(id);
+        },
+      };
       window.__TAURI_INTERNALS__ = {
         metadata: { currentWindow: { label: "main" }, currentWebview: { windowLabel: "main", label: "main" } },
         transformCallback: (handler) => {
@@ -81,6 +143,11 @@ export async function desktopBridge(page, { bootstrapError = null, settings, loc
         unregisterCallback: (id) => handlers.delete(id),
         convertFileSrc: (path) => path,
         invoke: async (command, args) => {
+          if (command === "plugin:event|listen") {
+            listeners.set(args.handler, args.event);
+            return args.handler;
+          }
+          if (command === "plugin:event|unlisten") return null;
           if (localSession && ["desktop_capture_wechat_keys", "desktop_wechat_profile_readiness"].includes(command))
             window.sceneDesktopActions.push({ command, dataDir: args.dataDir });
           if (command === "desktop_bootstrap") {
@@ -88,7 +155,20 @@ export async function desktopBridge(page, { bootstrapError = null, settings, loc
             if (!localSession) return null;
             return { id: "local", endpoint: location.origin, local: true, status: localSession.status };
           }
-          if (command === "desktop_settings") return settings;
+          if (command === "desktop_settings") return currentSettings;
+          if (command === "desktop_restart_local") {
+            setHubStatus("running");
+            return null;
+          }
+          if (command === "desktop_stop_local") {
+            setHubStatus("stopped", "This device's hub was stopped and will not restart automatically.");
+            return null;
+          }
+          if (command === "desktop_cancel_local_start") {
+            if (currentSettings?.localHubStatus?.state === "starting")
+              setHubStatus("stopped", "Local hub startup was cancelled. Start it again when you are ready.");
+            return null;
+          }
           if (command === "desktop_performance_mark_ready") {
             startupReady = true;
             return null;

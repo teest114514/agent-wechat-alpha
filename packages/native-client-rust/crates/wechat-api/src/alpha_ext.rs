@@ -177,6 +177,8 @@ fn wcdb_message_value(
         quote: None,
         link: None,
         location: None,
+        // Mirror rows already contain a display body, not the original summary metadata.
+        summary: None,
         body: if recall.is_some() {
             Some("[Message recalled]".to_owned())
         } else {

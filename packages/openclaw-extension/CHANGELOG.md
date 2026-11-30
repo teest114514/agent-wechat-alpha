@@ -1,5 +1,29 @@
 # @agent-wechat/wechat
 
+## 3.4.1
+
+### Patch Changes
+
+- [#802](https://github.com/thisnick/agent-wechat/pull/802) [`141129c`](https://github.com/thisnick/agent-wechat/commit/141129c3c39dcdb70e32ac195776b268098481e7) Thanks [@thisnick](https://github.com/thisnick)! - Received stickers download from every sticker CDN host in the official client's approved list, plus the emoticon path on `mmbiz.qpic.cn`. These stickers previously failed with `sticker_source_not_allowed`.
+
+  - Any path: `snsvideo.hk.wechat.com`, `snsvideo.c2c.qq.com.cn`, `wxapp.tc.qq.com.cn`, `wxappthumb.tc.qq.com` and `wxappthumb.tc.qq.com.cn`.
+  - The numeric `/<region>/<id>/stodownload` path only, like `vweixinf.tc.qq.com`: `weixinf.tc.qq.com`, `vweixinthumb.tc.qq.com` and their `.com.cn` names.
+  - `mmbiz.qpic.cn/mmemoticon/<id>/<digits>` only.
+
+  A failed sticker download can be requested again, as images and voice notes already could: a new transfer request starts a fresh download instead of returning the failed job. Failed image, voice note and sticker assets now report `retryable: true`. The desktop and web client show **Retry** for them, and the OpenClaw media tools start the fresh download instead of reporting the old failure. Inbound message delivery still reports the earlier failure without fetching again. **Retry** also reruns a cancelled download. Automatic downloads no longer restart a download that already failed or was cancelled.
+
+## 3.4.0
+
+### Minor Changes
+
+- [#791](https://github.com/thisnick/agent-wechat/pull/791) [`2fd87b7`](https://github.com/thisnick/agent-wechat/commit/2fd87b7d4395e7e31446d6fdfa9c7bd03381b226) Thanks [@thisnick](https://github.com/thisnick)! - Add a typed `summary` (`MessageSummary`) field to messages, embedded quotes, and thread previews, with localized read-only UI cards and OpenClaw formatting while keeping plain-text `body` fallbacks.
+
+### Patch Changes
+
+- [#781](https://github.com/thisnick/agent-wechat/pull/781) [`478a7e3`](https://github.com/thisnick/agent-wechat/commit/478a7e396e30dbd26922692bbfa4e8bf2a465efb) Thanks [@teest114514](https://github.com/teest114514)! - Parse shared contact cards across message types `42` (personal, Official Account, Photo Account), `66` (WeCom / OpenIM), and `67` (WeCom Customer Support) into structured `MessageSummary::ContactCard` payloads, including `@chatroom` / `@im.chatroom` prefix handling, verified Official Account metadata, WeCom organization labels (`openimdesc`), and quoted `42` / `66` cards.
+
+- [#784](https://github.com/thisnick/agent-wechat/pull/784) [`f338dfa`](https://github.com/thisnick/agent-wechat/commit/f338dface9314c5ee2696a845238489afc8eb53a) Thanks [@teest114514](https://github.com/teest114514)! - Parse stored VoIP call records (type `50`) and read-only AppMsg subtypes (`24` notes, `33`/`36` Mini Programs, `63` Channels Live, `2000` WeChat Transfers with status/amount/memo, and `2001` Red Packets and group Split Bills) into structured `MessageSummary` payloads while omitting private transport IDs, payment tokens, and upgrade links.
+
 ## 3.3.0
 
 ### Minor Changes

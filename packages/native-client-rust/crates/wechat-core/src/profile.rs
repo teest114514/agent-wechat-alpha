@@ -287,44 +287,6 @@ pub(crate) fn plain_system_notice(text: &str) -> Option<&str> {
     .then_some(text)
 }
 
-/// Extract a human-readable VoIP call bubble summary from type-50 XML
-/// (`<voipmsg><voipbubblemsg><msg>...</msg></voipbubblemsg></voipmsg>` or `<msg>...</msg>`).
-pub(crate) fn voip_call_text(content: &str) -> Option<String> {
-    let trimmed = content.trim();
-    if trimmed.is_empty() || trimmed.len() > 64 * 1024 {
-        return None;
-    }
-    let extract = |tag: &str| -> Option<String> {
-        let open = format!("<{tag}");
-        let start = trimmed.find(&open)?;
-        let gt = trimmed[start..].find('>')? + start;
-        let close = format!("</{tag}>");
-        let end = trimmed[gt + 1..].find(&close)? + gt + 1;
-        let raw = trimmed[gt + 1..end].trim();
-        let raw = raw
-            .strip_prefix("<![CDATA[")
-            .and_then(|s| s.strip_suffix("]]>"))
-            .unwrap_or(raw);
-        let mut out = String::with_capacity(raw.len());
-        let mut in_tag = false;
-        for ch in raw.chars() {
-            match ch {
-                '<' => in_tag = true,
-                '>' => in_tag = false,
-                _ if !in_tag => out.push(ch),
-                _ => {}
-            }
-        }
-        let cleaned = out.split_whitespace().collect::<Vec<_>>().join(" ");
-        (!cleaned.is_empty()).then_some(cleaned)
-    };
-    let detail = extract("msg").or_else(|| extract("voipbubblemsg"));
-    Some(match detail {
-        Some(m) => format!("[语音/视频通话] {m}"),
-        None => "[语音/视频通话]".to_owned(),
-    })
-}
-
 pub(crate) fn normalized_message(
     account: &str,
     msg: wechat_profile::Message,
@@ -332,10 +294,10 @@ pub(crate) fn normalized_message(
     generation: &str,
 ) -> Result<Value> {
     let thread = msg.peer.clone();
-    let system = matches!(msg.message_type, 10000 | 10002 | 11000);
+    let system = matches!(msg.message_type, 10000 | 10002);
     let mut text = if msg.message_type == 1 {
         msg.content.text.clone()
-    } else if matches!(msg.message_type, 10000 | 11000) {
+    } else if msg.message_type == 10000 {
         msg.content
             .text
             .as_deref()
@@ -352,30 +314,11 @@ pub(crate) fn normalized_message(
         }
     }
     let created = chrono::DateTime::from_timestamp(msg.create_time, 0).map(|d| d.to_rfc3339());
-    let app = crate::quotes::message_app(&msg);
+    let app = crate::quotes::message_app_for(&msg, own);
     let location = crate::locations::message_location(&msg);
-    if matches!(msg.message_type, 42 | 66) {
-        let content = msg.content.text.as_deref().unwrap_or("");
-        let content = if thread.as_deref().is_some_and(|s| s.ends_with("@chatroom")) {
-            msg.sender
-                .as_ref()
-                .and_then(|sender| content.strip_prefix(&format!("{sender}:\n")))
-                .unwrap_or(content)
-        } else {
-            content
-        };
-        text = crate::quotes::contact_card_text(content);
-    } else if msg.message_type == 50 {
-        let content = msg.content.text.as_deref().unwrap_or("");
-        let content = if thread.as_deref().is_some_and(|s| s.ends_with("@chatroom")) {
-            msg.sender
-                .as_ref()
-                .and_then(|sender| content.strip_prefix(&format!("{sender}:\n")))
-                .unwrap_or(content)
-        } else {
-            content
-        };
-        text = voip_call_text(content);
+    let mut summary = crate::message_summary::parse_non_app_message_summary(&msg, own);
+    if let Some(item) = &summary {
+        text = Some(item.fallback_body());
     }
     if let Some(location) = &location {
         text = Some(location.body());
@@ -404,6 +347,9 @@ pub(crate) fn normalized_message(
     if let Some(parsed) = parsed_link {
         text = Some(parsed.body());
     }
+    if let Some(app_summary) = app.as_ref().and_then(|a| a.summary.as_ref()) {
+        summary = Some(app_summary.clone());
+    }
     if let Some(body) = app.as_ref().and_then(|a| a.text.as_ref()) {
         text = Some(body.clone());
     }
@@ -423,6 +369,9 @@ pub(crate) fn normalized_message(
     let mut value = json!({"id":message_id(&msg.id)?,"accountId":account,"threadId":thread,"peerId":thread,"serverId":msg.server_message_id,"senderId":sender,"direction":direction,"type":msg.message_type,"appMessageType":app_type,"quote":quote,"link":link,"body":text,"createdAt":created,"mentions":mentions(msg.source.text.as_deref(),own),"media":[],"version":generation,"projection":"official-profile"});
     if let Some(location) = location {
         value["location"] = serde_json::to_value(location)?;
+    }
+    if let Some(summary) = summary {
+        value["summary"] = serde_json::to_value(summary)?;
     }
     Ok(value)
 }
@@ -534,5 +483,49 @@ mod tests {
             local_id: "18446744073709551615".into(),
         };
         assert_eq!(source_message_id(&message_id(&id).unwrap()).unwrap(), id);
+    }
+
+    #[test]
+    fn active_group_contact_cards_emit_summary_and_fallback_body() {
+        use wechat_profile::{DecodeState, DecodedField, Message};
+        for (peer, sender) in [
+            ("room@chatroom", "wxid_sender"),
+            ("room@im.chatroom", "sender@openim"),
+        ] {
+            let msg = Message {
+                id: SourceMessageId {
+                    database: "message/message_0.db".into(),
+                    table: "Msg_synthetic".into(),
+                    local_id: "1".into(),
+                },
+                server_message_id: Some("100".into()),
+                server_id_signed: None,
+                peer: Some(peer.into()),
+                sender: Some(sender.into()),
+                outgoing: Some(false),
+                message_type: 42,
+                local_type: "42".into(),
+                create_time: 1_700_000_000,
+                sort_seq: None,
+                content: DecodedField {
+                    text: Some(format!(
+                        "{sender}:\n<msg username='wxid_card' nickname='Alice'/>"
+                    )),
+                    state: DecodeState::Utf8,
+                    compression_flag: None,
+                },
+                source: DecodedField {
+                    text: None,
+                    state: DecodeState::Null,
+                    compression_flag: None,
+                },
+                raw_fields: Default::default(),
+            };
+            let normalized = normalized_message("acct", msg, Some("wxid_self"), "gen1").unwrap();
+            assert_eq!(normalized["body"], "[Shared contact]\nAlice");
+            assert_eq!(normalized["summary"]["kind"], "contact_card");
+            assert_eq!(normalized["summary"]["nickname"], "Alice");
+            assert_eq!(normalized["summary"]["username"], "wxid_card");
+        }
     }
 }

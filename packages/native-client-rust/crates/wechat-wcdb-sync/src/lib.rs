@@ -28,8 +28,8 @@ pub use keys::{
     discover_local_chatlog_config_for, discover_local_chatlog_extra_config,
     discover_macos_wechat_data_dirs, extract_keys_via_frida_macos, import_from_chatlog_config_at,
     import_from_local_chatlog, load_all_keys_json, matches_wechat_account_id, save_all_keys_json,
-    verify_wcdb_first_page, ChatlogAccountCandidate, ChatlogConfigDiscovery, ChatlogDiscoveryState, ChatlogExtraConfig,
-    KeyExtractResult,
+    verify_wcdb_first_page, ChatlogAccountCandidate, ChatlogConfigDiscovery, ChatlogDiscoveryState,
+    ChatlogExtraConfig, KeyExtractResult,
 };
 pub use store::{
     MessageSyncDiff, NativeWcdbMessage, ShardCheckpoint, WcdbDiffKind, WcdbMessageCategoryStats,
@@ -84,10 +84,7 @@ impl WatcherControl {
 
     #[cfg(target_os = "macos")]
     fn clear_wake_queue(&self) {
-        *self
-            .wake_queue
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
+        *self.wake_queue.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 
@@ -592,7 +589,9 @@ impl WcdbSyncManager {
                             }
                         }
                         Ok((
-                            Some(Duration::from_millis(cfg.poll_interval_ms.clamp(250, 60_000))),
+                            Some(Duration::from_millis(
+                                cfg.poll_interval_ms.clamp(250, 60_000),
+                            )),
                             needs_retry,
                         ))
                     };
@@ -1004,12 +1003,18 @@ mod tests {
         let guard = lock.lock().unwrap();
         let (send, recv) = std::sync::mpsc::channel();
         let job = std::thread::spawn(move || {
-            send.send(manager.sync_thread_now(&store, "fixture", "peer", None)).unwrap();
+            send.send(manager.sync_thread_now(&store, "fixture", "peer", None))
+                .unwrap();
         });
         let result = recv.recv_timeout(Duration::from_secs(1));
         drop(guard);
         job.join().unwrap();
-        assert_eq!(result.expect("thread read must not wait for the sync lock").unwrap(), 0);
+        assert_eq!(
+            result
+                .expect("thread read must not wait for the sync lock")
+                .unwrap(),
+            0
+        );
     }
 
     #[test]
@@ -1253,7 +1258,10 @@ mod tests {
         ];
 
         let diffs = compute_and_store_thread_diffs(&sync_store, "peer_a", &agent_msgs).unwrap();
-        let by_id: BTreeMap<_, _> = diffs.into_iter().map(|d| (d.server_id.clone(), d)).collect();
+        let by_id: BTreeMap<_, _> = diffs
+            .into_iter()
+            .map(|d| (d.server_id.clone(), d))
+            .collect();
         assert_eq!(by_id["1"].kind, WcdbDiffKind::Matched);
         assert_eq!(by_id["2"].kind, WcdbDiffKind::NativeOnly);
         assert_eq!(by_id["3"].kind, WcdbDiffKind::ContentDiff);
@@ -1308,14 +1316,9 @@ mod tests {
             Some(keys_path.to_str().unwrap())
         );
 
-        let imported = import_from_chatlog_config_at(
-            &cfg_path,
-            tmp.path(),
-            "acc1",
-            None,
-            Some("wxid_demo"),
-        )
-        .unwrap();
+        let imported =
+            import_from_chatlog_config_at(&cfg_path, tmp.path(), "acc1", None, Some("wxid_demo"))
+                .unwrap();
         assert!(imported.enabled);
         assert_eq!(imported.native_data_dir, data_dir.display().to_string());
         assert_eq!(imported.keys_file, keys_path.display().to_string());
