@@ -879,8 +879,15 @@ fn incoming_recall_preserves_identity_and_blocks_replayed_history_quotes_and_cac
         .unwrap()
         .message(&source, None)
         .unwrap();
+    assert!(core.owns_profile("one").unwrap());
+    let opens = || core.profile_snapshot_opens.load(std::sync::atomic::Ordering::Relaxed);
+    let before_opens = opens();
     core.apply_sync_command("one", &recall(server), "recall", "live")
         .unwrap();
+    assert_eq!(opens(), before_opens, "a leased recall copied a full profile");
+    let retained = core.list_recalled_snapshots("one", Some("peer"), 10).unwrap();
+    assert!(retained.iter().any(|r| r.server_id == server.to_string()
+        && r.original_body.as_deref() == Some("Original private body")));
     let after = core.message("one", id).unwrap();
     assert_eq!(after["id"], before["id"]);
     assert_eq!(after["serverId"], server.to_string());

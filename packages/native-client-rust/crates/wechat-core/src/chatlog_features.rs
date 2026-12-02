@@ -10,10 +10,10 @@ impl Core {
     pub(crate) fn capture_recalled_snapshot(
         &self,
         account: &str,
+        reader: &wechat_profile::ProfileReader,
         thread_id: &str,
         server_id: &str,
     ) -> Result<bool> {
-        let reader = self.profile_reader(account)?;
         let own = self.profile_username(account)?;
         let messages = reader.messages_by_server_id(thread_id, server_id, own.as_deref())?;
         let Some(msg) = messages.into_iter().next() else {

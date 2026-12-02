@@ -397,7 +397,7 @@ impl Core {
         thread: &str,
         server: &str,
     ) -> Result<Option<(String, i64)>> {
-        Self::recall_source_in(&self.profile_reader(account)?, thread, server)
+        Self::recall_source_in(self.profile_reader_owned(account)?.as_ref(), thread, server)
     }
 
     fn recall_source_in(
@@ -449,7 +449,11 @@ impl Core {
         account: &str,
         marker: &RecallMarker,
     ) -> Result<Option<String>> {
-        self.recall_projection_notice_in(account, marker, &self.profile_reader(account)?)
+        self.recall_projection_notice_in(
+            account,
+            marker,
+            self.profile_reader_owned(account)?.as_ref(),
+        )
     }
 
     fn recall_projection_notice_in(
@@ -517,10 +521,19 @@ impl Core {
     ) -> Result<()> {
         // Capture original message content into local recall retention before
         // projection clears the official profile row.
-        let _ = self.capture_recalled_snapshot(account, &marker.thread_id, &marker.server_id);
+        // One pre-write view for both reads. Never retain it across the projection.
+        let reader = self.profile_reader_owned(account);
+        if let Ok(reader) = &reader {
+            let _ = self.capture_recalled_snapshot(
+                account,
+                reader,
+                &marker.thread_id,
+                &marker.server_id,
+            );
+        }
         self.store
             .begin_recall_projection(account, &marker.thread_id, &marker.server_id)?;
-        let notice = self.recall_projection_notice(account, marker)?;
+        let notice = self.recall_projection_notice_in(account, marker, reader?.as_ref())?;
         let notice = notice
             .as_deref()
             .or(transient_notice)
@@ -539,7 +552,7 @@ impl Core {
         if let Some(source) = source {
             let id = message_id(&source)?;
             let created = self
-                .profile_reader(account)?
+                .profile_reader_owned(account)?
                 .message(&source, None)?
                 .create_time;
             self.store.record_recall(

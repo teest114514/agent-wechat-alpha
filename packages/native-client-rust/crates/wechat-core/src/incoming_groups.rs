@@ -626,14 +626,12 @@ impl Core {
                 .unwrap_or_default();
             if roster.version >= old {
                 self.project_metadata_roster(
-                    &location,
-                    &keys,
+                    account,
                     &MetadataReply {
                         value: roster.clone(),
                         raw: raw.clone(),
                     },
                     &options,
-                    true,
                 )?;
                 self.store.put_runtime(
                     account,
@@ -1024,7 +1022,6 @@ mod tests {
     ) {
         let (_temp, core) = super::super::groups::tests::fixture();
         super::super::groups::tests::make_group(&core);
-        let (location, keys) = core.profile_location_keys("one").unwrap();
         let options = core.write_options("one", "roster-clear-test").unwrap();
 
         let initial_raw = p::message(&[
@@ -1069,7 +1066,7 @@ mod tests {
             value: wechat_protocol::wire::decode_room(&initial_raw, ROOM).unwrap(),
             raw: initial_raw,
         };
-        core.project_metadata_roster(&location, &keys, &initial_reply, &options, true)
+        core.project_metadata_roster("one", &initial_reply, &options)
             .unwrap();
         assert_eq!(
             core.group_member("one", ROOM, "synthetic_self").unwrap()["member"]["roomDisplayName"],
@@ -1121,7 +1118,7 @@ mod tests {
             value: wechat_protocol::wire::decode_room(&delta_clear_raw, ROOM).unwrap(),
             raw: delta_clear_raw,
         };
-        core.project_metadata_roster(&location, &keys, &delta_reply, &options, true)
+        core.project_metadata_roster("one", &delta_reply, &options)
             .unwrap();
         let peer_member = core.group_member("one", ROOM, "peer").unwrap();
         assert_eq!(peer_member["member"]["roomDisplayName"], Value::Null);

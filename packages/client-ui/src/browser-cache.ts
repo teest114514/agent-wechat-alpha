@@ -118,6 +118,16 @@ export class BrowserCache {
   readonly mediaBudget: number;
   private database: Promise<IDBDatabase | null>;
   private tail: Promise<unknown> = Promise.resolve();
+  // Only adjacent writes for the same account may share a transaction.
+  // Reads, clears, sign-out and unrelated writes seal the batch first.
+  private replica?: {
+    account: string;
+    cursor: string;
+    snapshot?: AccountSnapshot;
+    seal: () => void;
+    done: Promise<unknown>;
+  };
+  private readonly needsReplica = new Set<string>();
   private recovery = new Map<string, unknown>();
   private storage?: Storage;
   private now: () => number;
@@ -329,11 +339,13 @@ export class BrowserCache {
     }
   }
   private enqueue<T>(work: () => Promise<T>): Promise<T> {
+    this.replica?.seal();
     const queued = this.tail.then(work);
     this.tail = queued.catch(() => {});
     return queued;
   }
   async flush() {
+    this.replica?.seal();
     await this.tail;
   }
   private async rows<T = Row>(
@@ -420,72 +432,95 @@ export class BrowserCache {
     );
   }
   writeAccount(account: string, snapshot: AccountSnapshot): Promise<unknown> {
-    // Capture at admission, not when an earlier queued transaction finishes.
-    const value = structuredClone(snapshot);
-    return this.enqueue(() =>
-      this.transaction(
-        ["threads", "contacts", "messages", "chatState", "syncState"],
-        "readwrite",
-        async (tx) => {
-          const previous = await request<Row | undefined>(
-            tx.objectStore("syncState").get(this.key(account, "state")),
-          );
-          const cursor = (previous?.data as { cursor?: string } | undefined)
-            ?.cursor;
-          // A slower tab must not replace a replica that has already applied newer events.
-          if (cursor && older(value.cursor, cursor)) return;
-          for (const name of [
-            "threads",
-            "contacts",
-            "messages",
-            "chatState",
-          ] as Store[])
-            await this.removeScope(tx, name, account);
-          for (const item of value.threads)
-            if (item.accountId === account)
-              tx.objectStore("threads").put(this.row(account, item.id, item));
-          for (const item of value.contacts)
-            tx.objectStore("contacts").put(this.row(account, item.id, item));
-          for (const [thread, chat] of value.histories) {
-            const items = chat.messages.filter(
-              (item) => item.accountId === account && item.threadId === thread,
-            );
-            for (const item of items)
-              tx.objectStore("messages").put(this.row(account, item.id, item));
-            const { messages: _, ...metadata } = chat;
-            tx.objectStore("chatState").put(
-              this.row(account, thread, {
-                ...metadata,
-                ids: items.map((item) => item.id),
-              }),
-            );
-          }
-          tx.objectStore("syncState").put(
-            this.row(account, "state", {
-              cursor: value.cursor,
-              threadIds: value.threads.map((item) => item.id),
-              contactIds: value.contacts.map((item) => item.id),
-              ownUsername: value.ownUsername,
-              signedOut: value.signedOut ?? false,
-            }),
-          );
-        },
-      ),
-    );
+    return this.queueReplica(account, snapshot.cursor, snapshot);
   }
   checkpoint(account: string, cursor: string) {
-    return this.enqueue(() =>
-      this.transaction(["syncState"], "readwrite", async (tx) => {
-        const row = await request<Row | undefined>(
-          tx.objectStore("syncState").get(this.key(account, "state")),
-        );
-        if (!row) return;
-        const state = row.data as { cursor: string };
-        if (older(cursor, state.cursor)) return;
-        state.cursor = cursor;
-        tx.objectStore("syncState").put(row);
-      }),
-    );
+    return this.queueReplica(account, cursor);
+  }
+  private queueReplica(account: string, cursor: string, snapshot?: AccountSnapshot) {
+    if (this.closed || this.closing) return Promise.resolve();
+    const pending = this.replica;
+    if (pending?.account === account && decimal(pending.cursor) && decimal(cursor) &&
+        (!snapshot || pending.snapshot)) {
+      if (!older(cursor, pending.cursor)) {
+        if (snapshot) pending.snapshot = structuredClone(snapshot);
+        pending.cursor = cursor;
+      }
+      return pending.done;
+    }
+    let wake!: () => void;
+    const ready = new Promise<void>((resolve) => { wake = resolve; });
+    const batch = {
+      account, cursor, snapshot: snapshot && structuredClone(snapshot),
+      done: Promise.resolve() as Promise<unknown>,
+      seal: () => {
+        if (this.replica === batch) this.replica = undefined;
+        clearTimeout(timer);
+        wake();
+      },
+    };
+    // A fixed window, rather than a resettable debounce, bounds cursor lag.
+    const timer = setTimeout(wake, 50);
+    batch.done = this.enqueue(async () => {
+      await ready;
+      batch.seal();
+      await this.commitReplica(account, batch.cursor, batch.snapshot);
+    });
+    this.replica = batch;
+    return batch.done;
+  }
+  private async commitReplica(account: string, cursor: string, value?: AccountSnapshot) {
+    const tables = ["threads", "contacts", "messages", "chatState"] as const;
+    if (!value && this.needsReplica.has(account)) return;
+    const applied = await this.transaction(value ? [...tables, "syncState"] : ["syncState"], "readwrite", async (tx) => {
+      const sync = tx.objectStore("syncState");
+      const previous = await request<Row | undefined>(sync.get(this.key(account, "state")));
+      const state = previous?.data as { cursor: string } | undefined;
+      if (state && older(value?.cursor ?? cursor, state.cursor)) return false;
+      if (!value) {
+        if (previous && state && state.cursor !== cursor) {
+          state.cursor = cursor;
+          sync.put(previous);
+        }
+        return;
+      }
+
+      // Compare against the rows in THIS transaction, not an in-memory mirror:
+      // another window may have cleared or replaced them since the last flush.
+      const desired = {
+        threads: new Map<string, unknown>(), contacts: new Map<string, unknown>(),
+        messages: new Map<string, unknown>(), chatState: new Map<string, unknown>(),
+      };
+      for (const item of value.threads)
+        if (item.accountId === account) desired.threads.set(item.id, item);
+      for (const item of value.contacts) desired.contacts.set(item.id, item);
+      for (const [thread, chat] of value.histories) {
+        const { messages, ...metadata } = chat;
+        const items = messages.filter((m) => m.accountId === account && m.threadId === thread);
+        for (const item of items) desired.messages.set(item.id, item);
+        desired.chatState.set(thread, { ...metadata, ids: items.map((m) => m.id) });
+      }
+      await Promise.all(tables.map(async (name) => {
+        const store = tx.objectStore(name);
+        const next = desired[name];
+        for (const row of await this.rows(tx, name, account)) {
+          const id = row.key[3];
+          if (!next.has(id)) store.delete(row.key);
+          else if (JSON.stringify(row.data) === JSON.stringify(next.get(id))) next.delete(id);
+        }
+        for (const [id, data] of next) store.put(this.row(account, id, data));
+      }));
+      // Data and cursor either commit together or both roll back.
+      sync.put(this.row(account, "state", {
+        cursor, threadIds: value.threads.map((item) => item.id),
+        contactIds: value.contacts.map((item) => item.id),
+        ...(value.ownUsername ? { ownUsername: value.ownUsername } : {}),
+        ...(value.signedOut ? { signedOut: true } : {}),
+      }));
+      return true;
+    });
+    if (value && applied === true) this.needsReplica.delete(account);
+    else if (value && applied === undefined) this.needsReplica.add(account);
   }
   signedOut(account: string, cursor?: string) {
     return this.enqueue(() =>

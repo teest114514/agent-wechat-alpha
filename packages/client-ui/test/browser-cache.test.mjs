@@ -904,3 +904,78 @@ test("visible cached avatars keep their age across reloads and only stale visibl
   stopFresh();
   stopStale();
 });
+
+test("a burst of 1000 message updates coalesces; the next flush changes only dirty rows", async (t) => {
+  const { open } = setup(t);
+  const cache = open();
+  const puts = [];
+  const dels = [];
+  const put = IDBObjectStore.prototype.put;
+  const del = IDBObjectStore.prototype.delete;
+  t.mock.method(IDBObjectStore.prototype, "put", function (...args) {
+    puts.push(this.name);
+    return put.apply(this, args);
+  });
+  t.mock.method(IDBObjectStore.prototype, "delete", function (...args) {
+    dels.push(this.name);
+    return del.apply(this, args);
+  });
+  const value = snapshot("a", "0");
+  const messages = value.histories[0][1].messages;
+  for (let i = 0; i < 1000; i++) {
+    value.cursor = String(i + 1);
+    messages[0].body = "version " + i;
+    void cache.writeAccount("a", value);
+  }
+  await cache.flush();
+  assert.equal(puts.filter(n => n === "syncState").length, 1);
+  assert.equal(puts.filter(n => n === "messages").length, 1);
+  assert.deepEqual(dels, []);
+  puts.length = 0;
+  value.cursor = "1001";
+  messages[0].body = "final";
+  value.contacts = [];
+  void cache.writeAccount("a", value);
+  void cache.checkpoint("a", "1002");
+  void cache.writeAccount("a", snapshot("a", "999"));
+  messages[0].body = "not admitted";
+  await cache.close();
+  assert.deepEqual(puts.sort(), ["messages", "syncState"]);
+  assert.deepEqual(dels, ["contacts"]);
+  const restored = await open().readAccount("a");
+  assert.equal(restored.cursor, "1002");
+  assert.equal(restored.histories[0][1].messages[0].body, "final");
+  assert.deepEqual(restored.contacts, []);
+});
+
+test("clear and sign-out fence pending replica writes", async (t) => {
+  const { open } = setup(t);
+  const cache = open();
+  void cache.writeAccount("a", snapshot("a", "100"));
+  void cache.signedOut("a");
+  assert.equal((await cache.readAccount("a")).signedOut, true);
+  void cache.writeAccount("a", snapshot("a", "101"));
+  void cache.clearHistory("a");
+  void cache.checkpoint("a", "102");
+  assert.equal(await cache.readAccount("a"), undefined);
+});
+
+test("an aborted data transaction cannot be skipped by a later checkpoint", async (t) => {
+  const { open } = setup(t);
+  const cache = open();
+  await cache.writeAccount("a", snapshot("a", "1"));
+  const original = IDBObjectStore.prototype.put;
+  const hook = t.mock.method(IDBObjectStore.prototype, "put", function (...args) {
+    if (this.name === "syncState") this.transaction.abort();
+    return original.apply(this, args);
+  });
+  const update = snapshot("a", "2");
+  update.contacts = [];
+  await cache.writeAccount("a", update);
+  hook.mock.restore();
+  await cache.checkpoint("a", "3");
+  assert.deepEqual(await cache.readAccount("a"), snapshot("a", "1"));
+  await cache.writeAccount("a", update);
+  await cache.checkpoint("a", "4");
+  assert.deepEqual(await cache.readAccount("a"), { ...update, cursor: "4" });
+});

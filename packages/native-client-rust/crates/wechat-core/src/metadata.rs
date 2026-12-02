@@ -706,7 +706,7 @@ impl Core {
             }
             ReceiptBody::Roster {
                 reply,
-                complete,
+                complete: _,
                 profile_revision,
             } => {
                 let current = self.group_revision(account, &reply.value.room_id)?;
@@ -714,7 +714,7 @@ impl Core {
                     self.store.discard_metadata(account, id)?;
                     bail!("group_projection_superseded");
                 }
-                self.project_metadata_roster(&location, &keys, &reply, &options, complete)?;
+                self.project_metadata_roster(account, &reply, &options)?;
                 self.mark_group_revision(account, &reply.value.room_id, id)?;
                 self.store.append_event_once(account,&format!("group-members:{id}"),"group.updated",&json!({"groupId":reply.value.room_id,"source":"metadata_refresh","membersRefreshed":true,"profileProjection":"partial"}))?;
                 count = reply.value.members.len();
@@ -1227,12 +1227,12 @@ impl Core {
     }
     pub(super) fn project_metadata_roster(
         &self,
-        location: &wechat_profile::ProfileLocation,
-        keys: &wechat_profile::KeyFile,
+        account: &str,
         reply: &MetadataReply<RoomRoster>,
         options: &wechat_profile::WriteOptions,
-        _complete: bool,
     ) -> Result<()> {
+        let (location, keys) = self.profile_location_keys(account)?;
+        let (location, keys) = (&location, &keys);
         let decoded = wechat_protocol::wire::decode_room(&reply.raw, &reply.value.room_id)?;
         let value = &decoded;
         wechat_profile::apply_contact_patch(
@@ -1264,36 +1264,6 @@ impl Core {
         // count-checked f6/f7 list establishes the whole roster while
         // preserving saved entries for members omitted from f4.
         let members = if let Some(ids) = &value.full_member_ids {
-            let reader = wechat_profile::ProfileReader::open(
-                location.clone(),
-                keys.clone(),
-                wechat_profile::ReadOptions {
-                    stopped_or_consistent_snapshot: true,
-                    allow_plaintext: options.allow_plaintext,
-                    ..Default::default()
-                },
-            )?;
-            let mut old = std::collections::BTreeSet::new();
-            let mut cursor = None;
-            loop {
-                let page = match reader.group_members(
-                    &value.room_id,
-                    &wechat_profile::ListQuery {
-                        limit: Some(200),
-                        cursor,
-                        search: None,
-                    },
-                ) {
-                    Ok(page) => page,
-                    Err(wechat_profile::ProfileError::NotCached) => break,
-                    Err(error) => return Err(error.into()),
-                };
-                old.extend(page.items.into_iter().map(|m| m.username));
-                cursor = page.next_cursor;
-                if cursor.is_none() {
-                    break;
-                }
-            }
             let id_set: std::collections::HashSet<&str> = ids.iter().map(String::as_str).collect();
             let mut by_name = std::collections::HashMap::new();
             for member in &value.members {
@@ -1302,6 +1272,30 @@ impl Core {
                         by_name.insert(member.username.as_str(), member).is_none(),
                         "duplicate_group_roster_member"
                     );
+                }
+            }
+            let mut old = std::collections::BTreeSet::new();
+            if ids.iter().any(|id| !by_name.contains_key(id.as_str())) {
+                let reader = self.profile_reader_owned(account)?;
+                let mut cursor = None;
+                loop {
+                    let page = match reader.group_members(
+                        &value.room_id,
+                        &wechat_profile::ListQuery {
+                            limit: Some(200),
+                            cursor,
+                            search: None,
+                        },
+                    ) {
+                        Ok(page) => page,
+                        Err(wechat_profile::ProfileError::NotCached) => break,
+                        Err(error) => return Err(error.into()),
+                    };
+                    old.extend(page.items.into_iter().map(|m| m.username));
+                    cursor = page.next_cursor;
+                    if cursor.is_none() {
+                        break;
+                    }
                 }
             }
             ensure!(
