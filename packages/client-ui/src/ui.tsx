@@ -27,6 +27,7 @@ import {
   UserPlus,
   SlidersHorizontal,
   MessageSquare,
+  Eye,
 } from "lucide-react";
 import type { ReactNode } from "react";
 import { languages, t, useLanguage, type LanguagePreference } from "./i18n.ts";
@@ -93,6 +94,7 @@ export function Icon({ name }: { name: string }) {
       "user-plus": UserPlus,
       sliders: SlidersHorizontal,
       "message-square": MessageSquare,
+      eye: Eye,
     } as Record<string, typeof MessageSquareX>
   )[name];
   if (component) {

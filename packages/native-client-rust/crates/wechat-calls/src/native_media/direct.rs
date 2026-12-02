@@ -23,8 +23,9 @@ use wechat_protocol::calls::{
     rudp::{self, RudpAckTracker},
     video_arq::VideoArqSendCache,
     video_packet::{
-        classify_video_channel_payload, encode_p2s_report, encode_video_nack, parse_s2p,
+        classify_video_channel_payload, encode_p2s_report_in_scene, encode_video_nack, parse_s2p,
         parse_video_nack, VideoChannelPayload, VideoS2pCommand, P2S_CODEC_SUPPORT_H264_H265,
+        P2S_SCENE_FLOATING, P2S_SCENE_NORMAL,
     },
     video_qos::KeyframeRequestReason,
 };
@@ -163,6 +164,7 @@ pub fn run_direct_media_with_preconnected_relay<H: DirectMediaHost>(
     let mut pacer = FramePacer::new(format, started.elapsed());
     let mut tx_audio_buf = TxAudioJitterBuffer::<H::Frame>::new();
     let mut pending: Option<(Vec<u8>, H::Frame)> = None;
+    let mut pending_gap_slots = 0u64;
     let mut rtp_sequence = 0u32;
     let mut rtp_timestamp = 0u64;
     let mut rx_order = RtpOrder::new();
@@ -629,6 +631,15 @@ pub fn run_direct_media_with_preconnected_relay<H: DirectMediaHost>(
                 }
             }
             rx_trace.report();
+            let watching = host.watches_video(media.peer_member);
+            if watching != video_rx.is_watching() {
+                video_rx.set_watching(watching);
+                // Report the change at once.
+                last_p2s_tx = None;
+                if video_trace {
+                    eprintln!("[wechat-call-video] watching={watching}");
+                }
+            }
             if video_enabled || video_rx.last_stream_id().is_some() {
                 let video_now = Instant::now();
                 let now_ms = clock();
@@ -733,8 +744,18 @@ pub fn run_direct_media_with_preconnected_relay<H: DirectMediaHost>(
                         } else {
                             video_rx.startup_p2s(media.peer_member, media.video_enc_mask, now_ms)
                         };
-                        if let Ok(p2s) = encode_p2s_report(p2s_seq, 2, selected.own_member, &report)
-                        {
+                        let scene = if watching {
+                            P2S_SCENE_NORMAL
+                        } else {
+                            P2S_SCENE_FLOATING
+                        };
+                        if let Ok(p2s) = encode_p2s_report_in_scene(
+                            p2s_seq,
+                            2,
+                            selected.own_member,
+                            &report,
+                            scene,
+                        ) {
                             let sent_seq = p2s_seq;
                             p2s_seq = p2s_seq.wrapping_add(1);
                             if let Ok(datagram) = channel.seal_qos_p2s(epoch, now_ms, &p2s) {
@@ -744,6 +765,7 @@ pub fn run_direct_media_with_preconnected_relay<H: DirectMediaHost>(
                                     && (report.loss_pct > 0
                                         || report.heavy_freeze_cnt > 0
                                         || report.light_freeze_cnt > 0
+                                        || (report.recv_fps > 0 && report.play_frames == 0)
                                         || report.recv_arq_resp_pkgs > 0
                                         || sent_seq.is_multiple_of(2))
                                 {
@@ -801,6 +823,7 @@ pub fn run_direct_media_with_preconnected_relay<H: DirectMediaHost>(
             let current_generation = host.generation();
             if encoder_generation != current_generation {
                 tx_audio_buf.clear();
+                pending_gap_slots = 0;
             }
             synchronize_encoder_generation(
                 &mut encoder,
@@ -813,6 +836,7 @@ pub fn run_direct_media_with_preconnected_relay<H: DirectMediaHost>(
                 .is_some_and(|(_, item)| !host.frame_current(item))
             {
                 pending = None;
+                pending_gap_slots = 0;
                 host.record(MediaMetric::StaleFrames, 1);
                 encoder.reset()?;
             }
@@ -823,8 +847,28 @@ pub fn run_direct_media_with_preconnected_relay<H: DirectMediaHost>(
                 |item| host.frame_current(item),
                 || host.record(MediaMetric::StaleFrames, 1),
             );
+            let skipped_before = pacer.skipped_slots();
             if !pacer.poll(started.elapsed())? {
                 continue;
+            }
+            // Discard an unpaired half-packet only after a sustained silence gap
+            // (500 ms), preserving brief 20 ms scheduling jitter without dropping
+            // live speech frames in `frames_per_packet == 2` mode.
+            const MAX_PENDING_PAIR_GAP_SLOTS: u64 = 25;
+            let skipped_now = pacer.skipped_slots().saturating_sub(skipped_before);
+            if rtp_sequence > 0 && skipped_now > 0 {
+                if pending.is_some() {
+                    pending_gap_slots = pending_gap_slots.saturating_add(skipped_now);
+                    if pending_gap_slots >= MAX_PENDING_PAIR_GAP_SLOTS {
+                        pending = None;
+                        encoder.reset()?;
+                        rtp_timestamp =
+                            rtp_timestamp.saturating_add(pending_gap_slots.saturating_mul(320));
+                        pending_gap_slots = 0;
+                    }
+                } else {
+                    rtp_timestamp = rtp_timestamp.saturating_add(skipped_now.saturating_mul(320));
+                }
             }
             let item = tx_audio_buf.pop(
                 now,
@@ -832,6 +876,7 @@ pub fn run_direct_media_with_preconnected_relay<H: DirectMediaHost>(
                 || host.record(MediaMetric::StaleFrames, 1),
             );
             if let Some(item) = item {
+                pending_gap_slots = 0;
                 ensure!(
                     rtp_sequence <= u32::from(u16::MAX) && rtp_timestamp <= u64::from(u32::MAX),
                     "Call RTP sequence exhausted"
@@ -875,8 +920,24 @@ pub fn run_direct_media_with_preconnected_relay<H: DirectMediaHost>(
                 } else {
                     pending = Some((encoded, item));
                 }
-            } else if !tx_audio_buf.is_priming() {
-                host.record(MediaMetric::InputUnderruns, 1);
+            } else {
+                if pending.is_some() {
+                    pending_gap_slots = pending_gap_slots.saturating_add(1);
+                    if pending_gap_slots >= MAX_PENDING_PAIR_GAP_SLOTS {
+                        pending = None;
+                        encoder.reset()?;
+                        if rtp_sequence > 0 {
+                            rtp_timestamp =
+                                rtp_timestamp.saturating_add(pending_gap_slots.saturating_mul(320));
+                        }
+                        pending_gap_slots = 0;
+                    }
+                } else if rtp_sequence > 0 {
+                    rtp_timestamp = rtp_timestamp.saturating_add(320);
+                }
+                if !tx_audio_buf.is_priming() {
+                    host.record(MediaMetric::InputUnderruns, 1);
+                }
             }
         }
         Ok(())
