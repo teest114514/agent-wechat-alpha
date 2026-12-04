@@ -6,6 +6,13 @@ English | [简体中文](README.zh-CN.md)
 
 > 每次功能、架构或上游同步变动均按日期时间倒序置顶记录，方便快速掌握对 **macOS 桌面端（Tauri）**、**前端 UI**、**本地原生 Rust 后端（`wx`）** 等各层的影响范围与构建要求。
 
+### 2026-12-04 16:52 — 同步上游至 `v3.10.0`（合并 `7357eba1`，上游 `e7c74cff`）
+
+- **客户端与桌面端**：新增联系人名片交互、单条和批量消息转发（逐条或合并为聊天记录），联系人、群聊及群成员支持字母与拼音排序；保留 Alpha 的 WCDB 时间线与撤回快照。
+- **原生后端与存储**：大文件支持 CDN 并行上传和下载，并改进失败重试；复用 SQLite 账户侧车连接。兼容旧 Alpha 数据库版本号与上游转发数据结构，未知结构仍会拒绝打开。
+- **接口兼容性**：上游移除 9 个旧 HTTP 别名，涉及令牌、事件日志和登录操作；仍使用旧路径的集成需迁移。Alpha 的 WCDB 接口保留。
+- **验证与发布**：通过 194 项存储测试、3 个模拟界面场景及 HTTP/UI 接口检查。macOS Apple Silicon 安装已核验；未验证真实账号或 Windows 运行。下载 [`v3.10.0-alpha.1`](https://github.com/teest114514/agent-wechat-alpha/releases/tag/v3.10.0-alpha.1)，仅适用于 Apple Silicon，使用 ad-hoc 签名、未经 Apple 公证；请手动下载，未提供 Alpha 自动更新包。
+
 ### 2026-12-02 18:04 — 降低突发同步时的 CPU 占用与磁盘写入（`1875c3fb`）
 
 - **前端缓存（`packages/client-ui`）**：同一账号的连续同步更新在 50 毫秒内合并写入 IndexedDB。会话、联系人、消息和聊天状态只写有变化的记录；同步游标与数据在同一事务提交，避免写入失败后跳过未保存的更新。
@@ -165,7 +172,7 @@ AI agent. Read your conversations, exchange media, and build your own tools on t
 same API. Agent WeChat communicates directly with WeChat; its daemon does not
 need the official app running.
 
-[Get started](#get-started) · [Documentation](https://thisnick.github.io/agent-wechat/) · [OpenClaw](#openclaw) · [Downloads](https://github.com/thisnick/agent-wechat/releases)
+[Get started](#get-started) · [Documentation](https://thisnick.github.io/agent-wechat/) · [OpenClaw](#openclaw) · [Alpha downloads (Apple Silicon)](https://github.com/teest114514/agent-wechat-alpha/releases) · [Upstream downloads](https://github.com/thisnick/agent-wechat/releases)
 
 ## See it in action
 
@@ -191,7 +198,7 @@ https://github.com/user-attachments/assets/764bc53f-cea2-4b3e-99a1-34fdcb43ec09
 
 ### Desktop app
 
-1. Download the installer for your platform from [GitHub Releases](https://github.com/thisnick/agent-wechat/releases).
+1. For this fork on Apple Silicon, download the macOS installer from [Alpha Releases](https://github.com/teest114514/agent-wechat-alpha/releases). For other platforms, see [upstream releases](https://github.com/thisnick/agent-wechat/releases).
 2. Choose **Use this device** to run a local hub, or **Connect to another hub**.
 3. Add a WeChat profile and follow the sign-in instructions on your phone.
 
