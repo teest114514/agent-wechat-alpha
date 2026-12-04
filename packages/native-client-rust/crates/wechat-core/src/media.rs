@@ -1004,26 +1004,7 @@ impl Core {
         let reader = self.profile_reader_owned(account)?;
         self.media_assets_with_reader(account, message_id, &reader)
     }
-    pub fn media_assets_batch(
-        &self,
-        account: &str,
-        ids: &[String],
-    ) -> Result<Vec<(String, Result<Vec<MediaAsset>>)>> {
-        if ids.is_empty() || ids.len() > 40 || ids.iter().any(|id| id.is_empty() || id.len() > 8192)
-        {
-            bail!("invalid_request");
-        }
-        let reader = self.profile_reader_owned(account)?;
-        Ok(ids
-            .iter()
-            .map(|id| {
-                (
-                    id.clone(),
-                    self.media_assets_with_reader(account, id, &reader),
-                )
-            })
-            .collect())
-    }
+    #[expect(clippy::too_many_lines)]
     fn media_assets_with_reader(
         &self,
         account: &str,
@@ -1967,6 +1948,7 @@ impl Core {
     pub(crate) fn perform_download(&self, account: &str, id: &str) -> Result<()> {
         self.perform_download_guarded(account, id, None)
     }
+    #[expect(clippy::too_many_lines)]
     fn perform_download_guarded(
         &self,
         account: &str,
@@ -3531,6 +3513,7 @@ fn validate_media_bytes(kind: MediaKind, bytes: &[u8]) -> Result<(String, Option
 }
 
 type DiscoveredMedia = (MediaKind, MediaVariant, DownloadPlan, Option<String>);
+#[expect(clippy::too_many_lines)]
 fn discover(msg: &wechat_profile::Message, content: &str) -> Result<Vec<DiscoveredMedia>> {
     ensure!(content.len() <= 1024 * 1024, "media_metadata_limit");
     let mut xml = content.trim_start();
@@ -4143,6 +4126,7 @@ impl Core {
     fn perform_media_send(&self, account: &str, id: &str) -> Result<()> {
         self.perform_media_send_guarded(account, id, None)
     }
+    #[expect(clippy::too_many_lines)]
     fn perform_media_send_guarded(
         &self,
         account: &str,
@@ -4785,6 +4769,7 @@ impl Core {
     }
 }
 impl Core {
+    #[expect(clippy::too_many_lines)]
     fn project_media_send_receipts(&self, account: &str, id: &str) -> Result<()> {
         let row = self.store.media_job(account, id)?;
         let plan: SendPlan = serde_json::from_slice(&self.vault.open_record(
@@ -5085,6 +5070,33 @@ impl Core {
         row.data["result"]["officialMediaWriteback"] = official_media_writeback.into();
         self.store.save_media_job(account, &row)?;
         Ok(())
+    }
+
+    pub(crate) fn repair_media_job_projection(
+        &self,
+        account: &str,
+        id: &str,
+    ) -> Result<Option<String>> {
+        let extract = |job: &crate::MediaJob| -> Option<String> {
+            job.result["messageIds"]
+                .as_array()
+                .and_then(|arr| arr.first())
+                .and_then(|v| v.as_str())
+                .or_else(|| job.result["messageId"].as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
+        let job = self.media_job(account, id)?;
+        if let Some(msg_id) = extract(&job) {
+            return Ok(Some(msg_id));
+        }
+        if job.kind == "sticker_send" {
+            let _ = self.repair_sticker_send(account, id);
+        } else if job.state == "accepted" {
+            let _ = self.project_media_send_receipts(account, id);
+        }
+        let refreshed = self.media_job(account, id)?;
+        Ok(extract(&refreshed))
     }
 }
 fn hex_string(bytes: &[u8]) -> String {
@@ -5754,6 +5766,7 @@ mod tests {
         }
     }
     #[test]
+    #[expect(clippy::too_many_lines)]
     fn saved_sticker_and_profile_errors_classify_and_record_safe_diagnostics() {
         for code in [
             "custom_stickers_rejected",
@@ -8485,6 +8498,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines)]
     fn wecom_tp_download_writes_back_to_official_profile_and_redacts_secrets() {
         use md5::Digest;
         use std::collections::BTreeMap;
@@ -8839,6 +8853,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[expect(clippy::too_many_lines)]
     async fn cdn_transcoded_original_image_downloads_and_writes_back_to_official_profile() {
         use md5::Digest;
         use std::collections::BTreeMap;

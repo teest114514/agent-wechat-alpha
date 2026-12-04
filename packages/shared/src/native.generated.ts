@@ -1326,7 +1326,7 @@ cardKind: ContactCardKind,
  */
 nickname?: string,
 /**
- * Contact username carried on the card. Omitted when absent.
+ * Contact username carried on the card. Opaque `@stranger` tokens are omitted.
  */
 username?: string,
 /**
@@ -1344,7 +1344,27 @@ verified?: boolean,
 /**
  * Certification description carried on an Official Account card. Omitted when absent.
  */
-certInfo?: string, } | { "kind": "call",
+certInfo?: string,
+/**
+ * Region text formatted from city and province when carried on the card. Omitted when absent.
+ */
+region?: string,
+/**
+ * Resolved canonical local contact ID when the card matches a saved contact or the signed-in account.
+ */
+contactId?: string,
+/**
+ * True when the card represents the signed-in account itself. Omitted otherwise.
+ */
+isSelf?: boolean,
+/**
+ * True when an avatar image is available through the message card-avatar or contact avatar route.
+ */
+avatarAvailable?: boolean,
+/**
+ * Account-bound opaque handle accepted by `POST /contacts/requests` for adding an unsaved personal card. Populated on single-message reads when eligible.
+ */
+recipientRef?: string, } | { "kind": "call",
 /**
  * Whether the call record represents a video or voice call.
  */
@@ -2409,6 +2429,116 @@ description?: string,
  * port or fragment.
  */
 thumbnailUrl?: string, };
+export type ContactCardSendRequest = { "kind": "contact_card",
+/**
+ * ID of the chat to send to.
+ */
+threadId: string,
+/**
+ * Contact username to share (`"self"` for the signed-in account, a `wxid_*` contact,
+ * or a `gh_*` Official Account).
+ */
+contactId: string, };
+export type MessageForwardMode = "separate" | "combine";
+export type MessageForwardRequest = {
+/**
+ * Target chat ID (`wxid_*`, `@chatroom`, `filehelper`, etc.).
+ */
+destination: string,
+/**
+ * Ordered, non-empty list of local opaque message IDs to forward (1..=100, unique).
+ */
+messageIds: Array<string>,
+/**
+ * Optional source chat ID guard. When provided, every referenced message must belong to this thread.
+ */
+sourceThreadId?: string,
+/**
+ * Forwarding mode (`separate` or `combine`).
+ */
+mode: MessageForwardMode,
+/**
+ * Optional chat-history title override for `combine` mode. Rejected when `mode` is `separate`.
+ */
+title?: string,
+/**
+ * Optional trailing comment message sent after the forwarded message(s).
+ */
+note?: string, };
+export type MessageForwardItemOutcome = {
+/**
+ * Zero-based sequential step index within this forward operation.
+ */
+index: number,
+/**
+ * Step kind: `message`, `combined_record`, or `note`.
+ */
+kind: string,
+/**
+ * Source message IDs represented by this outgoing step (empty for a trailing `note`).
+ */
+sourceMessageIds: Array<string>,
+/**
+ * Current item state: `queued`, `submitting`, `accepted`, `failed`, `cancelled`, or `needs_review`.
+ */
+state: string,
+/**
+ * Persisted client message identifier used for submission and correlation.
+ */
+clientId: string,
+/**
+ * Server-assigned message ID once WeChat accepts the step, or null until accepted.
+ */
+serverId: string | null,
+/**
+ * Projected local message ID in the official profile once written, or null until projected.
+ */
+localMessageId: string | null,
+/**
+ * Machine-readable error code when this item failed or needs review, or null otherwise.
+ */
+errorCode: string | null, };
+export type MessageForwardResult = {
+/**
+ * Target chat ID that received or will receive the forwarded message(s).
+ */
+destination: string,
+/**
+ * Source chat ID guard or resolved source thread when all messages share one thread.
+ */
+sourceThreadId: string | null,
+/**
+ * Forwarding mode (`separate` or `combine`).
+ */
+mode: MessageForwardMode,
+/**
+ * Ordered source message IDs requested for forwarding.
+ */
+messageIds: Array<string>,
+/**
+ * True when some steps were accepted while a later step failed, was cancelled, or needs review.
+ */
+partial: boolean,
+/**
+ * Aggregate remote submission state: `not_attempted`, `unknown`, `accepted`, `partial`, or `rejected`.
+ */
+remoteOutcome: string,
+/**
+ * Official-profile writeback status: `pending`, `complete`, `partial`, or `not_applicable`.
+ */
+profileProjection: string,
+/**
+ * Optional machine-readable error or status code for the overall operation.
+ */
+code?: string,
+/**
+ * True when a `needs_review` operation was expired by retention without further network I/O.
+ */
+reviewExpired?: boolean,
+/**
+ * Ordered per-step outcomes matching each outgoing message and optional trailing note.
+ */
+items: Array<MessageForwardItemOutcome>, };
 export type NativeRecallRequest = {
 /**
  * The message's `serverId`, copied as a string. The recall is refused if it does not match the

@@ -13,14 +13,16 @@ import {
 } from "@agent-wechat/shared";
 import type { Connection } from "./connection.ts";
 import {
+  addableGroupContacts,
   GroupMutations,
   groupEnded,
   type GroupAction,
 } from "./group-creation.ts";
 import { matchesPeerQuery } from "./peer-search.ts";
+import type { ContactCardTarget } from "./contact-requests.tsx";
 import { HubAvatar } from "./avatars.tsx";
 import { richText, t } from "./i18n.ts";
-import { Button } from "./ui.tsx";
+import { Button, Icon } from "./ui.tsx";
 import { inventory, pause, readableError } from "./session.ts";
 
 function groupLabel(action: GroupAction["action"]): string {
@@ -141,11 +143,13 @@ export function GroupSettings({
   account,
   groupId,
   title,
+  onOpenContact,
 }: {
   connection: Connection;
   account: string;
   groupId: string;
   title: string;
+  onOpenContact?: (contact: ContactCardTarget) => void;
 }) {
   const session = connection.session;
   const state = useSyncExternalStore(session.subscribe, session.snapshot);
@@ -315,24 +319,24 @@ export function GroupSettings({
     await model.run(input);
   }
   const contactsById = new Map(state.contacts.map((contact) => [contact.id, contact]));
-  const memberIds = new Set(members.map((member) => member.id));
   const choices = mode === "remove_members"
-    ? members.map((member) => {
+    ? members.filter((member) => member.id !== own).map((member) => {
         const contact = contactsById.get(member.id);
         return {
           ...member,
-          displayName: member.roomDisplayName || member.displayName || contact?.displayName || member.id,
+          label: member.roomDisplayName || member.displayName || contact?.displayName || member.id,
           remark: contact?.remark,
           nickname: member.nickname || contact?.nickname,
           alias: member.alias || contact?.alias,
         };
       })
-    : state.contacts.filter((contact) =>
-        contact.id !== "filehelper" && !contact.id.endsWith("@chatroom") && !memberIds.has(contact.id),
-      ).map((contact) => ({ ...contact, roomDisplayName: null }));
-  const visible = choices.filter((item) => item.id !== own &&
-    matchesPeerQuery([item.displayName, item.roomDisplayName, item.remark, item.nickname, item.alias, item.username, item.id], query),
-  );
+    : addableGroupContacts(state.contacts, members, own).map((contact) => ({
+        ...contact, roomDisplayName: null, label: contact.displayName || contact.id,
+      }));
+  const visible = choices.filter((item) => matchesPeerQuery(
+    [item.label, item.displayName, item.roomDisplayName, item.remark, item.nickname, item.alias, item.username, item.id],
+    query,
+  ));
   const textMode = mode === "rename" || mode === "my_name";
   const memberMode = mode === "add_members" || mode === "remove_members";
   const blocked = !mode || mode === "result" || !enabled(mode) || refreshing;
@@ -460,20 +464,60 @@ export function GroupSettings({
             </button>
           </div>
         </div>
-        {members.map((member) => (
-          <div key={member.id} className="member">
-            <HubAvatar
-              connection={connection}
-              account={account}
-              username={member.username || member.id}
-              name={member.displayName || member.id}
-            />
-            <span>
-              {member.roomDisplayName || member.displayName || member.username}
-              {member.id === own && <small> {t("groupSettings.you")}</small>}
-            </span>
-          </div>
-        ))}
+        {members.map((member) => {
+          const isSelf = member.id === own;
+          const label =
+            member.roomDisplayName ||
+            member.displayName ||
+            member.username ||
+            member.id;
+          const content = (
+            <>
+              <HubAvatar
+                connection={connection}
+                account={account}
+                username={member.username || member.id}
+                name={member.displayName || member.id}
+              />
+              <span>
+                {label}
+                {isSelf && <small> {t("groupSettings.you")}</small>}
+              </span>
+            </>
+          );
+          if (isSelf || member.id === "filehelper" || !onOpenContact) {
+            return (
+              <div key={member.id} className="member">
+                {content}
+              </div>
+            );
+          }
+          return (
+            <button
+              key={member.id}
+              type="button"
+              className="member member-button"
+              aria-label={t("contactsUi.detailsFor", { name: label })}
+              title={t("contactsUi.detailsFor", { name: label })}
+              onClick={() =>
+                onOpenContact({
+                  id: member.id,
+                  displayName:
+                    member.nickname ||
+                    member.displayName ||
+                    member.roomDisplayName ||
+                    member.username ||
+                    member.id,
+                  nickname: member.nickname,
+                  alias: member.alias,
+                })
+              }
+            >
+              {content}
+              <Icon name="chevron" />
+            </button>
+          );
+        })}
       </div>
       {mode && (
         <div className="overlay-backdrop" onClick={() => setMode(null)}>
@@ -587,17 +631,17 @@ export function GroupSettings({
                             connection={connection}
                             account={account}
                             username={item.id}
-                            name={item.displayName || item.id}
+                            name={item.label}
                           />
                           <span>
-                            {item.displayName || item.id}
+                            {item.label}
                             {[...new Set([item.remark, item.nickname])]
-                              .filter((name) => name && name !== item.displayName)
+                              .filter((name) => name && name !== item.label)
                               .map((name) => <small className="peer-secondary" key={name}>{name}</small>)}
                           </span>
                           <input
                             type="checkbox"
-                            aria-label={t("groupSettings.select", { value: item.displayName || item.id })}
+                            aria-label={t("groupSettings.select", { value: item.label })}
                             checked={selected.includes(item.id)}
                             disabled={
                               !selected.includes(item.id) &&

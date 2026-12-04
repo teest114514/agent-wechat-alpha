@@ -14,7 +14,7 @@ pub(crate) fn migrate(db: &mut Connection) -> Result<()> {
     Ok(())
 }
 /// The account `control.sqlite` schema version after every migration.
-pub const ACCOUNT_SCHEMA_VERSION: i64 = 15;
+pub const ACCOUNT_SCHEMA_VERSION: i64 = 16;
 pub fn unix_seconds() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -82,7 +82,7 @@ impl CachedControl {
         Ok(family)
     }
 
-    fn data_version(conn: &Connection) -> rusqlite::Result<i64> {
+    pub(super) fn data_version(conn: &Connection) -> rusqlite::Result<i64> {
         conn.pragma_query_value(None, "data_version", |r| r.get(0))
     }
 
@@ -175,10 +175,7 @@ impl Store {
             expires_at,
             revoked: false,
         };
-        let db = self
-            .db
-            .lock()
-            .map_err(|_| anyhow::anyhow!("registry lock poisoned"))?;
+        let db = self.registry()?;
         db.execute(
             "INSERT INTO access_tokens VALUES(?1,?2,?3,?4,?5,?6,0)",
             params![
@@ -193,10 +190,7 @@ impl Store {
         Ok(token)
     }
     pub fn access_tokens(&self) -> Result<Vec<AccessToken>> {
-        let db = self
-            .db
-            .lock()
-            .map_err(|_| anyhow::anyhow!("registry lock poisoned"))?;
+        let db = self.registry()?;
         let mut q=db.prepare("SELECT id,name,digest,accounts_json,scopes_json,expires_at,revoked FROM access_tokens ORDER BY id")?;
         let rows = q.query_map([], |r| {
             let a: String = r.get(3)?;
@@ -214,10 +208,7 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
     pub fn revoke_token(&self, id: &str) -> Result<bool> {
-        let db = self
-            .db
-            .lock()
-            .map_err(|_| anyhow::anyhow!("registry lock poisoned"))?;
+        let db = self.registry()?;
         Ok(db.execute("UPDATE access_tokens SET revoked=1 WHERE id=?1", [id])? > 0)
     }
     pub fn account(&self, id: &str) -> Result<Account> {
@@ -251,10 +242,7 @@ impl Store {
     }
     pub fn keys_file(&self, id: &str) -> Result<Option<PathBuf>> {
         self.account(id)?;
-        let db = self
-            .db
-            .lock()
-            .map_err(|_| anyhow::anyhow!("registry lock poisoned"))?;
+        let db = self.registry()?;
         let mut stmt = db.prepare("SELECT keys_file FROM account_settings WHERE account_id=?1")?;
         let mut rows = stmt.query([id])?;
         Ok(rows
@@ -269,33 +257,63 @@ impl Store {
         if !m.is_file() || !wechat_platform::private_path(&path)? {
             bail!("keys file must be an owner-only regular file");
         }
-        let db = self
-            .db
-            .lock()
-            .map_err(|_| anyhow::anyhow!("registry lock poisoned"))?;
+        let db = self.registry()?;
         Self::require_registered(&db, id)?;
         db.execute("INSERT INTO account_settings(account_id,keys_file) VALUES(?1,?2) ON CONFLICT(account_id) DO UPDATE SET keys_file=excluded.keys_file",params![id,path.to_str().context("keys path must be UTF-8")?])?;
         Ok(())
+    }
+    pub(crate) fn is_fatal_control_error(error: &anyhow::Error) -> bool {
+        error.chain().any(|cause| {
+            cause.is::<std::io::Error>()
+                || matches!(
+                    cause.downcast_ref::<rusqlite::Error>(),
+                    Some(rusqlite::Error::SqliteFailure(err, _))
+                        if matches!(
+                            err.code,
+                            rusqlite::ErrorCode::DatabaseCorrupt
+                                | rusqlite::ErrorCode::NotADatabase
+                                | rusqlite::ErrorCode::SystemIoFailure
+                                | rusqlite::ErrorCode::DiskFull
+                                | rusqlite::ErrorCode::CannotOpen
+                                | rusqlite::ErrorCode::ReadOnly
+                        )
+                )
+        })
     }
     pub(crate) fn control<T>(
         &self,
         id: &str,
         f: impl FnOnce(&mut Connection) -> Result<T>,
     ) -> Result<T> {
+        self.control_inner(id, false, f)
+    }
+
+    pub(crate) fn control_in_wal<T>(
+        &self,
+        id: &str,
+        f: impl FnOnce(&mut Connection) -> Result<T>,
+    ) -> Result<T> {
+        self.control_inner(id, true, f)
+    }
+
+    fn control_inner<T>(
+        &self,
+        id: &str,
+        enter_wal: bool,
+        f: impl FnOnce(&mut Connection) -> Result<T>,
+    ) -> Result<T> {
         if let Some(snapshot) = &self.snapshot {
             anyhow::ensure!(snapshot.account == id, "read snapshot account mismatch");
-            let mut db = snapshot
+            let mut guard = snapshot
                 .control
                 .lock()
                 .map_err(|_| anyhow::anyhow!("read snapshot unavailable"))?;
-            return f(&mut db);
+            let db = guard.as_mut().context("store is closed")?;
+            return f(db);
         }
         self.account(id)?;
         // Serialize sidecar operations through the store lock as well as SQLite.
-        let guard = self
-            .db
-            .lock()
-            .map_err(|_| anyhow::anyhow!("registry lock poisoned"))?;
+        let guard = self.registry()?;
         // Recheck after taking the registry lock: a removal may have raced admission.
         Self::require_registered(&guard, id)?;
         let path = self.account_dir(id)?.join("agent/control.sqlite");
@@ -313,19 +331,40 @@ impl Store {
             // newly installed journals need not change SQLite's data_version.
             let reusable = entry.path == path
                 && entry.identity == identity
-                && CachedControl::stamp_family(&path, &m)
-                    .is_ok_and(|family| family == entry.family)
+                && admitted
+                    .admission
+                    .get(&path)
+                    .is_some_and(|known| known.unchanged(&path).unwrap_or(false))
                 && CachedControl::data_version(&entry.conn).is_ok_and(|v| v == entry.data_version);
             if !reusable {
                 entry.prevent_close_checkpoint()?;
+                admitted.admission.remove(&path);
                 admitted.control_conns.remove(id);
             }
         }
         if !admitted.control_conns.contains_key(id) {
+            if admitted.control_conns.len() >= 64 {
+                if let Some((_, evicted)) = admitted.control_conns.pop_first() {
+                    let evicted_path = evicted.path.clone();
+                    let _ =
+                        Self::close_cached_control(&evicted_path, evicted, &mut admitted.admission);
+                }
+            }
             let conn = self.open_account_control(id, &path, &admitted.admission)?;
-            let data_version = CachedControl::data_version(&conn)?;
-            let family = CachedControl::stamp_family(&path, &fs::symlink_metadata(&path)?)?;
-            crate::admission::remember(&mut admitted.admission, &path)?;
+            let admitted_entry = (|| -> Result<_> {
+                let data_version = CachedControl::data_version(&conn)?;
+                let family = CachedControl::stamp_family(&path, &fs::symlink_metadata(&path)?)?;
+                crate::admission::remember(&mut admitted.admission, &path)?;
+                Ok((data_version, family))
+            })();
+            let (data_version, family) = match admitted_entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    admitted.admission.remove(&path);
+                    Self::close_without_checkpoint(conn);
+                    return Err(error);
+                }
+            };
             admitted.control_conns.insert(
                 id.to_owned(),
                 CachedControl {
@@ -337,36 +376,69 @@ impl Store {
                 },
             );
         }
-        let entry = admitted
+        let mut entry = admitted
             .control_conns
-            .get_mut(id)
+            .remove(id)
             .expect("control connection cached");
+        if enter_wal {
+            let establish_wal = (|| -> Result<()> {
+                let mode: String = entry
+                    .conn
+                    .pragma_query_value(None, "journal_mode", |r| r.get(0))?;
+                if !mode.eq_ignore_ascii_case("wal") {
+                    entry.conn.pragma_update(None, "journal_mode", "WAL")?;
+                    // Entering WAL can move SQLite's data_version on this handle.
+                    // Reset the baseline only for this controlled mode transition.
+                    entry.data_version = CachedControl::data_version(&entry.conn)?;
+                }
+                Ok(())
+            })();
+            if let Err(error) = establish_wal {
+                admitted.admission.remove(&path);
+                Self::close_without_checkpoint(entry.conn);
+                return Err(error);
+            }
+        }
         let before_changes = entry.conn.total_changes();
         let result = f(&mut entry.conn);
         let after_changes = entry.conn.total_changes();
-        let version = CachedControl::data_version(&entry.conn);
-        let external_change = !version.as_ref().is_ok_and(|v| *v == entry.data_version);
-        if let Ok(version) = version {
-            entry.data_version = version;
-        }
         let family = fs::symlink_metadata(&path)
             .map_err(anyhow::Error::from)
-            .and_then(|m| CachedControl::stamp_family(&path, &m));
-        if external_change || family.is_err() {
-            // Do not turn an already committed write into a reported failure.
-            let _ = entry.prevent_close_checkpoint();
-            admitted.control_conns.remove(id);
-        } else if result.is_err()
-            || !entry.conn.is_autocommit()
-            || (family.as_ref().is_ok_and(|family| family != &entry.family)
-                && !entry
-                    .conn
-                    .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
-                    .is_ok_and(|version| version == ACCOUNT_SCHEMA_VERSION))
-        {
-            admitted.control_conns.remove(id);
-        } else if let Ok(family) = family {
+            .and_then(|m| {
+                anyhow::ensure!(
+                    control_file_identity(&m) == entry.identity,
+                    "account sidecar replaced"
+                );
+                CachedControl::stamp_family(&path, &m)
+            });
+        let reusable = CachedControl::data_version(&entry.conn)
+            .is_ok_and(|v| v == entry.data_version)
+            && entry.conn.is_autocommit()
+            && !result.as_ref().is_err_and(Self::is_fatal_control_error);
+        let keep = if let Ok(family) = family {
+            let keep = reusable
+                && (family == entry.family
+                    || (entry
+                        .conn
+                        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+                        .is_ok_and(|version| version == ACCOUNT_SCHEMA_VERSION)))
+                // SQLite may update a mapped SHM page before its metadata is
+                // flushed. Refresh the remembered digest even on a read.
+                && crate::admission::remember(&mut admitted.admission, &path).is_ok();
             entry.family = family;
+            keep
+        } else {
+            false
+        };
+        if keep {
+            admitted.control_conns.insert(id.to_owned(), entry);
+        } else {
+            // Do not turn an already committed write into a reported failure.
+            admitted.admission.remove(&path);
+            Self::close_without_checkpoint(entry.conn);
+            if wechat_platform::use_current_user_default_owner().is_err() {
+                let _ = crate::admission::reclaim_companions(&path);
+            }
         }
         if after_changes > before_changes {
             admitted.bump_epoch(id);
@@ -501,11 +573,23 @@ impl Store {
             tx.execute_batch(include_str!("../migrations/account/V015__retired_keys.sql"))?;
             tx.commit()?;
         }
+        if version < 16 {
+            let tx = db.transaction()?;
+            tx.execute_batch(include_str!(
+                "../migrations/account/V016__message_forwards.sql"
+            ))?;
+            tx.commit()?;
+        } else {
+            // Legacy Alpha also used version 16. Its recognized extension
+            // layout is handled by admission; unknown v16 layouts fail closed.
+            db.prepare("SELECT operation_id, key_hash, request_hash, phase, step, encrypted_request, encrypted_receipts FROM message_forwards LIMIT 0")
+                .context("unsupported account sidecar schema")?;
+        }
         Ok(())
     }
     pub fn protected_state_exists(&self) -> Result<bool> {
         for account in self.accounts()? {
-            if self.control(&account.id,|db|Ok(db.query_row("SELECT (SELECT count(*) FROM runtime WHERE key NOT GLOB 'retention-day:*')+(SELECT count(*) FROM outbox)+(SELECT count(*) FROM apply_intents)+(SELECT count(*) FROM media_sources)+(SELECT count(*) FROM media_jobs)+(SELECT count(*) FROM media_assets)+(SELECT count(*) FROM pagination_views)+(SELECT count(*) FROM message_recalls)+(SELECT count(*) FROM outgoing_recalls)+(SELECT count(*) FROM group_mutations)+(SELECT count(*) FROM contact_mutations)+(SELECT count(*) FROM call_sessions)+(SELECT count(*) FROM call_actions)",[],|r|r.get::<_,i64>(0))?>0))? {return Ok(true);}
+            if self.control(&account.id,|db|Ok(db.query_row("SELECT (SELECT count(*) FROM runtime WHERE key NOT GLOB 'retention-day:*')+(SELECT count(*) FROM outbox)+(SELECT count(*) FROM apply_intents)+(SELECT count(*) FROM media_sources)+(SELECT count(*) FROM media_jobs)+(SELECT count(*) FROM media_assets)+(SELECT count(*) FROM pagination_views)+(SELECT count(*) FROM message_recalls)+(SELECT count(*) FROM outgoing_recalls)+(SELECT count(*) FROM group_mutations)+(SELECT count(*) FROM contact_mutations)+(SELECT count(*) FROM message_forwards)+(SELECT count(*) FROM call_sessions)+(SELECT count(*) FROM call_actions)",[],|r|r.get::<_,i64>(0))?>0))? {return Ok(true);}
         }
         Ok(false)
     }
@@ -1596,7 +1680,7 @@ mod runtime_prefix_tests {
             .stage_sync("test", "old", b"old sealed commands", b"message cursor")
             .unwrap();
         store.control("test", |db| {
-            db.execute_batch("ALTER TABLE media_assets DROP COLUMN payload_file;ALTER TABLE media_assets DROP COLUMN profile_key;ALTER TABLE media_sources DROP COLUMN payload_file;DROP TABLE call_actions;DROP TABLE call_sessions;DROP INDEX apply_intents_stream;ALTER TABLE apply_intents DROP COLUMN stream;DROP TABLE contact_mutations;DROP TABLE retired_keys;PRAGMA user_version=7;")?;
+            db.execute_batch("ALTER TABLE media_assets DROP COLUMN payload_file;ALTER TABLE media_assets DROP COLUMN profile_key;ALTER TABLE media_sources DROP COLUMN payload_file;DROP TABLE call_actions;DROP TABLE call_sessions;DROP INDEX apply_intents_stream;ALTER TABLE apply_intents DROP COLUMN stream;DROP TABLE contact_mutations;DROP TABLE retired_keys;DROP TABLE message_forwards;PRAGMA user_version=7;")?;
             Ok(())
         }).unwrap();
         drop(store);

@@ -77,6 +77,7 @@ payloads! {
     "RoomQuery" => crate::RoomQuery,
     "EventQuery" => crate::EventQuery,
     "SendKeyQuery" => crate::actions::SendKeyQuery,
+    "ForwardKeyQuery" => crate::forwards::ForwardKeyQuery,
     "GroupMutationKeyQuery" => crate::groups::GroupMutationKeyQuery,
     "ContentQuery" => crate::media::ContentQuery,
     "OfficialProfileRequest" => wechat_core::OfficialProfileRequest,
@@ -87,6 +88,8 @@ payloads! {
     "MediaSendRequest" => wechat_core::MediaSendRequest,
     "StickerSendRequest" => wechat_core::StickerSendRequest,
     "ShareSendRequest" => wechat_core::ShareSendRequest,
+    "ContactCardSendRequest" => wechat_core::ContactCardSendRequest,
+    "MessageForwardRequest" => wechat_core::MessageForwardRequest,
     "MediaJob" => wechat_core::media_types::MediaJob,
     "MediaAsset" => wechat_core::media_types::MediaAsset,
     "AccountSettings" => wechat_store::AccountSettings,
@@ -289,10 +292,9 @@ fn param_doc(path: &str, name: &str) -> String {
         "id" => {
             let before = path.split("/{id}").next().unwrap_or("");
             match before.rsplit('/').next().unwrap_or("") {
-                "tokens" | "access-tokens" => "Token ID.",
+                "tokens" => "Token ID.",
                 "operations" => "Operation ID.",
                 "contact-requests" => "Opaque friend request conversation ID from list/get.",
-                "login-attempts" => "Login attempt ID.",
                 "threads" => "Chat ID.",
                 "messages" => "Message ID.",
                 "avatars" | "contacts" => "Contact ID.",

@@ -1,12 +1,17 @@
-import { OmniSearch, FriendRequests, ContactDetails, ContactDetailDialog, contactSelectionKey, useContactRequests, type RequestSelection } from "./contact-requests.tsx";
+import {
+  FriendRequests,
+  contactSelectionKey,
+  useContactRequests,
+  type ContactCardTarget,
+  type RequestSelection,
+} from "./contact-requests.tsx";
+import { ContactDetailDialog } from "./contact-detail-dialog.tsx";
+import { OmniSearch } from "./omni-search.tsx";
 import "./contact-requests.css";
 import { ConversationRow } from "./conversation-row.tsx";
 import { ConversationFilterBar } from "./conversation-filter-bar.tsx";
 import { conversationUnreadCounts, savedConversationCategories } from "./conversation-filters.ts";
-import { ThreadPinSwitch } from "./thread-pinning.tsx";
-import { ThreadNotifications } from "./thread-notifications.tsx";
-import { emojiText } from "./emoji-text.ts";
-import { formatLocale, richText, t, useLanguage } from "./i18n.ts";
+import { richText, t, useLanguage } from "./i18n.ts";
 import {
   SupportPrompt,
   SupportSettingsLinks,
@@ -26,7 +31,6 @@ import {
 } from "./desktop.ts";
 import { DesktopWelcome, DesktopPreferences } from "./desktop-ui.tsx";
 import { LocalCacheSettings } from "./local-cache-settings.tsx";
-import { GroupSettings } from "./group-settings.tsx";
 import { createRoot } from "react-dom/client";
 import {
   useCallback,
@@ -36,59 +40,50 @@ import {
   useState,
   useSyncExternalStore,
   type CSSProperties,
-  type FormEvent,
   type PointerEvent as ReactPointerEvent,
-  type ReactNode,
 } from "react";
 import {
   NativeApiError,
+  type MessageForwardMode,
   type NativeMessage,
-  type NativeOperation,
-  isNativeTombstone,
 } from "@agent-wechat/shared";
 import {
   bootstrap,
-  connect,
   control,
-  simulatorClock,
-  previewHubs,
-  type PreviewHub,
   type Connection,
 } from "./connection.ts";
 import {
   accountDisplayName,
   readableError,
-  pause,
   type Account,
-  type PendingSend,
-  inventory,
 } from "./session.ts";
-import { Avatar, Button, Icon, LanguageSelect, Logo, Welcome } from "./ui.tsx";
-import { HistorySearch } from "./history-search.ts";
-import { MediaCard, PendingAttachments } from "./media.tsx";
+import { Button, ErrorNotice, Icon, LanguageSelect, Logo, Welcome } from "./ui.tsx";
+import { PendingAttachments } from "./media.tsx";
 import { messageDate as date, messageTime as time } from "./message-time.ts";
-import { PendingMessage, type PendingStatus } from "./pending-send.tsx";
 import { AttachmentPicker, AttachmentTray } from "./attachment-picker.tsx";
 import { StickerPicker, StickerDraftPreview, waitStickerJob, type StickerDraft } from "./stickers.tsx";
+import {
+  ContactCardPicker,
+  ContactCardDraftPreview,
+  ShareContactCardDialog,
+  waitContactCardSend,
+} from "./contact-cards.tsx";
+import {
+  shouldResetContactCardSendKey,
+  type ContactCardDraft,
+  type ShareCardAttempt,
+  type ShareCardTarget,
+} from "./contact-card-helpers.ts";
 import { sendAttachmentBatch } from "./attachment-drafts.ts";
 import { ComposerHelp } from "./composer-help.tsx";
 import { ConversationAvatar, HubAvatar } from "./avatars.tsx";
 import { conversationName } from "./thread-preview.ts";
-import {
-  messagePresentation,
-  recallText,
-  textMessageLink,
-} from "./message-presentation.ts";
-import { MessageSummaryCard } from "./message-summary.tsx";
 import { AccountSettings, ProfileDialog } from "./account-settings.tsx";
 import { NewChat } from "./new-chat.tsx";
-import { QuotedReply } from "./quoted-reply.tsx";
-import { quotedText } from "./quote-preview.ts";
 import { PhotoViewer } from "./photo-viewer.tsx";
 import { router, useHash, useRoute } from "./router.ts";
 import {
   formatRoute,
-  isAccountRoute,
   isChatsRoute,
   isViewRoute,
   parseRoute,
@@ -97,15 +92,13 @@ import {
   type ViewRoute,
 } from "./routes.ts";
 import { conversationAvailable } from "./route-targets.ts";
-import { openWhenFree, waitForSignIn, type LoginStrategyChoice, type OpenedLogin } from "./login-attempt.ts";
 import { RouteMessage } from "./route-message.tsx";
-import { MessageActions } from "./message-actions.tsx";
 import { ReplyContext } from "./reply-context.ts";
 import { canReply } from "./reply.ts";
-import {
-  ConversationNavigation,
-  useConversationNavigation,
-} from "./conversation-navigation.tsx";
+import { ForwardContext } from "./forward-context.ts";
+import { canForwardMessage, type ForwardAttempt } from "./forward-helpers.ts";
+import { ForwardMessagesDialog, ForwardSelectionBar } from "./forward-messages.tsx";
+import { ConversationNavigation } from "./conversation-navigation.tsx";
 import {
   ConversationScroll,
   ConversationItem,
@@ -115,7 +108,6 @@ import "./onboarding.css";
 import "./client.css";
 import "./calls/calls.css";
 import {
-  CallDetailActions,
   CallHeaderActions,
   CallInlineBanners,
   CallStage,
@@ -129,12 +121,12 @@ import {
 import type { CallControllerState } from "./calls/call-controller.ts";
 const NOOP_SUBSCRIBE = () => () => {};
 const NULL_CALL_SNAPSHOT = (): CallControllerState | null => null;
-import { SharedLink } from "./shared-link.tsx";
-import { LocationMessage } from "./location-message.tsx";
-import { SystemNotice } from "./system-notice.tsx";
 import { MentionEditor } from "./mention-editor.tsx";
 import { allMentionProblem, canMentionAll, removeAllMentions, validMentionTokens, type MentionToken } from "./mentions.ts";
 import * as alpha from "./alpha/index.ts";
+import { ConnectionForm, Login } from "./login.tsx";
+import { Message, MessageDate, Pending, ReplyPreview, SearchResults } from "./chat-message.tsx";
+import { Details } from "./conversation-details.tsx";
 const EMPTY_MENTIONS: MentionToken[] = [];
 
 function useTheme() {
@@ -172,14 +164,6 @@ function homeRoute(connection: Connection, accounts: Account[]): Exclude<Route, 
   return returning
     ? { name: connection.cache.view(returning.id).section === "contacts" ? "contacts" : "chats", server, account: returning.id }
     : { name: "accounts", server };
-}
-function ErrorNotice({ children }: { children: ReactNode }) {
-  return (
-    <div className="connection-error" role="alert">
-      <Icon name="help" />
-      <span>{children}</span>
-    </div>
-  );
 }
 function App() {
   useEffect(() => desktop ? installDesktopLinks() : undefined, []);
@@ -279,127 +263,6 @@ function App() {
         if (desktop) setConnection(null);
       }}
     />
-  );
-}
-function ConnectionForm({
-  onConnect,
-  error: initialError,
-  onBack,
-  initialEndpoint,
-}: {
-  onConnect: (c: Connection) => void;
-  error: string;
-  onBack?: () => void;
-  initialEndpoint?: string;
-}) {
-  const [endpoint, setEndpoint] = useState(initialEndpoint ?? location.origin),
-    [token, setToken] = useState("");
-  const [error, setError] = useState(initialError),
-    [busy, setBusy] = useState(false),
-    [show, setShow] = useState(false);
-  const [hubs, setHubs] = useState<PreviewHub[]>([]);
-  useEffect(() => {
-    let cancelled = false;
-    void previewHubs().then(value => { if (!cancelled) setHubs(value); }).catch(() => {});
-    return () => { cancelled = true; };
-  }, []);
-  async function submit(event: FormEvent) {
-    event.preventDefault();
-    if (busy) return;
-    setBusy(true);
-    setError("");
-    try {
-      const remembered =
-        import.meta.env.DEV && new URL(endpoint).origin === location.origin
-          ? await bootstrap(token)
-          : null;
-      const connection = remembered ?? (await connect(endpoint, token));
-      setToken("");
-      onConnect(connection);
-    } catch (e) {
-      setError(readableError(e));
-    } finally {
-      setBusy(false);
-    }
-  }
-  return (
-    <Welcome simulator={false}>
-      {onBack && (
-        <button
-          className="step-back"
-          type="button"
-          disabled={busy}
-          onClick={onBack}
-        >
-          <Icon name="back" /> {t("main.back")}
-        </button>
-      )}
-      <div className="welcome-heading">
-        <h1>
-          {t("main.connectAgentWechatHub")}
-        </h1>
-        <p>
-          {t("main.enterAddressAccessKeyAgent")}
-        </p>
-      </div>
-      {hubs.length > 1 && <div className="preview-hubs" aria-label={t("main.previewHubs")}>
-        {hubs.map(hub => <button key={hub.id} type="button" className="secondary" disabled={busy}
-          onClick={() => {
-            setBusy(true); setError("");
-            void bootstrap(undefined, hub.id).then(value => {
-              if (!value) throw Error(t("main.reopenPrivatePreviewLinkChoose"));
-              onConnect(value);
-            }).catch(e => setError(readableError(e))).finally(() => setBusy(false));
-          }}>{hub.name}</button>)}
-      </div>}
-      <form onSubmit={submit}>
-        <div className="remote-fields">
-          <label htmlFor="hub-address">
-            {t("main.agentWechatHubAddress")}
-          </label>
-          <div className="connection-input">
-            <Icon name="server" />
-            <input
-              id="hub-address"
-              type="url"
-              required
-              value={endpoint}
-              onChange={(e) => setEndpoint(e.target.value)}
-              autoComplete="off"
-            />
-          </div>
-          <label htmlFor="hub-key">
-            {t("main.agentWechatHubAccessKey")}
-          </label>
-          <div className="connection-input">
-            <input
-              id="hub-key"
-              type={show ? "text" : "password"}
-              required
-              value={token}
-              onChange={(e) => setToken(e.target.value)}
-              autoComplete="off"
-            />
-            <button type="button" onClick={() => setShow(!show)}>
-              {show ? t("main.hide") : t("main.show")}
-            </button>
-          </div>
-        </div>
-        {error && <ErrorNotice>{error}</ErrorNotice>}
-        <button className="continue-button" disabled={busy}>
-          {busy ? t("main.connecting") : t("main.connect")}{" "}
-          <Icon name="chevron" />
-        </button>
-      </form>
-      <details className="hub-help">
-        <summary>
-          {t("main.useDeviceAgentWechatHub")}
-        </summary>
-        <p>
-          {richText("main.localDevHelp", { command: <code>pnpm client:dev</code> })}
-        </p>
-      </details>
-    </Welcome>
   );
 }
 function Client({
@@ -802,384 +665,6 @@ function Client({
     />
   );
 }
-function Login({
-  connection,
-  account,
-  signedIn,
-  cancel,
-  start,
-}: {
-  connection: Connection;
-  account: string;
-  signedIn: () => Promise<void>;
-  cancel: () => void;
-  /**
-   * True when the person chose to sign in (they opened this account's sign-in
-   * page). False when a sign-out brought the screen up: then nothing is sent
-   * until they choose to sign in, since a trusted computer can sign in without
-   * the phone and they may have signed in somewhere else on purpose.
-   */
-  start: boolean;
-}) {
-  const [started, setStarted] = useState(start),
-    // A sign-out brought the screen up and nothing is running: wait for a choice.
-    [idle, setIdle] = useState(false),
-    [operation, setOperation] = useState<NativeOperation | null>(null),
-    [qr, setQr] = useState(""),
-    [error, setError] = useState(""),
-    [attempt, setAttempt] = useState(0),
-    [strategy, setStrategy] = useState<LoginStrategyChoice>("auto"),
-    // What the running attempt actually does: a resumed or repeated attempt
-    // keeps its own strategy, and an `auto` attempt may or may not show a QR.
-    [used, setUsed] = useState<LoginStrategyChoice>("auto"),
-    [qrShown, setQrShown] = useState(false),
-    // The hub said the account is busy; the attempt is retried shortly.
-    [accountBusy, setAccountBusy] = useState(false),
-    [clock, setClock] = useState<number | null>(null);
-  const [busy, setBusy] = useState(false);
-  const operationId = useRef<string | null>(null);
-  useEffect(() => {
-    const controller = new AbortController();
-    let url = "";
-    const login = connection.loginAttempt(account);
-    const accountSignedIn = async () =>
-      (await connection.session.accounts()).some(
-        (item) => item.id === account && item.authenticated === true,
-      );
-    void (async () => {
-      try {
-        setError("");
-        setOperation(null);
-        setQr("");
-        setQrShown(false);
-        setAccountBusy(false);
-        setIdle(false);
-        // Until the person chooses to sign in, only pick up an attempt that is
-        // already running (for example, after a reload); never start one.
-        const resumed = started ? null : await login.resume();
-        if (!started && !resumed) {
-          if (controller.signal.aborted) return;
-          setIdle(true);
-          // The account may be signed in elsewhere meanwhile; open the chats
-          // then, rather than offering a sign-in it no longer needs.
-          await waitForSignIn({
-            signal: controller.signal,
-            wait: pause,
-            signedIn: accountSignedIn,
-          });
-          if (controller.signal.aborted) return;
-          connection.clearLogout(account);
-          await signedIn();
-          return;
-        }
-        // A busy account (for example, still running the first sync after a
-        // sign-in that just succeeded) refuses a new sign-in for a few seconds.
-        // Open the chats if it is already signed in; otherwise wait and retry.
-        const opened = resumed
-          ? ({ operation: resumed } as OpenedLogin)
-          : await openWhenFree(login, strategy, {
-              signal: controller.signal,
-              wait: pause,
-              waiting: () => setAccountBusy(true),
-              signedIn: accountSignedIn,
-            });
-        if (controller.signal.aborted) {
-          if (opened.operation)
-            await connection.session.client.cancelOperation(account, opened.operation.id);
-          return;
-        }
-        setAccountBusy(false);
-        if (opened.alreadySignedIn) {
-          connection.clearLogout(account);
-          await signedIn();
-          return;
-        }
-        const op = opened.operation;
-        setUsed(login.strategy);
-        operationId.current = op.id;
-        let generation = 0;
-        while (!controller.signal.aborted) {
-          const current = await connection.session.client.operation(
-            account,
-            op.id,
-            controller.signal,
-          );
-          if (controller.signal.aborted) return;
-          setOperation(current);
-          if (connection.simulator) {
-            const now = await simulatorClock().catch(() => null);
-            if (controller.signal.aborted) return;
-            setClock(now);
-          }
-          const result = current.result as {
-            qrAvailable?: boolean;
-            qrGeneration?: number;
-          } | null;
-          if (current.state === "succeeded") {
-            login.complete(op.id);
-            connection.clearLogout(account);
-            operationId.current = null;
-            await signedIn();
-            return;
-          }
-          if (
-            [
-              "failed",
-              "expired",
-              "rejected",
-              "cancelled",
-              "needs_login",
-            ].includes(current.state)
-          ) {
-            login.complete(op.id);
-            operationId.current = null;
-            return;
-          }
-          if (result?.qrAvailable && result.qrGeneration !== generation) {
-            const bytes = await connection.session.client.qr(
-              account,
-              op.id,
-              result.qrGeneration,
-            );
-            if (controller.signal.aborted) return;
-            if (url) URL.revokeObjectURL(url);
-            url = URL.createObjectURL(
-              new Blob([new Uint8Array(bytes).buffer], { type: "image/png" }),
-            );
-            setQr(url);
-            setQrShown(true);
-            generation = result.qrGeneration ?? 1;
-          }
-          await pause(650, controller.signal);
-        }
-      } catch (e) {
-        if (!controller.signal.aborted) setError(readableError(e));
-      }
-    })();
-    return () => {
-      controller.abort();
-      if (url) URL.revokeObjectURL(url);
-      const id = operationId.current;
-      operationId.current = null;
-      if (id)
-        void connection.session.client
-          .cancelOperation(account, id)
-          .catch(() => {});
-    };
-  }, [account, attempt, strategy, started]);
-  const state = operation?.state;
-  const terminal = [
-    "failed",
-    "expired",
-    "rejected",
-    "cancelled",
-    "needs_login",
-  ].includes(state ?? "");
-  // Retrying `auto` repeats the saved sign-in. When it ended without showing a
-  // QR code (refused, or the phone prompt went unanswered or was declined),
-  // offer one for this same account so its profile and chats stay in place.
-  const offerQr = terminal && state !== "cancelled" && used === "auto" && !qrShown;
-  const failure = operation?.result as {
-    code?: string;
-    service?: string;
-    serviceCode?: number;
-  } | null;
-  // Codes, not prose: they identify the refusal in a bug report.
-  const failureDetails =
-    state === "failed"
-      ? [failure?.code, failure?.service, failure?.serviceCode]
-          .filter((part) => part !== undefined && part !== null)
-          .join(" · ")
-      : "";
-  const expiresAt = (operation?.result as { expiresAt?: number } | null)
-    ?.expiresAt;
-  const remaining =
-    typeof expiresAt === "number"
-      ? Math.max(0, expiresAt - (clock ?? Math.floor(Date.now() / 1000)))
-      : null;
-  async function simulate(status: string) {
-    setBusy(true);
-    try {
-      await control({ op: "login", account, status });
-      if (status === "expired") setQr("");
-    } catch {
-      setError(t("main.simulatorControlFailed"));
-    } finally {
-      setBusy(false);
-    }
-  }
-  return (
-    <>
-      <button className="step-back" onClick={cancel}>
-        <Icon name="back" /> {t("main.back")}
-      </button>
-      <div className="welcome-heading">
-        <h1>
-          {idle
-            ? t("main.signWechat")
-            : state === "awaiting_approval"
-            ? t("main.confirmSignWechat")
-            : state === "expired"
-            ? t("main.qrCodeExpired")
-            : terminal
-            ? t("main.signCouldNotFinish")
-            : !qr
-            ? t("main.signing")
-            : t("main.signWechat")}
-        </h1>
-        <p>
-          {idle && !error
-            ? t("main.signInWhenReady")
-            : accountBusy && !error
-            ? t("main.accountBusyTryingAgain")
-            : connection.simulator
-            ? t("main.simulatorQrOnlyCannotSign")
-            : state === "awaiting_approval"
-            ? t("main.openWechatPhoneConfirmSign")
-            : qr
-            ? t("main.wechatPhoneTapThenScan")
-            : terminal
-            ? t("main.trySigningAgain")
-            : t("main.tryingSavedWechatSign")}
-        </p>
-      </div>
-      {!idle && (
-      <div className="account-link-card">
-        {state === "awaiting_approval" ? (
-          <div className="approval-symbol">
-            <Icon name="check" />
-          </div>
-        ) : qr && !terminal ? (
-          <img
-            className="login-qr"
-            src={qr}
-            alt={
-              connection.simulator
-                ? t("main.simulatorSignQrCode")
-                : t("main.wechatSignQrCode")
-            }
-            data-qr-generation={
-              (operation?.result as { qrGeneration?: number } | null)
-                ?.qrGeneration
-            }
-            data-expires-at={expiresAt}
-          />
-        ) : (
-          <p>
-            {terminal
-              ? t("main.tryAgainContinue")
-              : t("main.connecting")}
-          </p>
-        )}
-      </div>
-      )}
-      {qr && !terminal && state !== "awaiting_approval" && (
-        <p className="qr-expiry" role="status">
-          {remaining === 0
-            ? t("main.refreshingCode")
-            : remaining !== null && (!connection.simulator || clock !== null)
-              ? t("main.codeRefreshIn", {
-                  time: `${Math.floor(remaining / 60)}:${String(remaining % 60).padStart(2, "0")}`,
-                })
-              : t("main.codeRefreshSoon")}
-        </p>
-      )}
-      {failureDetails && (
-        <p className="login-failure-details">
-          {t("main.signInFailureDetails", { details: failureDetails })}
-        </p>
-      )}
-      {error && <ErrorNotice>{error}</ErrorNotice>}
-      {idle && !error ? (
-        <>
-          <button
-            className="continue-button"
-            onClick={() => {
-              setStrategy("auto");
-              setStarted(true);
-            }}
-          >
-            {t("main.sign")}
-          </button>
-          <button
-            className="quiet-button"
-            onClick={() => {
-              setStrategy("qr");
-              setStarted(true);
-            }}
-          >
-            {t("main.signInWithQrInstead")}
-          </button>
-        </>
-      ) : terminal || error ? (
-        <>
-          <button
-            className="continue-button"
-            onClick={() => {
-              // Retrying a sign-in that ran (even a resumed one) starts a new
-              // one the same way. An error before any attempt only checks again.
-              if (operation) {
-                setStrategy(used);
-                setStarted(true);
-              }
-              setAttempt((a) => a + 1);
-            }}
-          >
-            {t("main.tryAgain")}
-          </button>
-          {offerQr && (
-            <button
-              className="quiet-button"
-              onClick={() => {
-                setStrategy("qr");
-                setStarted(true);
-                setAttempt((a) => a + 1);
-              }}
-            >
-              {t("main.signInWithQrInstead")}
-            </button>
-          )}
-        </>
-      ) : connection.simulator ? (
-        <div className="sim-phone">
-          <span>{t("main.simulatedPhone")}</span>
-          <button
-            className="continue-button"
-            disabled={busy || !qr}
-            onClick={() =>
-              void simulate(
-                state === "awaiting_approval" ? "approved" : "scanned",
-              )
-            }
-          >
-            {state === "awaiting_approval"
-              ? t("main.simulatePhoneApproval")
-              : t("main.simulateScan")}{" "}
-            <Icon name="chevron" />
-          </button>
-          {state !== "awaiting_approval" && (
-            <details className="sim-login-tools">
-              <summary>
-                {t("main.simulatorTestControls")}
-              </summary>
-              <button
-                className="quiet-button"
-                disabled={busy || !qr}
-                onClick={() => void simulate("expired")}
-              >
-                {t("main.simulateCodeExpiry")}
-              </button>
-            </details>
-          )}
-        </div>
-      ) : (
-        <p className="field-help">
-          {t("main.chatsOpenAutomaticallyAfterSign")}
-        </p>
-      )}
-    </>
-  );
-}
 function Chats({
   connection,
   route,
@@ -1250,7 +735,16 @@ function Chats({
       callController?.pause();
     };
   }, [callController]);
-  useEffect(()=>{const handler=(event:KeyboardEvent)=>{if((event.metaKey||event.ctrlKey)&&event.key.toLowerCase()==="k"){event.preventDefault();setOmniScope("all");}};window.addEventListener("keydown",handler);return()=>window.removeEventListener("keydown",handler);},[]);
+  useEffect(() => {
+    const handler = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        setOmniScope("all");
+      }
+    };
+    window.addEventListener("keydown", handler);
+    return () => window.removeEventListener("keydown", handler);
+  }, []);
   useEffect(()=>{setOmniScope(null);setRequestSelection(null);setGroupCallPicker(null);setCallInviteOpen(false);setCallSplitChat(false);},[state.account,connection]);
   const ownedCall = callState?.currentCall?.ownedByThisClient ? callState.currentCall : null;
   const callStageOpen =
@@ -1312,9 +806,24 @@ function Chats({
   useEffect(() => {
     if (!desktop || !connection.desktopId) return;
     const narrow = window.matchMedia("(max-width: 720px)");
-    const report = () => { void desktopInvoke("notifications_context", {
-      focus: { connectionId: connection.desktopId, accountId: state.account, threadId: section === "chats" && (!narrow.matches || mobile) && !settings && !newChat && !accountMenu && (!callStageOpen || callSplitActive) ? state.selected : null },
-    }); };
+    const report = () => {
+      const focusedThread =
+        section === "chats" &&
+        (!narrow.matches || mobile) &&
+        !settings &&
+        !newChat &&
+        !accountMenu &&
+        (!callStageOpen || callSplitActive)
+          ? state.selected
+          : null;
+      void desktopInvoke("notifications_context", {
+        focus: {
+          connectionId: connection.desktopId,
+          accountId: state.account,
+          threadId: focusedThread,
+        },
+      });
+    };
     report();
     narrow.addEventListener("change", report);
     return () => { narrow.removeEventListener("change", report); void desktopInvoke("notifications_context", { focus: null }); };
@@ -1386,6 +895,118 @@ function Chats({
       const current = stickerDraftsNow.current[target];
       if (current?.key === draft.key) putSticker(target, { ...current, busy: false, error: readableError(error) });
     }
+  }
+  const [contactCardDrafts, setContactCardDrafts] = useState<Record<string, ContactCardDraft>>({});
+  const contactCardDraftsNow = useRef(contactCardDrafts);
+  const contactCardDraft = contactCardDrafts[draftKey];
+  const cardSendAbort = useRef<AbortController | null>(null);
+  useEffect(() => {
+    const controller = new AbortController();
+    cardSendAbort.current = controller;
+    return () => {
+      controller.abort();
+    };
+  }, [state.account, connection]);
+  function putContactCard(target: string, draft?: ContactCardDraft) {
+    const next = { ...contactCardDraftsNow.current };
+    if (draft) next[target] = draft; else delete next[target];
+    contactCardDraftsNow.current = next; setContactCardDrafts(next);
+  }
+  async function sendStagedContactCard(account: string, target: string, conversation: string, draft: ContactCardDraft) {
+    if (contactCardDraftsNow.current[target]?.key !== draft.key || contactCardDraftsNow.current[target]?.busy) return;
+    const signal = cardSendAbort.current?.signal;
+    putContactCard(target, { ...draft, busy: true, error: undefined });
+    let hadSendId = !!draft.sendId;
+    try {
+      const intent = draft.sendId
+        ? await session.client.send(account, draft.sendId, signal)
+        : await session.client.sendContactCard(
+            account,
+            { kind: "contact_card", threadId: conversation, contactId: draft.contactId },
+            draft.key,
+            signal,
+          );
+      hadSendId = true;
+      if (contactCardDraftsNow.current[target]?.key === draft.key) {
+        putContactCard(target, { ...draft, busy: true, sendId: intent.id });
+      }
+      await waitContactCardSend(session.client, account, intent, signal);
+      if (signal?.aborted) return;
+      if (contactCardDraftsNow.current[target]?.key === draft.key) putContactCard(target);
+      if (session.snapshot().account === account) void session.refresh().catch(() => {});
+    } catch (error) {
+      const current = contactCardDraftsNow.current[target];
+      if (current?.key === draft.key) {
+        if (signal?.aborted) {
+          putContactCard(target, { ...current, busy: false });
+        } else if (shouldResetContactCardSendKey(error, hadSendId)) {
+          putContactCard(target, {
+            ...current,
+            key: crypto.randomUUID(),
+            sendId: undefined,
+            busy: false,
+            error: readableError(error),
+          });
+        } else {
+          putContactCard(target, { ...current, busy: false, error: readableError(error) });
+        }
+      }
+    }
+  }
+  const [shareCardTarget, setShareCardTarget] = useState<ShareCardTarget | null>(null);
+  const shareCardAttempts = useRef(new Map<string, ShareCardAttempt>());
+  const [forwardSelection, setForwardSelection] = useState<{
+    threadId: string;
+    ids: string[];
+  } | null>(null);
+  const [forwardDialog, setForwardDialog] = useState<{
+    sourceThreadId: string;
+    messages: NativeMessage[];
+    initialMode: MessageForwardMode;
+  } | null>(null);
+  const forwardAttempts = useRef(new Map<string, ForwardAttempt>());
+  useEffect(() => {
+    setShareCardTarget(null);
+    shareCardAttempts.current.clear();
+    setForwardSelection(null);
+    setForwardDialog(null);
+    forwardAttempts.current.clear();
+  }, [state.account, connection]);
+  useEffect(() => {
+    setForwardSelection((current) =>
+      current && current.threadId === state.selected ? current : null,
+    );
+  }, [state.selected]);
+  const selectingForThread =
+    !!forwardSelection && forwardSelection.threadId === state.selected;
+  const selectedForwardIds = useMemo(
+    () => new Set(selectingForThread ? forwardSelection.ids : []),
+    [selectingForThread, forwardSelection],
+  );
+  const selectedForwardMessages = useMemo(
+    () =>
+      selectingForThread
+        ? state.messages.filter(
+            (m) => selectedForwardIds.has(m.id) && canForwardMessage(m),
+          )
+        : [],
+    [selectingForThread, state.messages, selectedForwardIds],
+  );
+  function toggleForwardSelect(message: NativeMessage) {
+    if (!canForwardMessage(message)) return;
+    setForwardSelection((current) => {
+      if (!current || current.threadId !== message.threadId) {
+        return { threadId: message.threadId, ids: [message.id] };
+      }
+      if (current.ids.includes(message.id)) {
+        return {
+          ...current,
+          ids: current.ids.filter((id) => id !== message.id),
+        };
+      }
+      if (current.ids.length >= 100) return current;
+      return { ...current, ids: [...current.ids, message.id] };
+    });
   }
   const [attachmentSendError, setAttachmentSendError] = useState<{ target: string; message: string } | null>(null);
   const draftMentions = mentionDrafts[draftKey] ?? EMPTY_MENTIONS;
@@ -1511,6 +1132,8 @@ function Chats({
     !!draft.trim() ||
     attachments.files.length > 0 ||
     !!stickerDraft ||
+    !!contactCardDraft ||
+    shareCardTarget !== null ||
     settings ||
     newChat ||
     omniScope !== null ||
@@ -1534,8 +1157,9 @@ function Chats({
   function send() {
     const text = draftsNow.current[draftKey] ?? draft;
     if (
-      (!text.trim() && !attachments.files.length && !stickerDraft) ||
+      (!text.trim() && !attachments.files.length && !stickerDraft && !contactCardDraft) ||
       !!stickerDraft?.busy ||
+      !!contactCardDraft?.busy ||
       (!text.trim() && !!reply) ||
       !!attachments.submission ||
       !state.account ||
@@ -1547,7 +1171,7 @@ function Chats({
       || allMentionBlocked
     )
       return;
-    const stickerAccount = state.account, stickerConversation = state.selected, stagedSticker = stickerDraft;
+    const stickerAccount = state.account, stickerConversation = state.selected, stagedSticker = stickerDraft, stagedCard = contactCardDraft;
     const batch = attachments.files.length ? connection.attachmentDrafts.claim(state.account, state.selected) : null;
     if (attachments.files.length && !batch) return;
     const outbox = batch ? connection.mediaOutbox(batch.account) : null;
@@ -1572,6 +1196,7 @@ function Chats({
       const current = batch ? connection.attachmentDrafts.finish(batch, queued) : true;
       if (queued) {
         if (stagedSticker) await sendStagedSticker(stickerAccount, draftKey, stickerConversation, stagedSticker);
+        if (stagedCard) await sendStagedContactCard(stickerAccount, draftKey, stickerConversation, stagedCard);
         if (current && batch && outbox) {
           void session.readOnInteraction(batch.account, batch.thread);
           await sendAttachmentBatch(outbox, batch);
@@ -1605,7 +1230,9 @@ function Chats({
           );
         const stickerAccepted =
           !!stagedSticker && !stickerDraftsNow.current[draftKey]?.error;
-        if (textAccepted || mediaAccepted || stickerAccepted) {
+        const cardAccepted =
+          !!stagedCard && !contactCardDraftsNow.current[draftKey]?.error;
+        if (textAccepted || mediaAccepted || stickerAccepted || cardAccepted) {
           supportPrompt.onMessageSent();
         }
         return;
@@ -1642,6 +1269,33 @@ function Chats({
     focusMessage();
   }
   const { select, showContactDetails } = alpha.useSidebarSelection(connection, state.account, view.name, setInChat, focusMessage, setRequestSelection);
+  function openContactCard(contact: ContactCardTarget) {
+    const saved = state.contacts.find((row) => row.id === contact.id);
+    if (saved?.relation !== "friend") {
+      const request = requests.items.find(
+        (item) =>
+          item.peerId === contact.id && !item.isContact && item.actionable,
+      );
+      if (request) {
+        setRequestSelection({ request });
+        return;
+      }
+    }
+    setRequestSelection({ contact });
+  }
+  function openMessageSenderCard(senderId: string, groupId?: string) {
+    const saved = state.contacts.find((row) => row.id === senderId);
+    openContactCard({
+      id: senderId,
+      displayName: saved?.nickname || saved?.displayName || name(senderId),
+      nickname: saved?.nickname,
+      alias: saved?.alias,
+      ...(groupId ? { groupId } : {}),
+    });
+  }
+  const selectedThread = state.selected
+    ? state.threads.find((thread) => thread.id === state.selected)
+    : undefined;
   const unreadCounts = useMemo(() => conversationUnreadCounts(state.threads), [state.threads]);
   const { chatListRef, threads, visibleContacts } = alpha.useSidebarLists(connection, state, section, categories, query, name);
   const firstPinned = threads.find((thread) => thread.pinned === true)?.id;
@@ -1757,7 +1411,20 @@ function Chats({
               onClick={() => section === "contacts" ? setOmniScope("otherPeople") : router.push({ name: "new-chat", ...here })}
             />
           </div>
-          <button title={section === "contacts" ? t("main.searchContacts") : t("main.searchConversations")} className="search search-trigger" onFocus={()=>setOmniScope(section === "contacts" ? "contacts" : "all")} onClick={()=>setOmniScope(section === "contacts" ? "contacts" : "all")} aria-label={t("contactsUi.searchEverything")}><Icon name="search"/><span>{t("contactsUi.searchEverything")}</span></button>
+          <button
+            title={
+              section === "contacts"
+                ? t("main.searchContacts")
+                : t("main.searchConversations")
+            }
+            className="search search-trigger"
+            onFocus={() => setOmniScope(section === "contacts" ? "contacts" : "all")}
+            onClick={() => setOmniScope(section === "contacts" ? "contacts" : "all")}
+            aria-label={t("contactsUi.searchEverything")}
+          >
+            <Icon name="search" />
+            <span>{t("contactsUi.searchEverything")}</span>
+          </button>
           {section === "chats" && (
             <ConversationFilterBar
               selected={categories}
@@ -1891,7 +1558,16 @@ function Chats({
           }}
         />
       )}
-      {view.name==="friend-requests" ? <FriendRequests connection={connection} account={state.account!} requests={requests} review={setRequestSelection} back={()=>router.push({name:"contacts",...here})}/> : <main className="workspace">
+      {view.name === "friend-requests" ? (
+        <FriendRequests
+          connection={connection}
+          account={state.account!}
+          requests={requests}
+          review={setRequestSelection}
+          back={() => router.push({ name: "contacts", ...here })}
+        />
+      ) : (
+        <main className="workspace">
         <header className="chat-header">
           <Button
             icon="back"
@@ -2147,6 +1823,38 @@ function Chats({
               },
             }}
           >
+            <ForwardContext.Provider
+              value={{
+                enabled: active && state.capabilities.messageForward === true,
+                selecting: selectingForThread,
+                selectedIds: selectedForwardIds,
+                forwardOne(message) {
+                  if (
+                    message.accountId !== state.account ||
+                    !canForwardMessage(message)
+                  )
+                    return;
+                  setForwardDialog({
+                    sourceThreadId: message.threadId,
+                    messages: [message],
+                    initialMode: "separate",
+                  });
+                },
+                startSelect(message) {
+                  if (
+                    message.accountId !== state.account ||
+                    message.threadId !== state.selected ||
+                    !canForwardMessage(message)
+                  )
+                    return;
+                  setForwardSelection({
+                    threadId: message.threadId,
+                    ids: [message.id],
+                  });
+                },
+                toggleSelect: toggleForwardSelect,
+              }}
+            >
             <PhotoViewer
               connection={connection}
               route={{
@@ -2217,7 +1925,73 @@ function Chats({
                       />
                     ) : (
                       <>
-                        <alpha.Timeline overlay={wcdb} connection={connection} accountId={state.account!} ownUsername={account?.ownUsername} name={name} Message={Message} MessageDate={MessageDate} />
+                        <alpha.Timeline
+                          overlay={wcdb}
+                          connection={connection}
+                          accountId={state.account!}
+                          ownUsername={account?.ownUsername}
+                          name={name}
+                          MessageDate={MessageDate}
+                          renderAgent={(m, overlay) => {
+                          const canSelect = canForwardMessage(m);
+                          const isChecked = selectedForwardIds.has(m.id);
+                          const messageNode = (
+                            <Message
+                              message={m}
+                              overlay={overlay}
+                              thread={
+                                selectedThread?.id === m.threadId
+                                  ? selectedThread
+                                  : undefined
+                              }
+                              connection={connection}
+                              name={name}
+                              ownUsername={account?.ownUsername}
+                              onOpenSenderCard={
+                                selectingForThread
+                                  ? undefined
+                                  : openMessageSenderCard
+                              }
+                              onOpenContactCard={
+                                selectingForThread
+                                  ? undefined
+                                  : (messageId, summary) =>
+                                      setRequestSelection({
+                                        card: { messageId, summary },
+                                      })
+                              }
+                            />
+                          );
+                            return selectingForThread ? (
+                            <div
+                              className={`message-select-row${canSelect ? " is-selectable" : ""}${isChecked ? " is-selected" : ""}`}
+                              onClick={(event) => {
+                                if (
+                                  !canSelect ||
+                                  (event.target as HTMLElement).closest(
+                                    "button, a, input",
+                                  )
+                                )
+                                  return;
+                                toggleForwardSelect(m);
+                              }}
+                            >
+                              <button
+                                type="button"
+                                role="checkbox"
+                                aria-checked={isChecked}
+                                aria-label={t("forward.selectMessage")}
+                                disabled={!canSelect}
+                                className="message-select-check"
+                                onClick={() => toggleForwardSelect(m)}
+                              >
+                                {isChecked && <Icon name="check" />}
+                              </button>
+                              {messageNode}
+                            </div>
+                            ) : messageNode;
+                          }}
+                        />
                         {state.sends
                           .filter(
                             (s) =>
@@ -2260,8 +2034,38 @@ function Chats({
                     )}
                   </ConversationScroll>
                   <div className="composer-wrap">
+                    {selectingForThread ? (
+                      <ForwardSelectionBar
+                        selectedMessages={selectedForwardMessages}
+                        onForwardSeparate={() => {
+                          if (!state.selected || selectedForwardMessages.length === 0) return;
+                          setForwardDialog({
+                            sourceThreadId: state.selected,
+                            messages: selectedForwardMessages,
+                            initialMode: "separate",
+                          });
+                        }}
+                        onForwardCombine={() => {
+                          if (!state.selected || selectedForwardMessages.length === 0) return;
+                          setForwardDialog({
+                            sourceThreadId: state.selected,
+                            messages: selectedForwardMessages,
+                            initialMode: "combine",
+                          });
+                        }}
+                        onCancel={() => setForwardSelection(null)}
+                      />
+                    ) : (
                     <div className="composer" ref={composerInput}>
                       {state.account && stickerDraft && <StickerDraftPreview connection={connection} account={state.account} draft={stickerDraft} remove={() => putSticker(draftKey)} />}
+                      {state.account && contactCardDraft && (
+                        <ContactCardDraftPreview
+                          connection={connection}
+                          account={state.account}
+                          draft={contactCardDraft}
+                          remove={() => putContactCard(draftKey)}
+                        />
+                      )}
                       {!reply && pendingQuote.current && (
                         <div className="composer-reply">
                           <span className="reply-source">
@@ -2339,12 +2143,69 @@ function Chats({
                           }
                         }}
                       />}
-                      {mentionProblems[draftKey] && <p className="mention-error" role="alert">{richText("main.mentionRestoreFailed", { action: <button onClick={() => { setMentionProblems(values => ({ ...values, [draftKey]: false })); changeDraft(draft); }}>{t("main.keepOnlyText")}</button> })}</p>}
-                      {allMentionBlocked && <p className="mention-error" role="alert">{allMentionProblem(state.selectedGroup, state.selected)} <button type="button" onClick={() => { const next = removeAllMentions(draft, draftMentions); changeDraft(next.text, next.tokens); }}>{t("main.removeEveryone")}</button> <button type="button" disabled={!active || state.opening} onClick={() => { void session.refreshConversations(state.account, false, state.selected ?? undefined).catch(() => {}); }}>{t("main.refresh")}</button></p>}
+                      {mentionProblems[draftKey] && (
+                        <p className="mention-error" role="alert">
+                          {richText("main.mentionRestoreFailed", {
+                            action: (
+                              <button
+                                onClick={() => {
+                                  setMentionProblems((values) => ({
+                                    ...values,
+                                    [draftKey]: false,
+                                  }));
+                                  changeDraft(draft);
+                                }}
+                              >
+                                {t("main.keepOnlyText")}
+                              </button>
+                            ),
+                          })}
+                        </p>
+                      )}
+                      {allMentionBlocked && (
+                        <p className="mention-error" role="alert">
+                          {allMentionProblem(state.selectedGroup, state.selected)}{" "}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const next = removeAllMentions(draft, draftMentions);
+                              changeDraft(next.text, next.tokens);
+                            }}
+                          >
+                            {t("main.removeEveryone")}
+                          </button>{" "}
+                          <button
+                            type="button"
+                            disabled={!active || state.opening}
+                            onClick={() => {
+                              void session
+                                .refreshConversations(
+                                  state.account,
+                                  false,
+                                  state.selected ?? undefined,
+                                )
+                                .catch(() => {});
+                            }}
+                          >
+                            {t("main.refresh")}
+                          </button>
+                        </p>
+                      )}
                       <div className="composer-bottom">
                         <div className="composer-tools" role="group" aria-label={t("main.messageActions")}>
-                          {state.account && state.capabilities.stickers===true && <StickerPicker key={JSON.stringify([state.account, state.selected])} connection={connection} account={state.account} enabled={active && !!state.selected && !stickerDraft?.busy} stage={draft => { putSticker(draftKey, draft); focusMessage(); }} />}
-                          {state.account && <AttachmentPicker key={JSON.stringify([state.account, state.selected])} connection={connection} account={state.account} threadId={state.selected}
+                          {state.account && state.capabilities.stickers === true && (
+                            <StickerPicker
+                              key={`sticker:${JSON.stringify([state.account, state.selected])}`}
+                              connection={connection}
+                              account={state.account}
+                              enabled={active && !!state.selected && !stickerDraft?.busy}
+                              stage={(draft) => {
+                                putSticker(draftKey, draft);
+                                focusMessage();
+                              }}
+                            />
+                          )}
+                          {state.account && <AttachmentPicker key={`attachment:${JSON.stringify([state.account, state.selected])}`} connection={connection} account={state.account} threadId={state.selected}
                             composerRef={composerInput} mediaKinds={Array.isArray(state.capabilities.mediaKinds) ? state.capabilities.mediaKinds : []}
                             capabilities={state.capabilities}
                             focusMessage={focusMessage}
@@ -2352,6 +2213,18 @@ function Chats({
                           <Button icon="mention" label={t("main.mentionSomeone")}
                             title={!state.selected?.endsWith("@chatroom") ? t("main.mentionsAvailableGroupChats") : !inlineCapable ? t("main.updateHubUseInlineMentions") : t("main.mentionSomeone")}
                             disabled={!inlineCapable || !active} onClick={() => setMentionOpen(value => value + 1)} />
+                          {state.account && state.capabilities.contactCardSend === true && (
+                            <ContactCardPicker
+                              key={`contact-card:${JSON.stringify([state.account, state.selected])}`}
+                              connection={connection}
+                              account={state.account}
+                              enabled={active && !!state.selected && !contactCardDraft?.busy}
+                              stage={(draft) => {
+                                putContactCard(draftKey, draft);
+                                focusMessage();
+                              }}
+                            />
+                          )}
                         </div>
                         {simulator && <span className="composer-hint">{t("main.messagesStaySimulator")}</span>}
                         <ComposerHelp label={t("main.keyboardShortcuts")}><span><kbd>Enter</kbd> {t("main.send")}</span><span><kbd>Shift</kbd> + <kbd>Enter</kbd> {t("main.newLine")}</span></ComposerHelp>
@@ -2359,8 +2232,9 @@ function Chats({
                           className="send-btn"
                           disabled={
                             !state.selected ||
-                            (!draft.trim() && !attachments.files.length && !stickerDraft) ||
+                            (!draft.trim() && !attachments.files.length && !stickerDraft && !contactCardDraft) ||
                             !!stickerDraft?.busy ||
+                            !!contactCardDraft?.busy ||
                             (!draft.trim() && !!reply) ||
                             !!attachments.submission ||
                             !active ||
@@ -2373,6 +2247,7 @@ function Chats({
                         </button>
                       </div>
                     </div>
+                    )}
                   </div>
                 </section>
                 {details && state.selected && (
@@ -2381,6 +2256,8 @@ function Chats({
                     connection={connection}
                     threadId={state.selected}
                     name={selectedName}
+                    onShareCard={(target) => setShareCardTarget(target)}
+                    onOpenContact={openContactCard}
                     onOpenGroupCallPicker={(callType) =>
                       setGroupCallPicker({
                         groupId: state.selected!,
@@ -2392,9 +2269,11 @@ function Chats({
                 )}
               </div>
             </PhotoViewer>
+            </ForwardContext.Provider>
           </ReplyContext.Provider>
         </ConversationNavigation>
-      </main>}
+      </main>
+      )}
       {callController && state.account && (
         <CallWorkspaceChrome
           connection={connection}
@@ -2407,8 +2286,82 @@ function Chats({
           onCloseInvite={closeCallInvite}
         />
       )}
-      {omniScope!==null && <OmniSearch key={state.account} connection={connection} account={state.account!} initialScope={omniScope} suspended={requestSelection!==null} requests={requests.items} close={()=>setOmniScope(null)} review={setRequestSelection} open={(thread,message)=>{if(message)router.push({name:"message",...here,thread,message});else select(thread);}}/>}
-      {requestSelection && <ContactDetailDialog key={contactSelectionKey(requestSelection)} connection={connection} account={state.account!} review={setRequestSelection} selection={"request" in requestSelection ? { request: requests.items.find(item => item.id === requestSelection.request.id) ?? requestSelection.request } : requestSelection} close={()=>setRequestSelection(null)} changed={()=>{requests.refresh();void session.refresh().catch(()=>{});}} open={select} remove={contact=>setRequestSelection({removeContact:contact})}/>}
+      {omniScope !== null && (
+        <OmniSearch
+          key={state.account}
+          connection={connection}
+          account={state.account!}
+          initialScope={omniScope}
+          suspended={requestSelection !== null}
+          requests={requests.items}
+          close={() => setOmniScope(null)}
+          review={setRequestSelection}
+          open={(thread, message) => {
+            if (message) router.push({ name: "message", ...here, thread, message });
+            else select(thread);
+          }}
+        />
+      )}
+      {requestSelection && (
+        <ContactDetailDialog
+          key={contactSelectionKey(requestSelection)}
+          connection={connection}
+          account={state.account!}
+          review={setRequestSelection}
+          selection={
+            "request" in requestSelection
+              ? {
+                  request:
+                    requests.items.find(
+                      (item) => item.id === requestSelection.request.id,
+                    ) ?? requestSelection.request,
+                }
+              : requestSelection
+          }
+          close={() => setRequestSelection(null)}
+          changed={() => {
+            requests.refresh();
+            void session.refresh().catch(() => {});
+          }}
+          open={(id) => select(id, "push", false)}
+          remove={(contact) => setRequestSelection({ removeContact: contact })}
+          onShareCard={(target) => {
+            setRequestSelection(null);
+            setShareCardTarget(target);
+          }}
+        />
+      )}
+      {shareCardTarget && state.account && (
+        <ShareContactCardDialog
+          connection={connection}
+          account={state.account}
+          target={shareCardTarget}
+          attempts={shareCardAttempts.current}
+          resolveName={name}
+          close={() => setShareCardTarget(null)}
+          sent={(threadId) => {
+            void session.refresh().catch(() => {});
+            select(threadId);
+          }}
+        />
+      )}
+      {forwardDialog && state.account && (
+        <ForwardMessagesDialog
+          connection={connection}
+          account={state.account}
+          sourceThreadId={forwardDialog.sourceThreadId}
+          messages={forwardDialog.messages}
+          initialMode={forwardDialog.initialMode}
+          attempts={forwardAttempts.current}
+          resolveName={name}
+          close={() => setForwardDialog(null)}
+          forwarded={(destination) => {
+            setForwardSelection(null);
+            void session.refresh().catch(() => {});
+            select(destination);
+          }}
+        />
+      )}
 
 
       {accountMenu && (
@@ -2596,416 +2549,6 @@ function Chats({
     </div>
   );
 }
-function SearchResults({
-  connection,
-  account,
-  thread,
-  query,
-  name,
-  close,
-}: {
-  connection: Connection;
-  account: string;
-  thread: string;
-  query: string;
-  name: (id: string) => string;
-  close: () => void;
-}) {
-  const [search] = useState(
-    () => new HistorySearch(connection.session.client, account, thread),
-  );
-  const state = useSyncExternalStore(search.subscribe, search.snapshot);
-  useEffect(() => {
-    const timer = setTimeout(() => void search.search(query), 250);
-    return () => clearTimeout(timer);
-  }, [search, query]);
-  useEffect(() => () => search.close(), [search]);
-  const current = state.query === query.trim();
-  return (
-    <section
-      aria-label={t("main.conversationSearchResults")}
-      className="history-search"
-    >
-      <div className="history-search-status">
-        <span role="status">
-          {!current || state.loading
-            ? t("main.searchingHistoryAgentWechatHub")
-            : t(state.nextCursor ? "main.matchesInConversationMore" : "main.matchesInConversation", { count: state.items.length })}
-        </span>
-        <button onClick={close}>{t("main.backChat")}</button>
-      </div>
-      {current && state.error && (
-        <ErrorNotice>
-          {state.error}{" "}
-          <button onClick={() => void search.search(query)}>
-            {t("main.retrySearch")}
-          </button>
-        </ErrorNotice>
-      )}
-      {current &&
-        state.items.map((message) => (
-          <Message
-            key={message.id}
-            message={message}
-            connection={connection}
-            name={name}
-          />
-        ))}
-      {current && state.nextCursor && (
-        <button
-          className="load-history"
-          disabled={state.loading}
-          onClick={() => void search.more()}
-        >
-          {t("main.loadMoreMatches")}
-        </button>
-      )}
-      {current && !state.loading && !state.error && !state.items.length && (
-        <p className="empty-chat">
-          {t("main.noMatchesHistoryAvailableAgent")}
-        </p>
-      )}
-    </section>
-  );
-}
-function Pending({
-  send,
-  check,
-  cancel,
-  dismiss,
-}: {
-  send: PendingSend;
-  check: () => Promise<void>;
-  cancel: () => Promise<void>;
-  dismiss: () => void;
-}) {
-  const [busy, setBusy] = useState(false);
-  const run = async (action: () => Promise<void>) => {
-    setBusy(true);
-    try {
-      await action();
-    } finally {
-      setBusy(false);
-    }
-  };
-  const state = send.intent?.state;
-  const uncertain = send.uncertain || state === "needs_review";
-  const failed = state === "rejected" || state === "failed";
-  const [slow, setSlow] = useState(false);
-  useEffect(() => {
-    setSlow(false);
-    // Texts settle through hub events. If those are late, offer to ask.
-    const timer = setTimeout(() => setSlow(true), 20_000);
-    return () => clearTimeout(timer);
-  }, [state]);
-  const status: PendingStatus = uncertain
-    ? { kind: "uncertain" }
-    : failed
-      ? { kind: "failed" }
-      : state === "accepted"
-        ? { kind: "sent", at: time(send.intent!.createdAt) }
-        : {
-            kind: "sending",
-            cancel: state === "queued" ? () => void run(cancel) : undefined,
-            cancelling: busy,
-          };
-  return (
-    <PendingMessage
-      status={status}
-      busy={busy}
-      data-send-state={state || (send.uncertain ? "uncertain" : "submitting")}
-      note={
-        uncertain
-          ? t("media.checkConversationBeforeSendingAgain")
-          : failed
-            ? t("media.notSent")
-            : slow && state === "accepted"
-              ? t("media.acceptedLoadingMessage")
-              : undefined
-      }
-      actions={
-        (uncertain || failed || slow) && (
-          <>
-            {!failed && (
-              <button disabled={busy} onClick={() => void run(check)}>
-                {t("main.checkStatus")}
-              </button>
-            )}
-            {(uncertain || failed) && (
-              <button disabled={busy} onClick={dismiss}>
-                {t("main.dismiss")}
-              </button>
-            )}
-          </>
-        )
-      }
-    >
-      <div className="bubble">
-        {send.quote && (
-          <div className="pending-quote">
-            <strong>
-              {send.quotePreview?.senderName || t("main.quotedMessage")}
-            </strong>
-            <span>
-              {emojiText(send.quotePreview?.text || t("main.reply"))}
-            </span>
-          </div>
-        )}
-        <p>{emojiText(send.text)}</p>
-      </div>
-    </PendingMessage>
-  );
-}
-function ReplyPreview({
-  message,
-  name,
-  invalid,
-  cancel,
-}: {
-  message: NativeMessage;
-  name: (id: string) => string;
-  invalid: boolean;
-  cancel: () => void;
-}) {
-  const navigation = useConversationNavigation();
-  const sender =
-    message.direction === "outgoing"
-      ? t("main.you")
-      : name(message.senderId || message.threadId);
-  return (
-    <div
-      className="composer-reply"
-      role="region"
-      aria-label={t("main.replyingMessage")}
-    >
-      <Icon name="reply" />
-      <button
-        className="reply-source"
-        onClick={() => void navigation?.jump(message)}
-      >
-        <strong>{sender}</strong>
-        <span>
-          {invalid
-            ? message.recall
-              ? t("main.messageRecalled")
-              : t("main.messageUnavailable")
-            : emojiText(quotedText(message).replace(/\s+/g, " ").slice(0, 240))}
-        </span>
-      </button>
-      <Button
-        icon="close"
-        label={t("main.cancelReply")}
-        onClick={cancel}
-      />
-    </div>
-  );
-}
-function MessageDate({ value }: { value: string | null }) {
-  return (
-    <div className="date-label">
-      {date(value).toLocaleDateString(formatLocale(), {
-        month: "long",
-        day: "numeric",
-      })}
-    </div>
-  );
-}
-function Message({
-  message: m,
-  connection,
-  name,
-  overlay,
-}: alpha.AgentMessageProps) {
-  const navigation = useConversationNavigation();
-  const own = m.direction === "outgoing";
-  const presentation = messagePresentation(m);
-  const textLink = textMessageLink(m);
-  const wcdb = alpha.wcdbMessageSlots(m, connection, presentation, overlay);
-  if (presentation === "system") {
-    return <SystemNotice messageId={m.id} text={m.body?.trim() || t("main.systemMessage")}
-      timestamp={time(m.createdAt)} dateTime={date(m.createdAt).toISOString()} />;
-  }
-  if (
-    presentation === "recalled" &&
-    (!m.senderId || !["incoming", "outgoing"].includes(m.direction ?? ""))
-  )
-    return (
-      <article className={`message recall-notice ${wcdb.diffClass}`} data-message-id={m.id}>
-        <div className="message-line">
-          <span className="recalled">{recallText(m)}</span>
-          {wcdb.badge}
-          <time
-            className="message-time"
-            dateTime={date(m.createdAt).toISOString()}
-          >
-            {time(m.createdAt)}
-          </time>
-        </div>
-        {wcdb.snapshot}
-      </article>
-    );
-  return (
-    <article
-      className={`message ${own ? "own" : ""} ${wcdb.diffClass}${
-        navigation?.target?.id === m.id ? " quote-target" : ""
-      }`}
-      data-message-id={m.id}
-      data-direction={m.direction}
-    >
-      <HubAvatar
-        connection={connection}
-        account={m.accountId}
-        username={m.senderId || (!own ? m.threadId : null)}
-        name={own ? t("main.you") : name(m.senderId || m.threadId)}
-      />
-      <div className="message-body">
-        {(!own || wcdb.showBadge) && (
-          <div className="message-meta">
-            {!own && <b>{name(m.senderId || m.threadId)}</b>}
-            {wcdb.badge}
-          </div>
-        )}
-        <div className="message-line">
-          <div className="message-content">
-            <MessageActions message={m} connection={connection} />
-            {presentation === "recalled" ? (
-              <alpha.RecalledBubble text={recallText(m)} snapshot={wcdb.snapshot} />
-            ) : presentation === "text" ? (
-              <div className="bubble">
-                <p>
-                  {textLink ? (
-                    <a href={textLink.href} target="_blank" rel="noopener noreferrer">
-                      {m.body}
-                    </a>
-                  ) : emojiText(m.body || (m.type >= 10000 ? t("main.systemMessage") : ""))}
-                </p>
-              </div>
-            ) : wcdb.forward ? (
-              wcdb.forward
-            ) : presentation === "reply" || presentation === "forwarded" ? (
-              <div className={`bubble ${presentation}-message`}>
-                {presentation === "reply" ? (
-                  <QuotedReply
-                    message={m}
-                    connection={connection}
-                    name={name}
-                  />
-                ) : (
-                  <div className="message-context">
-                    <Icon name="chat" />
-                    {t("main.forwardedMessages")}
-                  </div>
-                )}
-                <p>
-                  {emojiText(m.body ||
-                    (presentation === "reply"
-                      ? t("main.replyTextUnavailable")
-                      : t("main.forwardedContentUnavailable")))}
-                </p>
-              </div>
-            ) : presentation === "link" && m.link ? (
-              <SharedLink message={m} connection={connection} />
-            ) : presentation === "location" && m.location ? (
-              <LocationMessage location={m.location} />
-            ) : presentation === "summary" && m.summary ? (
-              <MessageSummaryCard summary={m.summary} direction={m.direction} />
-            ) : presentation === "media" ? (
-              <MediaCard message={m} connection={connection} fallbackStickerNode={wcdb.sticker} />
-            ) : (
-              <div className="bubble unsupported-message">
-                <p>
-                  {t("main.wechatMessageTypeIsnT")}
-                </p>
-              </div>
-            )}
-          </div>
-          <time
-            className="message-time"
-            dateTime={date(m.createdAt).toISOString()}
-          >
-            {time(m.createdAt)}
-          </time>
-        </div>
-      </div>
-    </article>
-  );
-}
-function Details({
-  connection,
-  threadId,
-  name,
-  onOpenGroupCallPicker,
-}: {
-  connection: Connection;
-  threadId: string;
-  name: string;
-  onOpenGroupCallPicker: (callType: "voice" | "video") => void;
-}) {
-  const state = connection.session.snapshot();
-  const callController = state.account ? connection.calls(state.account) : null;
-  const ownUsername = state.accounts.find((a) => a.id === state.account)?.ownUsername;
-  return (
-    <aside
-      className="detail-panel"
-      aria-label={t("main.conversationDetails")}
-    >
-      <div className="detail-profile">
-        <ConversationAvatar
-          connection={connection}
-          account={state.account!}
-          username={threadId}
-          name={name}
-          members={
-            state.threads.find((thread) => thread.id === threadId)
-              ?.avatarMembers
-          }
-        />
-        <h3>{name}</h3>
-        <p>
-          {threadId === "filehelper"
-            ? t("main.notesYourself")
-            : threadId.endsWith("@chatroom")
-            ? t("main.groupConversation")
-            : t("main.wechatContact")}
-        </p>
-      </div>
-      {callController && (
-        <CallDetailActions
-          controller={callController}
-          threadId={threadId}
-          threadName={name}
-          ownUsername={ownUsername}
-          onOpenGroupPicker={onOpenGroupCallPicker}
-        />
-      )}
-      <div className="detail-section">
-        <div className="section-head">{t("main.conversation")}</div>
-        <p className="peer-id" title={t("main.internalId")}>
-          {threadId}
-        </p>
-      </div>
-      {state.account && (
-        <ThreadPinSwitch
-          key={`pin:${state.account}:${threadId}`}
-          connection={connection}
-          account={state.account}
-          threadId={threadId}
-        />
-      )}
-      {state.account && <ThreadNotifications key={state.account+threadId} connection={connection} account={state.account} threadId={threadId} />}
-      {state.account && !threadId.endsWith("@chatroom") && threadId!=="filehelper" && threadId!==state.accounts.find(a=>a.id===state.account)?.ownUsername && state.contacts.some(c=>c.id===threadId) && <ContactDetails connection={connection} account={state.account} id={threadId} name={name}/>}
-      {state.account && threadId.endsWith("@chatroom") && (
-        <GroupSettings
-          connection={connection}
-          account={state.account}
-          groupId={threadId}
-          title={name}
-        />
-      )}
-    </aside>
-  );
-}
-
 function Root() {
   useLanguage();
   return <App />;

@@ -20,6 +20,7 @@ mod group_mutations;
 pub use contact_mutations::*;
 mod media;
 mod media_files;
+mod message_forwards;
 mod metadata;
 mod operations;
 mod outbox;
@@ -38,6 +39,7 @@ use anyhow::{bail, Context, Result};
 use fs2::FileExt;
 pub use group_mutations::*;
 pub use media::*;
+pub use message_forwards::*;
 pub use operations::*;
 pub use outgoing_recall::*;
 pub use pagination::*;
@@ -66,10 +68,11 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs::{self, File},
+    ops::{Deref, DerefMut},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Mutex, Weak,
+        Arc, Mutex, MutexGuard, Weak,
     },
 };
 
@@ -246,14 +249,33 @@ impl Drop for ControlChangeSubscription {
     }
 }
 
+pub(crate) struct RegistryGuard<'a>(MutexGuard<'a, Option<Connection>>);
+impl Deref for RegistryGuard<'_> {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        self.0.as_ref().expect("registry connection checked open")
+    }
+}
+impl DerefMut for RegistryGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Connection {
+        self.0.as_mut().expect("registry connection checked open")
+    }
+}
+
 pub struct Store {
     pub root: PathBuf,
     pub server_id: String,
-    db: Mutex<Connection>,
+    db: Mutex<Option<Connection>>,
     admitted: Mutex<ControlState>,
     extensions: extensions_db::ExtensionsPool,
     _lease: Arc<Lease>,
     snapshot: Option<read_snapshot::ReadSnapshot>,
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        let _ = self.close();
+    }
 }
 
 impl Store {
@@ -300,6 +322,111 @@ impl Store {
         }
     }
 
+    pub(crate) fn registry(&self) -> Result<RegistryGuard<'_>> {
+        let guard = self
+            .db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("registry lock poisoned"))?;
+        if guard.is_none() {
+            bail!("store is closed");
+        }
+        Ok(RegistryGuard(guard))
+    }
+
+    pub(crate) fn close_without_checkpoint(db: Connection) {
+        let _ = db.set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+            true,
+        );
+        let _ = db.close();
+    }
+
+    pub(crate) fn close_cached_control(
+        path: &Path,
+        entry: CachedControl,
+        admitted: &mut admission::AdmissionCache,
+    ) -> rusqlite::Result<()> {
+        let unchanged = admitted
+            .get(path)
+            .and_then(|known| known.unchanged(path).ok())
+            .unwrap_or(false);
+        // Release held admission read handles before SQLite closes and unlinks
+        // `-wal`/`-shm` so Windows does not leave companions in DELETE_PENDING.
+        admitted.remove(path);
+        if !unchanged
+            || !CachedControl::data_version(&entry.conn).is_ok_and(|v| v == entry.data_version)
+        {
+            // The on-disk family changed or failed validation externally; close
+            // without checkpointing or unlinking `-wal`/`-shm` so admission can
+            // inspect the untouched files.
+            Self::close_without_checkpoint(entry.conn);
+            return Ok(());
+        }
+        let result = entry.conn.close().map_err(|(_, error)| error);
+        if wechat_platform::use_current_user_default_owner().is_err() {
+            let _ = admission::reclaim_companions(path);
+        }
+        result
+    }
+
+    /// Close all cached account `control.sqlite` connections and `registry.sqlite`,
+    /// latching the store closed so subsequent calls fail instead of reopening handles.
+    ///
+    /// Clean WAL-mode databases are checkpointed and their `-wal`/`-shm` companions
+    /// removed so the next startup opens in place without copy-validation. Any cached
+    /// control database whose on-disk family changed externally is closed with
+    /// `SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE` so its files stay untouched for admission.
+    /// Safe to call more than once.
+    pub fn close(&self) -> Result<()> {
+        let mut first_error: Option<anyhow::Error> = None;
+        let mut record = |error: anyhow::Error| {
+            if first_error.is_none() {
+                first_error = Some(error);
+            }
+        };
+        if let Some(snapshot) = &self.snapshot {
+            snapshot.closed.store(true, Ordering::Release);
+            for slot in [&snapshot.control, &snapshot.extensions] {
+                let mut guard = slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(conn) = guard.take() {
+                    if let Err((_, error)) = conn.close() {
+                        record(error.into());
+                    }
+                }
+            }
+        }
+        let mut registry = self
+            .db
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut admitted = self
+            .admitted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cached = std::mem::take(&mut admitted.control_conns);
+        for (_, entry) in cached {
+            let path = entry.path.clone();
+            if let Err(error) = Self::close_cached_control(&path, entry, &mut admitted.admission) {
+                record(error.into());
+            }
+        }
+        admitted.admission.clear();
+        self.extensions.close_all();
+        if let Some(conn) = registry.take() {
+            if let Err((_, error)) = conn.close() {
+                record(error.into());
+            } else if wechat_platform::use_current_user_default_owner().is_err() {
+                let _ = admission::reclaim_companions(&self.root.join("registry.sqlite"));
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
     pub fn open(root: &Path) -> Result<Self> {
         Self::open_inner(root, true)
     }
@@ -310,6 +437,7 @@ impl Store {
         Self::open_inner(root, false)
     }
     fn open_inner(root: &Path, initialize: bool) -> Result<Self> {
+        let _ = wechat_platform::use_current_user_default_owner();
         private_dir(root)?;
         let root = fs::canonicalize(root)?;
         let lease = lock(&root.join("owner.lock"))?;
@@ -333,7 +461,7 @@ impl Store {
         Ok(Self {
             root,
             server_id,
-            db: Mutex::new(db),
+            db: Mutex::new(Some(db)),
             admitted: Mutex::new(Default::default()),
             extensions: Default::default(),
             _lease: Arc::new(lease),
@@ -398,10 +526,7 @@ impl Store {
         Ok(())
     }
     pub fn accounts(&self) -> Result<Vec<Account>> {
-        let db = self
-            .db
-            .lock()
-            .map_err(|_| anyhow::anyhow!("registry lock poisoned"))?;
+        let db = self.registry()?;
         let mut q = db.prepare(
             "SELECT id,storage_mode,profile_path,schema_compatibility FROM accounts WHERE removed_at IS NULL ORDER BY id",
         )?;
@@ -497,10 +622,7 @@ impl Store {
         if fs::symlink_metadata(&target).is_ok() {
             bail!("account directory already exists; refusing overwrite");
         }
-        let mut db = self
-            .db
-            .lock()
-            .map_err(|_| anyhow::anyhow!("registry lock poisoned"))?;
+        let mut db = self.registry()?;
         let tx = db.transaction()?;
         let alias_collision: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM account_settings WHERE alias=?1)",

@@ -1,10 +1,12 @@
 //! Request-owned read connections. These never migrate a schema or create a store.
 use crate::*;
 use rusqlite::OpenFlags;
+use std::sync::atomic::AtomicBool;
 
 pub(crate) struct ReadSnapshot {
     pub(crate) account: String,
-    pub(crate) control: Mutex<Connection>,
+    pub(crate) control: Mutex<Option<Connection>>,
+    pub(crate) closed: AtomicBool,
     pub(crate) extensions: Mutex<Option<Connection>>,
 }
 
@@ -33,15 +35,40 @@ impl Store {
     /// Caller coordinates this admission with profile writes. Registry and account
     /// read transactions survive until this request-owned Store is dropped.
     pub fn read_snapshot(self: &Arc<Self>, account: &str) -> Result<Self> {
+        let default_owner_ok = wechat_platform::use_current_user_default_owner().is_ok();
         // Only our admitted operational stores change journal mode. Official
         // profile modes are never changed by the reader.
-        self.db
-            .lock()
-            .map_err(|_| anyhow::anyhow!("registry lock poisoned"))?
-            .pragma_update(None, "journal_mode", "WAL")?;
-        let (control, extensions) = self.control(account, |db| {
-            db.pragma_update(None, "journal_mode", "WAL")?;
-            let control = pin(&self.account_dir(account)?.join("agent/control.sqlite"))?;
+        let registry_path = self.root.join("registry.sqlite");
+        {
+            let registry = self.registry()?;
+            let mode: String = registry.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
+            if !mode.eq_ignore_ascii_case("wal") {
+                registry.pragma_update(None, "journal_mode", "WAL")?;
+            }
+            registry.query_row("SELECT count(*) FROM sqlite_schema", [], |r| {
+                r.get::<_, i64>(0)
+            })?;
+        }
+        let (control, db, extensions) = self.control_in_wal(account, |db| {
+            // Establish a WAL read transaction on the cached connection before
+            // opening the read-only snapshot so `-shm` stays mapped by the
+            // persistent connection across snapshot teardown.
+            db.query_row("SELECT count(*) FROM sqlite_schema", [], |r| {
+                r.get::<_, i64>(0)
+            })?;
+            let control_path = self.account_dir(account)?.join("agent/control.sqlite");
+            let pinned_control = pin(&control_path)?;
+            if !default_owner_ok {
+                let _ = crate::admission::reclaim_companions(&control_path);
+            }
+            // Pin registry while still holding `self.db` so a concurrent
+            // `Store::close()` cannot close `registry.sqlite` and latch the
+            // store closed before this read-only handle opens.
+            let pinned_registry = pin(&registry_path)?;
+            if !default_owner_ok {
+                let _ = crate::admission::reclaim_companions(&registry_path);
+            }
+            Self::require_registered(&pinned_registry, account)?;
             let path = self.extensions_path(account)?;
             let extensions = match fs::symlink_metadata(&path) {
                 Ok(_) => {
@@ -51,20 +78,22 @@ impl Store {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
                 Err(e) => return Err(e.into()),
             };
-            Ok((control, extensions))
+            if !default_owner_ok && extensions.is_some() {
+                let _ = admission::reclaim_companions(&path);
+            }
+            Ok((pinned_control, pinned_registry, extensions))
         })?;
-        let db = pin(&self.root.join("registry.sqlite"))?;
-        Self::require_registered(&db, account)?;
         Ok(Self {
             root: self.root.clone(),
             server_id: self.server_id.clone(),
-            db: Mutex::new(db),
+            db: Mutex::new(Some(db)),
             admitted: Mutex::new(Default::default()),
             extensions: Default::default(),
             _lease: self._lease.clone(),
             snapshot: Some(ReadSnapshot {
                 account: account.into(),
-                control: Mutex::new(control),
+                control: Mutex::new(Some(control)),
+                closed: AtomicBool::new(false),
                 extensions: Mutex::new(extensions),
             }),
         })
@@ -78,6 +107,20 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn explicit_snapshot_close_does_not_reopen_control_or_extensions() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = Arc::new(Store::open(&tmp.path().join("data"))?);
+        store.create_account("one")?;
+        let snapshot = store.read_snapshot("one")?;
+        snapshot.with_extensions_db("one", |_| Ok(()))?;
+        snapshot.close()?;
+        assert!(snapshot.runtime("one", "value").is_err());
+        assert!(snapshot.with_extensions_db("one", |_| Ok(())).is_err());
+        store.put_runtime("one", "value", b"still open")?;
+        Ok(())
+    }
+
     #[test]
     fn readers_retain_their_boundary_without_blocking_writes() {
         let tmp = tempfile::tempdir().unwrap();

@@ -63,6 +63,23 @@ impl ExtensionsPool {
         Ok(slots.get(account).is_some_and(|s| Arc::ptr_eq(s, slot)))
     }
 
+    // The caller holds the registry lock, preventing new admissions.
+    pub(crate) fn close_all(&self) {
+        let slots = {
+            let mut slots = self
+                .slots
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.removal_generation.fetch_add(1, Ordering::Relaxed);
+            std::mem::take(&mut *slots)
+        };
+        for (_, slot) in slots {
+            slot.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+        }
+    }
+
     // The caller holds the registry lock. Detach first to fence queued users,
     // then wait for an active operation before allowing removal to commit.
     pub(crate) fn evict(&self, account: &str) {
@@ -165,7 +182,14 @@ fn strip_tables(db: &Connection) -> Result<()> {
     for table in LEGACY_TABLES {
         db.execute(&format!("DROP TABLE IF EXISTS {table}"), [])?;
     }
-    db.pragma_update(None, "user_version", operations::ACCOUNT_SCHEMA_VERSION)?;
+    // Legacy Alpha used versions 16–18 for extensions, before upstream's v16.
+    if !table_exists(db, "message_forwards")? {
+        db.execute_batch(include_str!(
+            "../migrations/account/V016__message_forwards.sql"
+        ))?;
+    } else {
+        db.pragma_update(None, "user_version", operations::ACCOUNT_SCHEMA_VERSION)?;
+    }
     Ok(())
 }
 
@@ -406,6 +430,7 @@ impl Store {
                 .extensions
                 .lock()
                 .map_err(|_| anyhow::anyhow!("read snapshot unavailable"))?;
+            ensure!(!snapshot.closed.load(Ordering::Acquire), "store is closed");
             if db.is_none() {
                 // No extension file existed when this snapshot was pinned.
                 let empty = Connection::open_in_memory()?;
@@ -418,10 +443,7 @@ impl Store {
         let slot = loop {
             let generation = self.extensions.removal_generation.load(Ordering::Relaxed);
             {
-                let guard = self
-                    .db
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("registry lock poisoned"))?;
+                let guard = self.registry()?;
                 Self::require_registered(&guard, account)?;
             }
             // A removal between the registry check and slot lookup must not
@@ -587,7 +609,7 @@ mod tests {
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; BEGIN IMMEDIATE;")?;
         db.execute_batch(SCHEMA)?;
         db.execute_batch(SEED)?;
-        db.execute_batch("DROP TABLE extensions_meta;")?;
+        db.execute_batch("DROP TABLE extensions_meta; DROP TABLE message_forwards;")?;
         for table in match version {
             16 => &LEGACY_TABLES[2..],
             17 => &LEGACY_TABLES[8..],
@@ -607,7 +629,8 @@ mod tests {
 
     fn assert_upstream_control(path: &Path) -> Result<()> {
         let db = Connection::open(path)?;
-        assert_eq!(version(&db)?, 15);
+        assert_eq!(version(&db)?, operations::ACCOUNT_SCHEMA_VERSION);
+        assert!(table_exists(&db, "message_forwards")?);
         for table in LEGACY_TABLES {
             assert!(!table_exists(&db, table)?, "{table}");
         }
@@ -1009,17 +1032,16 @@ mod tests {
     #[test]
     fn unknown_v16_is_rejected_even_with_one_legacy_marker() -> Result<()> {
         let (_temp, store, control, extensions) = fixture()?;
+        store.runtime(ACCOUNT, "unused")?;
         let db = Connection::open(&control)?;
         for sql in [
-            "PRAGMA user_version=16;",
+            "DROP TABLE message_forwards; PRAGMA user_version=16;",
             "CREATE TABLE recalled_snapshots(unrelated TEXT);",
         ] {
             db.execute_batch(sql)?;
             let error = store.runtime(ACCOUNT, "unused").unwrap_err();
             assert!(
-                error
-                    .to_string()
-                    .contains("unsupported account sidecar schema"),
+                format!("{error:#}").contains("unsupported account sidecar schema"),
                 "{error:#}"
             );
             assert_eq!(version(&db)?, 16);

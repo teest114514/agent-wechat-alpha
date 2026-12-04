@@ -337,7 +337,7 @@ fn fields(message: &AddMessage, body: &[u8], sort: i64) -> Result<(RawFields, St
     }
     if !matches!(
         message.message_type,
-        1 | 3 | 34 | 42 | 43 | 47 | 48 | 49 | 50 | 62 | 66 | 10000 | 11000
+        1 | 3 | 34 | 42 | 43 | 47 | 48 | 49 | 50 | 62 | 66 | 67 | 10000 | 11000
     ) {
         bail!("unsupported_message_projection_type")
     }
@@ -412,10 +412,10 @@ fn fields(message: &AddMessage, body: &[u8], sort: i64) -> Result<(RawFields, St
             crate::payments::stored_notice(text).unwrap_or_else(|| text.to_string())
         }
         1 | 11000 => std::str::from_utf8(body)?.to_string(),
-        42 | 66 => std::str::from_utf8(body)
-            .ok()
-            .and_then(crate::quotes::contact_card_text)
-            .unwrap_or_default(),
+        42 | 66 | 67 => crate::contact_cards::session_summary_for_card(
+            i64::from(message.message_type),
+            std::str::from_utf8(body).unwrap_or_default(),
+        ),
         49 => title.unwrap_or_default(),
         50 => {
             let summary = std::str::from_utf8(body).ok().and_then(|text| {
@@ -613,6 +613,7 @@ impl Core {
         };
         Ok(matches!(local_type, Some(0..=4)))
     }
+    #[expect(clippy::too_many_lines)]
     fn apply_sync_command_once(
         &self,
         account: &str,
@@ -798,7 +799,7 @@ impl Core {
             }
             if !matches!(
                 message.message_type,
-                1 | 3 | 34 | 42 | 43 | 47 | 48 | 49 | 50 | 62 | 66 | 10000 | 11000
+                1 | 3 | 34 | 42 | 43 | 47 | 48 | 49 | 50 | 62 | 66 | 67 | 10000 | 11000
             ) {
                 // Skipped as handled; see `SKIPPED_BLOCKERS`.
                 return Err(message_blocker(&message).into());
@@ -1232,11 +1233,38 @@ impl Core {
                     }
                 }
             }
+            let semantic_echo_matches = stored.local_type == expected_local_type
+                && stored.content.text.as_deref().is_some_and(|existing| {
+                    crate::contact_cards::contact_card_echo_matches(
+                        i64::from(message.message_type),
+                        &message.peer,
+                        stored.sender.as_deref(),
+                        existing,
+                        Some(&sender),
+                        expected,
+                    ) || (message.message_type == 48
+                        && crate::runtime::forwards::location_echo_matches(
+                            &message.peer,
+                            stored.sender.as_deref(),
+                            existing,
+                            Some(&sender),
+                            expected,
+                        ))
+                        || (message.message_type == 49
+                            && crate::runtime::forwards::app_msg_echo_matches(
+                                &message.peer,
+                                stored.sender.as_deref(),
+                                existing,
+                                Some(&sender),
+                                expected,
+                            ))
+                });
             if !voice_stream_updated
                 && !already_finalized_voice
                 && !voice_stream_replay
                 && (stored.create_time != message.created_at as i64
                     || (!already_expanded
+                        && !semantic_echo_matches
                         && (stored.content.text.as_deref() != Some(expected)
                             || stored.local_type != expected_local_type)))
             {
@@ -2181,6 +2209,7 @@ mod encrypted_roundtrip {
         );
     }
     #[test]
+    #[expect(clippy::too_many_lines)]
     fn supported_status_controls_recover_blocked_batch_without_session_mutation() {
         use base64::Engine;
         let temporary = tempfile::tempdir().unwrap();
@@ -2526,6 +2555,7 @@ mod encrypted_roundtrip {
     }
 
     #[tokio::test]
+    #[expect(clippy::too_many_lines)]
     async fn reordered_unread_columns_recover_message_only_commit_and_exact_read_once() {
         use base64::Engine;
         let temporary = tempfile::tempdir().unwrap();
@@ -2886,12 +2916,12 @@ mod encrypted_roundtrip {
                 id: 9999,
                 payload: vec![8, 1],
             },
-            // An unknown message type: the profile writer doesn't support type 999.
+            // An unsupported message variant: the profile writer doesn't project type 55.
             add(
-                999,
+                55,
                 "peer",
                 "synthetic_self",
-                br#"<msg username="private-card-user" nickname="private-card-name"/>"#,
+                br#"<msg unsupported="private-variant"/>"#,
                 700,
                 100,
             ),
@@ -3243,6 +3273,7 @@ mod encrypted_roundtrip {
         );
     }
 
+    #[expect(clippy::too_many_lines)]
     fn partial_read_fixture(
         operation: u32,
         ordinary_peer: &str,
@@ -3503,6 +3534,7 @@ mod encrypted_roundtrip {
         );
     }
     #[test]
+    #[expect(clippy::too_many_lines)]
     fn encrypted_all_families_new_groups_outgoing_u64_and_replay_have_durable_rows_before_events() {
         let temporary = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::open(&temporary.path().join("data")).unwrap());
@@ -3842,6 +3874,7 @@ mod encrypted_roundtrip {
             share: Some(share),
             quote: None,
             mentions: None,
+            contact_card: None,
         };
         let sealed = core
             .vault
@@ -3929,6 +3962,7 @@ impl Core {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_lines)]
     pub(crate) fn project_accepted_media_source(
         &self,
         account: &str,
@@ -3942,7 +3976,7 @@ impl Core {
         outgoing_source: Option<&str>,
     ) -> Result<wechat_profile::SourceMessageId> {
         identity(destination)?;
-        if ![3, 34, 43, 47, 49].contains(&message_type)
+        if ![3, 34, 42, 43, 47, 48, 49, 66, 67].contains(&message_type)
             || content.is_empty()
             || content.len() > 4 * 1024 * 1024
             || summary.len() > 65536
@@ -3982,13 +4016,39 @@ impl Core {
             let existing = self
                 .profile_reader(account)?
                 .message(&source, Some(&state.own_username))?;
+            let content_matches = existing.content.text.as_deref() == Some(content)
+                || existing.content.text.as_deref().is_some_and(|stored| {
+                    crate::contact_cards::contact_card_echo_matches(
+                        i64::from(message_type),
+                        destination,
+                        existing.sender.as_deref().or(Some(&state.own_username)),
+                        stored,
+                        Some(&state.own_username),
+                        content,
+                    ) || (message_type == 48
+                        && crate::runtime::forwards::location_echo_matches(
+                            destination,
+                            existing.sender.as_deref().or(Some(&state.own_username)),
+                            stored,
+                            Some(&state.own_username),
+                            content,
+                        ))
+                        || (message_type == 49
+                            && crate::runtime::forwards::app_msg_echo_matches(
+                                destination,
+                                existing.sender.as_deref().or(Some(&state.own_username)),
+                                stored,
+                                Some(&state.own_username),
+                                content,
+                            ))
+                });
             if self
                 .store
                 .recall_marker(account, destination, server_message_id)?
                 .is_none()
                 && (existing.local_type != local_type.to_string()
                     || existing.sender.as_deref() != Some(&state.own_username)
-                    || existing.content.text.as_deref() != Some(content)
+                    || !content_matches
                     || outgoing_source.is_some_and(|source| {
                         crate::mentions(existing.source.text.as_deref(), Some(&state.own_username))
                             != crate::mentions(Some(source), Some(&state.own_username))
@@ -4634,5 +4694,141 @@ mod automatic_voice_tests {
             .any(|e| e.kind == "message.committed"
                 && e.data["messageId"].as_str() == Some(catchup_msg_id.as_str())));
         assert_eq!(core.media_assets("one", &catchup_msg_id).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn incoming_contact_cards_project_across_types_and_reconcile_server_rewritten_echoes() {
+        let (_dir, store, core) = fixture();
+        // Direct type 42 personal card
+        let dm_card = add(
+            42,
+            "peer",
+            "synthetic_self",
+            b"<msg username=\"v3_tok@stranger\" nickname=\"Lin Mei\" city=\"San Francisco\" province=\"California\" antispamticket=\"v4_ticket@stranger\" scene=\"17\" />",
+            301,
+            1000,
+        );
+        core.apply_received_sync_command("one", &dm_card, "card-dm-42", "live")
+            .unwrap();
+
+        // Group type 42 Official Account card with sender:\n envelope
+        let group_card = add(
+            42,
+            "room@chatroom",
+            "synthetic_self",
+            b"peer:\n<msg username=\"gh_example\" nickname=\"Example News\" certflag=\"24\" certinfo=\"Official updates\" />",
+            302,
+            1001,
+        );
+        core.apply_received_sync_command("one", &group_card, "card-group-42", "live")
+            .unwrap();
+
+        // Direct type 66 (WeCom) and type 67 (Customer Support) cards
+        let wecom_card = add(
+            66,
+            "peer",
+            "synthetic_self",
+            b"<msg username=\"worker@openim\" nickname=\"Chen Wei\" openimdesc=\"Acme Corp\" />",
+            303,
+            1002,
+        );
+        core.apply_received_sync_command("one", &wecom_card, "card-dm-66", "live")
+            .unwrap();
+        let cs_card = add(
+            67,
+            "peer",
+            "synthetic_self",
+            b"<msg username=\"support@kefu.openim\" nickname=\"Support Desk\" openimdesc=\"Acme Support\" />",
+            304,
+            1003,
+        );
+        core.apply_received_sync_command("one", &cs_card, "card-dm-67", "live")
+            .unwrap();
+
+        let dm_items = core.messages("one", "peer", Some(20), None).unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(dm_items.len(), 3);
+        assert!(dm_items
+            .iter()
+            .any(|m| m["serverId"] == "301" && m["summary"]["cardKind"] == "personal"));
+        assert!(dm_items
+            .iter()
+            .any(|m| m["serverId"] == "303" && m["summary"]["cardKind"] == "wecom"));
+        assert!(dm_items
+            .iter()
+            .any(|m| m["serverId"] == "304" && m["summary"]["cardKind"] == "customer_support"));
+
+        let group_items = core
+            .messages("one", "room@chatroom", Some(20), None)
+            .unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(group_items.len(), 1);
+        assert_eq!(group_items[0]["summary"]["cardKind"], "official_account");
+        assert_eq!(group_items[0]["summary"]["nickname"], "Example News");
+
+        // Send-then-sync-echo reconciliation: locally projected outgoing card XML followed by
+        // a server-rewritten NewSync echo (dropping <?xml ...?> and rewriting username/ticket)
+        // must reconcile cleanly instead of stalling sync with message_identity_conflict.
+        let local_xml = "<?xml version=\"1.0\"?>\n<msg username=\"wxid_friend\" nickname=\"Alice\" antispamticket=\"\" scene=\"17\" />";
+        core.project_accepted_media(
+            "one",
+            "peer",
+            42,
+            local_xml,
+            "[Contact card] Alice",
+            1010,
+            "305",
+            "send-card-305",
+        )
+        .unwrap();
+        let echoed_card = add(
+            42,
+            "synthetic_self",
+            "peer",
+            b"<msg username=\"v3_echoed@stranger\" nickname=\"Alice\" antispamticket=\"v4_echoed@stranger\" scene=\"17\" />",
+            305,
+            1010,
+        );
+        core.apply_received_sync_command("one", &echoed_card, "card-echo-305", "live")
+            .unwrap();
+        assert!(store.pending_sync("one").unwrap().is_empty());
+
+        // Mismatched cards with the same identity tuple must still fail with
+        // message_identity_conflict (different nickname or different non-stranger username).
+        let wrong_nick = add(
+            42,
+            "synthetic_self",
+            "peer",
+            b"<msg username=\"v3_other@stranger\" nickname=\"Bob\" antispamticket=\"v4_other@stranger\" scene=\"17\" />",
+            305,
+            1010,
+        );
+        let err = core
+            .apply_received_sync_command("one", &wrong_nick, "card-echo-305-bad-nick", "live")
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("message_identity_conflict"),
+            "unexpected error: {err:#}"
+        );
+
+        let wrong_user = add(
+            42,
+            "synthetic_self",
+            "peer",
+            b"<msg username=\"wxid_other\" nickname=\"Alice\" antispamticket=\"\" scene=\"17\" />",
+            305,
+            1010,
+        );
+        let err = core
+            .apply_received_sync_command("one", &wrong_user, "card-echo-305-bad-user", "live")
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("message_identity_conflict"),
+            "unexpected error: {err:#}"
+        );
     }
 }

@@ -6,6 +6,8 @@ pub mod call_types;
 
 pub mod calls;
 mod contact_cards;
+pub use contact_cards::ContactCardSendRequest;
+mod contact_sort;
 mod format;
 mod forwarded;
 mod links;
@@ -60,6 +62,7 @@ mod thread_summaries;
 pub use media_types::*;
 mod runtime;
 pub mod upstream;
+mod xml_writer;
 pub use pagination::*;
 pub use profile::*;
 pub use runtime::*;

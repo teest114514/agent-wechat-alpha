@@ -15,27 +15,20 @@ export function TimelineLegend({ overlay }: { overlay: WcdbThreadOverlay }) {
   return overlay.hasWcdbHighlights && <WcdbLegendBar />;
 }
 
-export type AgentMessageProps = {
-  message: NativeMessage;
-  connection: Connection;
-  name: (id: string) => string;
-  overlay?: WcdbMessageOverlay;
-};
-
-type WcdbMessageOverlay = {
+export type WcdbMessageOverlay = {
   diff?: MessageSyncDiff;
   recalledSnapshot?: RecalledSnapshot;
   wcdbSticker?: StickerOverlay;
   wcdbForward?: ForwardRecord;
 };
 
-export function Timeline({ overlay, connection, accountId, ownUsername, name, Message, MessageDate }: {
+export function Timeline({ overlay, connection, accountId, ownUsername, name, renderAgent, MessageDate }: {
   overlay: WcdbThreadOverlay;
   connection: Connection;
   accountId: string;
   ownUsername?: string | null;
   name: (id: string) => string;
-  Message: ComponentType<AgentMessageProps>;
+  renderAgent: (message: NativeMessage, overlay?: WcdbMessageOverlay) => ReactNode;
   MessageDate: ComponentType<{ value: string | null }>;
 }) {
   const { mergedTimeline, diffByServerId, snapshotByServerId, stickersByServerId, forwardsByServerId } = overlay;
@@ -50,17 +43,12 @@ export function Timeline({ overlay, connection, accountId, ownUsername, name, Me
       const m = entry.message;
       return (
         <ConversationItem key={m.id} messageId={m.id}>
-          <Message
-            message={m}
-            connection={connection}
-            name={name}
-            overlay={m.serverId ? {
-              diff: diffByServerId.get(m.serverId),
-              recalledSnapshot: snapshotByServerId.get(m.serverId),
-              wcdbSticker: stickersByServerId[m.serverId],
-              wcdbForward: forwardsByServerId[m.serverId],
-            } : undefined}
-          />
+          {renderAgent(m, m.serverId ? {
+            diff: diffByServerId.get(m.serverId),
+            recalledSnapshot: snapshotByServerId.get(m.serverId),
+            wcdbSticker: stickersByServerId[m.serverId],
+            wcdbForward: forwardsByServerId[m.serverId],
+          } : undefined)}
           {showNextDate && (
             <MessageDate value={nextEntry.createdAt} />
           )}

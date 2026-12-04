@@ -8,6 +8,7 @@ mod calls_interface_tests;
 mod chatlog_routes;
 mod contact_requests;
 pub mod contracts;
+mod forwards;
 mod groups;
 #[cfg(test)]
 mod http_interface_tests;
@@ -135,6 +136,7 @@ impl IntoResponse for ApiError {
     }
 }
 impl From<anyhow::Error> for ApiError {
+    #[expect(clippy::too_many_lines)]
     fn from(error: anyhow::Error) -> Self {
         let message = error.to_string();
         if let Some(error) = alpha_ext::error_code(&message) {
@@ -158,6 +160,20 @@ impl From<anyhow::Error> for ApiError {
             ("invalid_recipient_reference", StatusCode::BAD_REQUEST),
             ("invalid_contact_request_id", StatusCode::BAD_REQUEST),
             ("invalid_contact_idempotency_key", StatusCode::BAD_REQUEST),
+            ("invalid_contact_card_request", StatusCode::BAD_REQUEST),
+            ("unsupported_contact_card_target", StatusCode::BAD_REQUEST),
+            ("invalid_forward_request", StatusCode::BAD_REQUEST),
+            ("forward_source_thread_mismatch", StatusCode::BAD_REQUEST),
+            ("unsupported_forward_message_type", StatusCode::BAD_REQUEST),
+            ("unsupported_combine_message_type", StatusCode::BAD_REQUEST),
+            ("forward_disabled", StatusCode::FORBIDDEN),
+            ("forbidden", StatusCode::FORBIDDEN),
+            ("forward_media_unavailable", StatusCode::CONFLICT),
+            ("forward_payload_too_large", StatusCode::PAYLOAD_TOO_LARGE),
+            ("forward_not_found", StatusCode::NOT_FOUND),
+            ("message_not_found", StatusCode::NOT_FOUND),
+            ("contact_not_found", StatusCode::NOT_FOUND),
+            ("contact_card_avatar_unavailable", StatusCode::NOT_FOUND),
             ("sticker_preparation_not_found", StatusCode::NOT_FOUND),
             ("custom_sticker_not_found", StatusCode::NOT_FOUND),
             ("sticker_revision_mismatch", StatusCode::PRECONDITION_FAILED),
@@ -769,6 +785,11 @@ async fn login(
     ))
 }
 fn require_operation_scope(claims: &Claims, account: &str, kind: &str) -> ApiResult<()> {
+    if kind == "message_forward" {
+        claims.require(Some(account), "read")?;
+        claims.require(Some(account), "send")?;
+        return Ok(());
+    }
     claims.require(
         Some(account),
         match kind {
@@ -1087,6 +1108,26 @@ async fn image(
     )
         .into_response())
 }
+async fn card_avatar(
+    State(app): State<App>,
+    Extension(c): Extension<Claims>,
+    Path((a, id)): Path<(String, String)>,
+) -> ApiResult<Response> {
+    c.require(Some(&a), "media")?;
+    let media = app
+        .core
+        .message_card_avatar(&a, &id)
+        .await
+        .map_err(ApiError::from)?;
+    Ok((
+        [
+            ("content-type", media.media_type),
+            ("cache-control", "private, no-store".into()),
+        ],
+        media.bytes,
+    )
+        .into_response())
+}
 /// Request to look up one or two contacts live on WeChat.
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -1383,12 +1424,7 @@ pub fn router(core: Arc<Core>, token: &str) -> Router {
         .api_route("/v1/status", get(status))
         .api_route("/v1/daemon/shutdown", post(shutdown_daemon))
         .api_route("/v1/tokens", get(tokens).post(issue_token))
-        .api_route("/v1/access-tokens", get(tokens).post(issue_token))
         .api_route("/v1/tokens/{id}", axum::routing::delete(revoke_token))
-        .api_route(
-            "/v1/access-tokens/{id}",
-            axum::routing::delete(revoke_token),
-        )
         .api_route("/v1/accounts", get(accounts).post(create_account))
         .api_route("/v1/profiles/official", post(prepare_official_profile))
         .api_route(
@@ -1422,6 +1458,10 @@ pub fn router(core: Arc<Core>, token: &str) -> Router {
         .api_route("/v1/accounts/{a}/messages/{id}", get(message))
         .api_route("/v1/accounts/{a}/avatars/{id}", get(avatar))
         .api_route("/v1/accounts/{a}/messages/{id}/image", get(image))
+        .api_route(
+            "/v1/accounts/{a}/messages/{id}/card-avatar",
+            get(card_avatar),
+        )
         .api_route("/v1/accounts/{a}/sends", post(media::send))
         .api_route("/v1/accounts/{a}/sends/{id}", get(send_status))
         .api_route(
@@ -1429,13 +1469,13 @@ pub fn router(core: Arc<Core>, token: &str) -> Router {
             post(read_state),
         )
         .api_route("/v1/accounts/{a}/events", get(events))
-        .api_route("/v1/accounts/{a}/event-log", get(events))
         .api_route("/v1/accounts/{a}/events/stream", get(stream))
         .api_route("/v1/accounts/{a}/consumers/{consumer}/ack", post(ack))
         .layer(DefaultBodyLimit::max(128 * 1024))
         .merge(media::routes())
         .merge(stickers::routes())
         .merge(actions::routes())
+        .merge(forwards::routes())
         .merge(groups::routes())
         .merge(contact_requests::routes())
         .merge(call_routes());
@@ -2082,6 +2122,267 @@ mod tests {
         }
     }
     #[tokio::test]
+    async fn contact_card_send_and_avatar_validate_scopes_and_inputs() {
+        let (_temp, core, app) = setup();
+        let send_only = "cccccccccccccccccccccccccccccccc";
+        let read_only = "dddddddddddddddddddddddddddddddd";
+        for (token, scope) in [(send_only, "send"), (read_only, "read")] {
+            core.store
+                .issue_token(
+                    scope,
+                    &format!("{:x}", Sha256::digest(token.as_bytes())),
+                    &["one".into()],
+                    &[scope.into()],
+                    None,
+                )
+                .unwrap();
+        }
+        // Read-only token cannot send a contact card.
+        let card = json!({"kind":"contact_card","threadId":"peer","contactId":"self"});
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/accounts/one/sends")
+                    .header("authorization", format!("Bearer {read_only}"))
+                    .header("idempotency-key", "card-scope-key")
+                    .header("content-type", "application/json")
+                    .body(Body::from(card.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+        // Invalid contact_card payloads (missing contactId, unknown field, chatroom target) return 400.
+        for bad in [
+            json!({"kind":"contact_card","threadId":"peer"}),
+            json!({"kind":"contact_card","threadId":"peer","sourceMessageId":"msg-1"}),
+            json!({"kind":"contact_card","threadId":"peer","contactId":"room@chatroom"}),
+            json!({"kind":"contact_card","threadId":"peer","contactId":"self","extra":true}),
+        ] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/accounts/one/sends")
+                        .header("authorization", format!("Bearer {OWNER}"))
+                        .header("idempotency-key", "bad-card-key")
+                        .header("content-type", "application/json")
+                        .body(Body::from(bad.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        }
+
+        // Card avatar route requires media scope.
+        assert_eq!(
+            call(
+                app.clone(),
+                "GET",
+                "/v1/accounts/one/messages/opaque-msg-id/card-avatar",
+                None,
+                None
+            )
+            .await
+            .0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            call(
+                app.clone(),
+                "GET",
+                "/v1/accounts/one/messages/opaque-msg-id/card-avatar",
+                Some(read_only),
+                None
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn forward_routes_validate_scopes_inputs_and_capabilities() {
+        let (_temp, core, app) = setup();
+        let read_only = "dddddddddddddddddddddddddddddddd";
+        let send_only = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        let read_and_send = "ffffffffffffffffffffffffffffffff";
+        for (token, name, scopes) in [
+            (read_only, "read", vec!["read".into()]),
+            (send_only, "send", vec!["send".into()]),
+            (
+                read_and_send,
+                "read-send",
+                vec!["read".into(), "send".into()],
+            ),
+        ] {
+            core.store
+                .issue_token(
+                    name,
+                    &format!("{:x}", Sha256::digest(token.as_bytes())),
+                    &["one".into()],
+                    &scopes,
+                    None,
+                )
+                .unwrap();
+        }
+
+        // Capabilities advertises messageForward: true.
+        let (status, caps) = call(
+            app.clone(),
+            "GET",
+            "/v1/accounts/one/capabilities",
+            Some(read_only),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(caps["messageForward"], true);
+
+        let valid = json!({
+            "destination": "wxid_dest",
+            "messageIds": ["msg_one"],
+            "mode": "separate"
+        });
+        // Both read and send scopes are required for POST /forwards and GET /forwards/by-idempotency-key.
+        for token in [read_only, send_only] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/accounts/one/forwards")
+                        .header("authorization", format!("Bearer {token}"))
+                        .header("idempotency-key", "fwd-scope-key")
+                        .header("content-type", "application/json")
+                        .body(Body::from(valid.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::FORBIDDEN);
+            let (status, _) = call(
+                app.clone(),
+                "GET",
+                "/v1/accounts/one/forwards/by-idempotency-key?key=fwd-scope-key",
+                Some(token),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+        }
+
+        // Token with both read and send passes scope check and gets 404 for unknown key.
+        let (status, body) = call(
+            app.clone(),
+            "GET",
+            "/v1/accounts/one/forwards/by-idempotency-key?key=missing-key",
+            Some(read_and_send),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["error"]["code"], "forward_not_found");
+
+        // Invalid forward payloads (empty messageIds, title on separate, unknown field, duplicates) fail with 400/422.
+        for bad in [
+            json!({"destination":"wxid_dest","messageIds":[],"mode":"separate"}),
+            json!({"destination":"wxid_dest","messageIds":["msg_1"],"mode":"separate","title":"Bad"}),
+            json!({"destination":"wxid_dest","messageIds":["msg_1","msg_1"],"mode":"combine"}),
+            json!({"destination":"wxid_dest","messageIds":["msg_1"],"mode":"separate","extra":true}),
+        ] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/accounts/one/forwards")
+                        .header("authorization", format!("Bearer {read_and_send}"))
+                        .header("idempotency-key", "fwd-bad-key")
+                        .header("content-type", "application/json")
+                        .body(Body::from(bad.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert!(
+                matches!(
+                    res.status(),
+                    StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
+                ),
+                "unexpected status {} for {bad}",
+                res.status()
+            );
+        }
+
+        // Verify GET /operations/{id} and DELETE /operations/{id} enforce BOTH read + send for message_forward.
+        let op = wechat_store::Operation {
+            id: "fwd-scope-op".into(),
+            account_id: "one".into(),
+            kind: "message_forward".into(),
+            state: "queued".into(),
+            result: json!({"destination":"wxid_dest","sourceThreadId":null,"mode":"separate","messageIds":["msg_1"],"partial":false,"remoteOutcome":"not_attempted","profileProjection":"pending","items":[{"index":0,"kind":"message","sourceMessageIds":["msg_1"],"state":"queued","clientId":"1","serverId":null,"localMessageId":null,"errorCode":null}]}),
+            created_at: "2026-12-01T00:00:00Z".into(),
+            updated_at: "2026-12-01T00:00:00Z".into(),
+        };
+        core.store
+            .create_message_forward(&op, "fwd-op-scope-key", &"a".repeat(64), b"req", b"rec")
+            .unwrap();
+        for token in [read_only, send_only] {
+            assert_eq!(
+                call(
+                    app.clone(),
+                    "GET",
+                    "/v1/accounts/one/operations/fwd-scope-op",
+                    Some(token),
+                    None
+                )
+                .await
+                .0,
+                StatusCode::FORBIDDEN
+            );
+            assert_eq!(
+                call(
+                    app.clone(),
+                    "DELETE",
+                    "/v1/accounts/one/operations/fwd-scope-op",
+                    Some(token),
+                    None
+                )
+                .await
+                .0,
+                StatusCode::FORBIDDEN
+            );
+        }
+        let (status, got) = call(
+            app.clone(),
+            "GET",
+            "/v1/accounts/one/operations/fwd-scope-op",
+            Some(read_and_send),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(got["kind"], "message_forward");
+        let (status, cancelled) = call(
+            app.clone(),
+            "DELETE",
+            "/v1/accounts/one/operations/fwd-scope-op",
+            Some(read_and_send),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(cancelled["state"], "cancelled");
+    }
+
+    #[tokio::test]
     async fn share_send_validates_scope_and_metadata_before_account_or_network_access() {
         let (_temp, core, app) = setup();
         let read = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -2535,7 +2836,7 @@ mod tests {
         let request = |body: &Value| {
             Request::builder()
                 .method("POST")
-                .uri("/v1/accounts/one/login-attempts")
+                .uri("/v1/accounts/one/auth/login")
                 .header("authorization", format!("Bearer {OWNER}"))
                 .header("idempotency-key", "login-retry-test")
                 .header("content-type", "application/json")

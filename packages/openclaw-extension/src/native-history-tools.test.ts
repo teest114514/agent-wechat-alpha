@@ -155,7 +155,7 @@ test("registration separates default current-thread tools from optional account-
   assert.equal(registrations[0][0].contextVersion, 2); assert.deepEqual(registrations[0][1], { names: toolNames });
   assert.equal(registrations[1][0].contextVersion, 2); assert.deepEqual(registrations[1][1], { names: archiveNames, optional: true });
   const manifest = JSON.parse(readFileSync(new URL("../openclaw.plugin.json", import.meta.url), "utf8"));
-  assert.deepEqual(manifest.contracts.tools, [...toolNames, ...archiveNames, "wechat_recall", "wechat_send_share", "wechat_group_info", "wechat_stickers", "wechat_login", "wechat_call", "wechat_contacts", "wechat_contact_request"]);
+  assert.deepEqual(manifest.contracts.tools, [...toolNames, ...archiveNames, "wechat_recall", "wechat_send_share", "wechat_send_contact_card", "wechat_forward", "wechat_group_info", "wechat_stickers", "wechat_login", "wechat_call", "wechat_contacts", "wechat_contact_request"]);
   for (const name of archiveNames) assert.equal(manifest.toolMetadata[name].optional, true);
   for (const tool of fixture().tools) {
     const schema = tool.parameters as any; assert.equal(schema.additionalProperties, false);
@@ -513,4 +513,31 @@ test("history media identity failures remain terminal unavailable without stale 
     assert.equal(value.calls.some(call => call[0] === "saveMedia"), false);
     assert.equal(value.calls.filter(call => call[0] === "transferMedia").length, stage === "transfer" ? 1 : 0);
   }
+});
+test("history tools expose contact card details and forwarded batches (49/19 and 49/40)", async t => {
+  const value = await mediaFixture(t);
+  value.setMessages([
+    { id: "card-1", accountId: "a", threadId: "room@chatroom", senderId: "u1", direction: "incoming", type: 42,
+      body: "[Shared contact]\nAlice Lin", summary: { kind: "contact_card", cardKind: "personal", nickname: "Alice Lin", alias: "alice_wx", username: "wxid_alice", region: "Shanghai", contactId: "wxid_alice", isSelf: false, avatarAvailable: true, recipientRef: "opaque_secret_ref" } },
+    { id: "fwd-19", accountId: "a", threadId: "room@chatroom", senderId: "u1", direction: "incoming", type: 49, appMessageType: 19,
+      body: "[Chat History] Team\nAlice: Hi" },
+    { id: "fwd-40", accountId: "a", threadId: "room@chatroom", senderId: "u1", direction: "incoming", type: 49, appMessageType: 40,
+      body: "[Chat History] Team\n[Chat History unavailable]" },
+  ]);
+  const result: any = await value.run("wechat_history", {});
+  assert.equal(result.details.items.length, 3);
+  assert.equal(result.details.items[0].body, "[Contact card (Personal)] Alice Lin (WeChat ID: alice_wx · Username: wxid_alice · Region: Shanghai)");
+  assert.equal(result.details.items[0].attachment, undefined);
+  assert.deepEqual(result.details.items[0].summary, { kind: "contact_card", cardKind: "personal", nickname: "Alice Lin", alias: "alice_wx", username: "wxid_alice", region: "Shanghai" });
+  assert.equal(result.details.items[1].body, "[Chat History] Team\nAlice: Hi");
+  assert.equal(result.details.items[1].attachment, undefined);
+  assert.equal(result.details.items[2].body, "[Chat History] Team\n[Chat History unavailable]");
+  assert.equal(result.details.items[2].attachment, undefined);
+
+  const single: any = await value.run("wechat_message", { messageId: "card-1" });
+  assert.deepEqual(single.details.summary, { kind: "contact_card", cardKind: "personal", nickname: "Alice Lin", alias: "alice_wx", username: "wxid_alice", region: "Shanghai" });
+  assert.ok(!JSON.stringify(single).includes("opaque_secret_ref"));
+  assert.equal(single.details.summary.contactId, undefined);
+  assert.equal(single.details.summary.isSelf, undefined);
+  assert.equal(single.details.summary.avatarAvailable, undefined);
 });

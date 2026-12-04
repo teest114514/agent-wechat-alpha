@@ -995,8 +995,43 @@ enum MessageCommand {
         /// Message ID from wx messages list, checked to belong to the chat.
         id: Option<String>,
     },
-    /// Send text, a URL share, an image, a file, a video or a voice note.
+    /// Send text, a URL share, a contact card, an image, a file, a video or a voice note.
     Send(Box<MessageSendArgs>),
+    /// Forward one or more stored messages to a chat, individually or combined into a chat-history record.
+    Forward {
+        /// Destination chat ID from wx chats list.
+        #[arg(value_name = "TO_CHAT")]
+        destination: String,
+        /// One or more opaque local message IDs from wx messages list (up to 100).
+        #[arg(required = true, value_name = "MESSAGE_ID")]
+        message_ids: Vec<String>,
+        /// Optional source chat ID guard; every referenced message must belong to this chat.
+        #[arg(long, value_name = "SOURCE_CHAT")]
+        from: Option<String>,
+        /// Forwarding mode: separate (one by one) or combine (single chat-history record).
+        #[arg(long, default_value = "separate", value_parser = ["separate", "combine"])]
+        mode: String,
+        /// Optional chat-history title override; only valid with --mode combine.
+        #[arg(long, value_name = "TEXT")]
+        title: Option<String>,
+        /// Optional trailing comment message sent after the forwarded message(s).
+        #[arg(long, value_name = "TEXT")]
+        note: Option<String>,
+        /// Reuse this key when retrying so the daemon executes the forward only once.
+        #[arg(long, value_name = "KEY")]
+        idempotency_key: Option<String>,
+        /// Return as soon as the forward operation is queued instead of waiting for completion.
+        #[arg(long)]
+        detach: bool,
+        /// Seconds to wait for completion; the operation keeps running after the wait ends.
+        #[arg(
+            long,
+            default_value_t = 30,
+            conflicts_with = "detach",
+            value_name = "SECONDS"
+        )]
+        wait: u64,
+    },
     /// Show an outgoing send by ID.
     SendStatus {
         /// Send ID printed by wx messages send.
@@ -1029,20 +1064,23 @@ struct MessageSendArgs {
     /// Thumbnail image URL shown on the shared link card.
     #[arg(long, requires = "share")]
     thumbnail_url: Option<String>,
+    /// Send a contact card for a contact ID, Official Account ID, or "self".
+    #[arg(long, group = "payload", value_name = "CONTACT_ID")]
+    contact_card: Option<String>,
     /// Send this text message.
     #[arg(long, group = "payload")]
     text: Option<String>,
     /// Quote a stored message in this chat; also supply its exact server ID.
-    #[arg(long, requires_all = ["text", "quote_server_id"], conflicts_with_all = ["share", "image", "file", "video", "voice"])]
+    #[arg(long, requires_all = ["text", "quote_server_id"], conflicts_with_all = ["share", "contact_card", "image", "file", "video", "voice"])]
     quote_message_id: Option<String>,
     /// Exact server ID of the quoted message; use it with --quote-message-id.
-    #[arg(long, requires_all = ["text", "quote_message_id"], conflicts_with_all = ["share", "image", "file", "video", "voice"])]
+    #[arg(long, requires_all = ["text", "quote_message_id"], conflicts_with_all = ["share", "contact_card", "image", "file", "video", "voice"])]
     quote_server_id: Option<String>,
     /// Mention a group member by account ID; repeat for multiple members.
-    #[arg(long, requires = "text", conflicts_with_all = ["mention_all", "share", "image", "file", "video", "voice"])]
+    #[arg(long, requires = "text", conflicts_with_all = ["mention_all", "share", "contact_card", "image", "file", "video", "voice"])]
     mention: Vec<String>,
     /// Mention all group members (WeChat enforces the account's permissions).
-    #[arg(long, requires = "text", conflicts_with_all = ["mention", "share", "image", "file", "video", "voice"])]
+    #[arg(long, requires = "text", conflicts_with_all = ["mention", "share", "contact_card", "image", "file", "video", "voice"])]
     mention_all: bool,
     /// Send this image file.
     #[arg(long, group = "payload")]
@@ -1232,6 +1270,39 @@ fn private_input(path: &Path, max: u64) -> Result<Vec<u8>> {
     }
     Ok(bytes)
 }
+pub(crate) fn windows_shell_path(path: &Path) -> String {
+    let raw = path.display().to_string();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw
+    }
+}
+fn ensure_private_user_dir(directory: &Path, label: &str) -> Result<()> {
+    if std::fs::symlink_metadata(directory)
+        .err()
+        .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    {
+        wechat_platform::private_dir(directory)?;
+    }
+    let metadata = std::fs::symlink_metadata(directory)?;
+    if !metadata.is_dir() || wechat_platform::is_link(&metadata) {
+        bail!("{label} must be owned by this user");
+    }
+    if !wechat_platform::owned_path(directory)? {
+        if cfg!(windows) {
+            let display = windows_shell_path(directory);
+            bail!(
+                "{label} must be owned by this user ({display}); if an earlier elevated run created it, restore ownership with `takeown /F \"{display}\"` or remove it if empty"
+            );
+        }
+        bail!("{label} must be owned by this user");
+    }
+    wechat_platform::protect_path(directory, true)?;
+    Ok(())
+}
 fn private_output(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
     let parent = path
@@ -1295,6 +1366,7 @@ async fn private_media_output(
 }
 #[tokio::main]
 async fn main() {
+    let _ = wechat_platform::use_current_user_default_owner();
     let arguments = std::env::args_os().collect::<Vec<_>>();
     let json = arguments.iter().any(|s| s == "--json");
     let cli = match cli_help::command()
@@ -1773,6 +1845,7 @@ fn query(path: String, values: &[(&str, Option<String>)]) -> String {
         url.query().map(|q| format!("?{q}")).unwrap_or_default()
     )
 }
+#[expect(clippy::too_many_lines)]
 async fn run(cli: Cli) -> Result<()> {
     // Record the parent first, while the process that started serve/session is still running.
     let parent = match &cli.command {
@@ -2896,6 +2969,7 @@ async fn run(cli: Cli) -> Result<()> {
                     title,
                     description,
                     thumbnail_url,
+                    contact_card,
                     text,
                     quote_message_id,
                     quote_server_id,
@@ -2919,6 +2993,7 @@ async fn run(cli: Cli) -> Result<()> {
                     title,
                     description,
                     thumbnail_url,
+                    contact_card,
                     text,
                     quote_message_id,
                     quote_server_id,
@@ -2937,6 +3012,32 @@ async fn run(cli: Cli) -> Result<()> {
                 .await?;
                 count_send = !replayed;
                 value
+            }
+            MessageCommand::Forward {
+                destination,
+                message_ids,
+                from,
+                mode,
+                title,
+                note,
+                idempotency_key,
+                detach,
+                wait,
+            } => {
+                client_actions::forward(
+                    &r,
+                    &settings,
+                    destination,
+                    message_ids,
+                    from,
+                    mode,
+                    title,
+                    note,
+                    idempotency_key,
+                    detach,
+                    wait,
+                )
+                .await?
             }
             MessageCommand::SendStatus { id } => {
                 r.get(&r.path(&format!("sends/{}", encode(&id)))?).await?
@@ -3104,28 +3205,33 @@ async fn serve(
     let router = wechat_api::router(core.clone(), &token);
     let local = axum::serve(listener, router.clone())
         .with_graceful_shutdown(shutdown(core.clone(), parent));
-    if let Some((socket, tls)) = network {
-        let handle = axum_server::Handle::new();
-        let stop_handle = handle.clone();
-        let stopping = core.clone();
-        let watcher = tokio::spawn(async move {
-            while !stopping.stopping.load(std::sync::atomic::Ordering::Acquire) {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-            stop_handle.graceful_shutdown(Some(Duration::from_secs(30)));
-        });
-        let result = tokio::try_join!(
-            async { local.await },
-            axum_server::tls_rustls::from_tcp_rustls(socket, tls)?
+    let serve_result: Result<()> = async {
+        if let Some((socket, tls)) = network {
+            let handle = axum_server::Handle::new();
+            let stop_handle = handle.clone();
+            let stopping = core.clone();
+            let watcher = tokio::spawn(async move {
+                while !stopping.stopping.load(std::sync::atomic::Ordering::Acquire) {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                stop_handle.graceful_shutdown(Some(Duration::from_secs(30)));
+            });
+            let tls_server = axum_server::tls_rustls::from_tcp_rustls(socket, tls)?
                 .handle(handle)
-                .serve(router.into_make_service())
-        );
-        watcher.abort();
-        core.shutdown();
-        result?;
-    } else {
-        local.await?;
+                .serve(router.into_make_service());
+            let result = tokio::try_join!(async { local.await }, tls_server);
+            watcher.abort();
+            result?;
+        } else {
+            local.await?;
+        }
+        Ok(())
     }
+    .await;
+    core.shutdown();
+    let close_result = store.close();
+    serve_result?;
+    close_result?;
     Ok(())
 }
 async fn wait_operation(r: &Remote, op: Value, wait: u64) -> Result<Value> {

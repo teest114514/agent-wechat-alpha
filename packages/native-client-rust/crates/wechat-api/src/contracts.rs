@@ -734,6 +734,7 @@ pub struct NativeUploadRelease {
     pub released: bool,
 }
 
+#[expect(clippy::too_many_lines)]
 pub fn typescript() -> String {
     let declarations = [
         wechat_core::StickerPreparationRequest::decl(),
@@ -861,6 +862,11 @@ pub fn typescript() -> String {
         wechat_core::TextMentions::decl(),
         NativeTextSendRequest::decl(),
         wechat_core::ShareSendRequest::decl(),
+        wechat_core::ContactCardSendRequest::decl(),
+        wechat_core::MessageForwardMode::decl(),
+        wechat_core::MessageForwardRequest::decl(),
+        wechat_core::MessageForwardItemOutcome::decl(),
+        wechat_core::MessageForwardResult::decl(),
         NativeRecallRequest::decl(),
         NativeReadRequest::decl(),
         NativeForgetRequest::decl(),

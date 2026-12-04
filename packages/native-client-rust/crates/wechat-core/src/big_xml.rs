@@ -219,7 +219,7 @@ fn assemble_expanded_xml(
     let wrapped = if has_msg_root {
         after_prolog.to_owned()
     } else {
-        format!("<msg>{after_prolog}</msg>")
+        crate::xml_writer::wrap_msg(after_prolog)
     };
     let (subtype, title) = super::sync_projection::app_fields(wrapped.as_bytes())?;
     ensure!(subtype > 0 && subtype != 40, "invalid_big_xml_inner_type");
@@ -555,6 +555,7 @@ impl Core {
         self.refresh_big_xml_with_permit(account, allow_fetch, None, None, None)
     }
 
+    #[expect(clippy::too_many_lines)]
     pub(super) fn refresh_big_xml_with_permit(
         &self,
         account: &str,

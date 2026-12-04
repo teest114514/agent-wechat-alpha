@@ -29,7 +29,7 @@ export function useSidebarSelection(
   setRequestSelection: (selection: RequestSelection) => void,
 ) {
   const { session, serverId } = connection;
-  const select = useCallback((id: string, mode: "push" | "replace" = "push") => {
+  const select = useCallback((id: string, mode: "push" | "replace" = "push", keepInfo = true) => {
     // Commit the selected composer within the click gesture, including on mobile.
     // History continues loading without delaying focus or stealing it later.
     flushSync(() => {
@@ -37,7 +37,7 @@ export function useSidebarSelection(
       void session.select(id);
       // The details panel stays open while switching conversations, as it did before routes.
       router[mode]({
-        name: view === "info" ? "info" : "chat",
+        name: keepInfo && view === "info" ? "info" : "chat",
         server: serverId,
         account: account!,
         thread: id,

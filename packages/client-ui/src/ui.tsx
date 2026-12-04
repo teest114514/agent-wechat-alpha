@@ -28,6 +28,7 @@ import {
   SlidersHorizontal,
   MessageSquare,
   Eye,
+  Forward,
 } from "lucide-react";
 import type { ReactNode } from "react";
 import { languages, t, useLanguage, type LanguagePreference } from "./i18n.ts";
@@ -95,6 +96,7 @@ export function Icon({ name }: { name: string }) {
       sliders: SlidersHorizontal,
       "message-square": MessageSquare,
       eye: Eye,
+      forward: Forward,
     } as Record<string, typeof MessageSquareX>
   )[name];
   if (component) {
@@ -143,6 +145,14 @@ export function NoticeDescription({ children }: { children: ReactNode }) {
 }
 export function NoticeAction({ children }: { children: ReactNode }) {
   return <div className="notice-action">{children}</div>;
+}
+export function ErrorNotice({ children }: { children: ReactNode }) {
+  return (
+    <div className="connection-error" role="alert">
+      <Icon name="help" />
+      <span>{children}</span>
+    </div>
+  );
 }
 export function Logo() {
   return (
