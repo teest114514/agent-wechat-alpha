@@ -2144,6 +2144,95 @@ test("message.updated refreshes an expanded forwarded card in place", async (t) 
   assert.equal(hub.snapshot().messages[0].body, expanded.body);
 });
 
+const outgoingCard = (id, threadId = "peer", account = "a") => ({
+  ...message(id, account, threadId, "60", "[Contact card]"),
+  serverId: "990851", direction: "outgoing", type: 42,
+  summary: { kind: "contact_card", cardKind: "personal", nickname: "Sent card fixture" },
+});
+
+test("an accepted contact card appears without SSE and a late event cannot duplicate it", async (t) => {
+  const card = outgoingCard("saved-card");
+  const accepted = receipt("accepted", { serverId: card.serverId });
+  let sendReceipt = receipt(), historyReads = 0, pointReads = 0;
+  const hub = session(t, {
+    messages: async () => {
+      historyReads++;
+      return page([message("older", "a", "peer", "40")]);
+    },
+    send: async (account, id) => {
+      assert.equal(account, "a");
+      assert.equal(id, "send1");
+      return sendReceipt;
+    },
+    message: async (account, id) => {
+      assert.equal(account, "a");
+      assert.equal(id, card.id);
+      pointReads++;
+      return card;
+    },
+  });
+  await hub.activate("a", "peer");
+  await hub.consume({ kind: "send.updated", data: { id: "send1" } }, "a");
+  assert.equal(hub.snapshot().sends.length, 1);
+  const before = historyReads;
+  sendReceipt = { ...accepted, localMessageId: card.id };
+  await hub.reconcileContactCardSend("a", "peer", accepted);
+  assert.equal(hub.snapshot().selected, "peer");
+  assert.deepEqual(hub.snapshot().messages.map((item) => item.id), ["older", card.id]);
+  assert.equal(hub.snapshot().threads[0].lastMessage.id, card.id);
+  assert.equal(hub.snapshot().sends.length, 0);
+  assert.equal(historyReads, before);
+  assert.equal(pointReads, 1);
+
+  await hub.consume({ kind: "message.committed", data: { messageId: card.id } }, "a");
+  assert.equal(hub.snapshot().messages.filter((item) => item.id === card.id).length, 1);
+});
+
+test("an accepted card with no saved ID only reconciles the exact outgoing echo", async (t) => {
+  const card = outgoingCard("saved-card");
+  const accepted = receipt("accepted", { serverId: card.serverId });
+  let ready = false;
+  const hub = session(t, {
+    messages: async (account, thread) => {
+      assert.equal(account, "a");
+      assert.equal(thread, "peer");
+      return page(ready ? [
+        { ...card, id: "incoming-card", direction: "incoming" },
+        { ...card, id: "other-server-card", serverId: "990852" },
+        card,
+      ] : []);
+    },
+    send: async () => accepted,
+  });
+  await hub.activate("a", "peer");
+  ready = true;
+  await hub.reconcileContactCardSend("a", "peer", accepted);
+  assert.deepEqual(hub.snapshot().messages.map((item) => item.id), [card.id]);
+});
+
+test("contact-card reconciliation ignores a mismatched destination and a late reply after account switch", async (t) => {
+  const card = outgoingCard("saved-card");
+  const accepted = receipt("accepted", { serverId: card.serverId, localMessageId: card.id });
+  const late = deferred();
+  let reads = 0;
+  const hub = session(t, {
+    message: async () => {
+      reads++;
+      return late.promise;
+    },
+  });
+  await hub.activate("a", "peer");
+  await hub.reconcileContactCardSend("a", "other", accepted);
+  assert.equal(reads, 0);
+  const loading = hub.reconcileContactCardSend("a", "peer", accepted);
+  assert.equal(reads, 1);
+  await hub.activate("b", "peer");
+  late.resolve(card);
+  await loading;
+  assert.equal(hub.snapshot().account, "b");
+  assert.deepEqual(hub.snapshot().messages, []);
+});
+
 test("a sent message joins the open conversation only inside its loaded page", async (t) => {
   let found;
   const hub = session(t, {

@@ -337,7 +337,7 @@ export function ShareContactCardDialog({
   attempts?: Map<string, ShareCardAttempt>;
   resolveName: (id: string) => string;
   close: () => void;
-  sent: (threadId: string) => void;
+  sent: (threadId: string, accepted: NativeSendIntent) => void;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   const [query, setQuery] = useState("");
@@ -404,7 +404,7 @@ export function ShareContactCardDialog({
           );
       attempt.sendId = intent.id;
       hadSendId = true;
-      await waitContactCardSend(
+      const accepted = await waitContactCardSend(
         connection.session.client,
         account,
         intent,
@@ -413,7 +413,7 @@ export function ShareContactCardDialog({
       if (abort.signal.aborted) return;
       sendAttempts.delete(intentKeyId);
       close();
-      sent(selectedThread);
+      sent(selectedThread, accepted);
     } catch (e) {
       if (shouldResetContactCardSendKey(e, hadSendId)) {
         sendAttempts.delete(intentKeyId);

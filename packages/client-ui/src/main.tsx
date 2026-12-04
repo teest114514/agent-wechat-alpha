@@ -930,10 +930,12 @@ function Chats({
       if (contactCardDraftsNow.current[target]?.key === draft.key) {
         putContactCard(target, { ...draft, busy: true, sendId: intent.id });
       }
-      await waitContactCardSend(session.client, account, intent, signal);
+      const accepted = await waitContactCardSend(session.client, account, intent, signal);
       if (signal?.aborted) return;
       if (contactCardDraftsNow.current[target]?.key === draft.key) putContactCard(target);
-      if (session.snapshot().account === account) void session.refresh().catch(() => {});
+      void session.reconcileContactCardSend(account, conversation, accepted)
+        .then(() => session.refreshConversations(account))
+        .catch(() => {});
     } catch (error) {
       const current = contactCardDraftsNow.current[target];
       if (current?.key === draft.key) {
@@ -2339,9 +2341,13 @@ function Chats({
           attempts={shareCardAttempts.current}
           resolveName={name}
           close={() => setShareCardTarget(null)}
-          sent={(threadId) => {
-            void session.refresh().catch(() => {});
-            select(threadId);
+          sent={(threadId, accepted) => {
+            const account = state.account;
+            if (!account || session.snapshot().account !== account) return;
+            if (session.snapshot().selected !== threadId) select(threadId);
+            void session.reconcileContactCardSend(account, threadId, accepted)
+              .then(() => session.refreshConversations(account))
+              .catch(() => {});
           }}
         />
       )}

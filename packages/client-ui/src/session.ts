@@ -1313,6 +1313,75 @@ export class HubSession {
     } else if (cached)
       this.histories.set(account, message.threadId, { ...cached, messages });
   }
+  /** Read the original accepted card back without depending on the event stream. */
+  async reconcileContactCardSend(
+    account: string,
+    threadId: string,
+    accepted: NativeSendIntent,
+  ): Promise<void> {
+    const generation = this.generation;
+    const signal = this.stream?.signal ?? new AbortController().signal;
+    const current = () => !signal.aborted && this.current(account, generation);
+    if (!current() || accepted.accountId !== account ||
+        accepted.destination !== threadId || accepted.state !== "accepted") return;
+
+    let receipt = accepted;
+    const matches = (message: NativeMessage) =>
+      message.accountId === account && message.threadId === threadId &&
+      message.direction === "outgoing" && [42, 66, 67].includes(message.type) &&
+      (!receipt.serverId || message.serverId === receipt.serverId) &&
+      (receipt.localMessageId ? message.id === receipt.localMessageId : !!receipt.serverId);
+
+    // A transport acceptance can arrive before the saved message ID. Retry
+    // reads briefly, never the send itself; the event stream remains authoritative.
+    for (const delay of [0, 200, 500, 1000]) {
+      if (delay) await pause(delay, signal);
+      if (!current()) return;
+      const history = this.value.selected === threadId
+        ? this.value.messages
+        : this.histories.get(account, threadId)?.messages;
+      const existing = history?.find(matches);
+      if (existing) {
+        this.applyCanonical(account, existing, accepted.id);
+        return;
+      }
+      try {
+        if (!receipt.localMessageId) {
+          const next = await this.client.send(account, accepted.id, signal);
+          if (!current() || next.accountId !== account || next.destination !== threadId ||
+              next.id !== accepted.id || next.state !== "accepted" ||
+              (receipt.serverId && next.serverId && receipt.serverId !== next.serverId)) return;
+          receipt = { ...next, serverId: next.serverId ?? receipt.serverId };
+        }
+        const saved = receipt.localMessageId
+          ? await this.client.message(account, receipt.localMessageId).catch((error) => {
+              if (error instanceof NativeApiError && error.status === 404) return;
+              throw error;
+            })
+          : undefined;
+        if (!current()) return;
+        if (saved) {
+          if (matches(saved)) this.applyCanonical(account, saved, accepted.id);
+          return;
+        }
+        // An echo can already be listed while its send receipt is still catching up.
+        if (receipt.serverId && (delay === 0 || delay === 1000)) {
+          const { items } = await this.client.messages(account, threadId, { limit: 40 }, signal);
+          if (!current()) return;
+          const echoes = items.filter(
+            (item): item is NativeMessage => !isNativeTombstone(item) && matches(item),
+          );
+          if (echoes.length === 1) {
+            this.applyCanonical(account, echoes[0], accepted.id);
+            return;
+          }
+        }
+      } catch (error) {
+        // An accepted card is not a failed send if display reconciliation fails.
+        if (isClientApiError(error) && error.status !== 404) return;
+      }
+    }
+  }
   private async canonical(
     account: string,
     messageId: string,
@@ -1320,7 +1389,12 @@ export class HubSession {
   ): Promise<NativeMessage | undefined> {
     const message = await this.client.message(account, messageId);
     if (!this.current(account, generation)) return;
+    this.applyCanonical(account, message);
+    return message;
+  }
+  private applyCanonical(account: string, message: NativeMessage, sendId?: string): void {
     if (message.recall) {
+      const messageId = message.id;
       this.invalidateMedia(account, messageId);
       const messages =
         message.threadId === this.value.selected
@@ -1354,11 +1428,11 @@ export class HubSession {
       sends: this.value.sends.filter(
         (send) =>
           send.intent?.localMessageId !== message.id &&
-          !(message.serverId && send.intent?.serverId === message.serverId),
+          !(message.serverId && send.intent?.serverId === message.serverId) &&
+          !(sendId && send.threadId === message.threadId && send.intent?.id === sendId),
       ),
     });
     this.updatePreview(message);
-    return message;
   }
   private updatePreview(message: NativeMessage): void {
     const senderName =

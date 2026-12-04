@@ -1174,6 +1174,65 @@ export const scenes = [
     },
   },
   {
+    name: "contact-card-send-inline",
+    route: "chat",
+    description: "An accepted contact card appears in the same open conversation even without a send event.",
+    viewports: ["desktop"],
+    coveredBy: "message-summaries",
+    setup: standardWorld,
+    target: (world) => ({ account: ACCOUNT.id, thread: world.mei }),
+    prepare: async ({ page, world }) => {
+      const messageId = "inline-card-fixture";
+      const intent = {
+        id: "inline-card-send", accountId: ACCOUNT.id, destination: world.mei,
+        state: "queued", clientId: "183", serverId: null, errorCode: null,
+        createdAt: new Date(FIXED_TIME).toISOString(),
+      };
+      world.cardSendPosts = 0;
+      let receiptReads = 0;
+      // Answer this fixture locally, so no send.updated or message.committed event is emitted.
+      await page.route(/\/v1\/accounts\/[^/]+\/sends$/, (route) => {
+        if (route.request().method() !== "POST") return route.continue();
+        const { kind, contactId, threadId } = route.request().postDataJSON();
+        if (kind !== "contact_card" || contactId !== "self" || threadId !== world.mei)
+          return route.fulfill({ status: 400, json: { code: "unexpected_test_send" } });
+        world.cardSendPosts++;
+        return route.fulfill({ status: 202, json: intent });
+      });
+      await page.route(/\/sends\/inline-card-send$/, (route) => {
+        receiptReads++;
+        return route.fulfill({ json: {
+          ...intent, state: "accepted", serverId: "990851",
+          ...(receiptReads > 1 ? { localMessageId: messageId } : {}),
+        } });
+      });
+      await page.route(/\/messages\/inline-card-fixture$/, (route) =>
+        route.fulfill({ json: {
+          id: messageId, accountId: ACCOUNT.id, threadId: world.mei,
+          direction: "outgoing", serverId: "990851", senderId: null, type: 42,
+          createdAt: intent.createdAt, body: "[Contact card]", version: "1",
+          media: [], summary: { kind: "contact_card", cardKind: "personal", nickname: "Sent card fixture" },
+        } }),
+      );
+    },
+    ready: async ({ page, expect }) => {
+      await expect(page.getByRole("button", { name: "Share contact card" })).toBeEnabled();
+    },
+    actions: async ({ page, expect, world }) => {
+      const url = page.url();
+      await page.getByRole("button", { name: "Share contact card" }).click();
+      const picker = page.getByRole("dialog", { name: "Share a contact card" });
+      await picker.getByRole("option").filter({ hasText: "Share your own card" }).click();
+      await expect(page.locator(".contact-card-draft")).toBeVisible();
+      await page.locator("button.send-btn").click();
+      const card = page.locator('article[data-message-id="inline-card-fixture"]');
+      await expect(card.getByText("Sent card fixture")).toBeVisible();
+      await expect(card).toHaveCount(1);
+      await expect(page).toHaveURL(url);
+      expect(world.cardSendPosts).toBe(1);
+    },
+  },
+  {
     name: "forward-dialog",
     route: "chat",
     description: "Forward messages dialog opened from a message's hover toolbar showing preview, destination picker, and Leave a message input.",
