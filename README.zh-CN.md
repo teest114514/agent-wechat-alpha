@@ -6,6 +6,18 @@
 
 > 每次功能、架构或上游同步变动均按日期时间倒序置顶记录，方便快速掌握对 **macOS 桌面端（Tauri）**、**前端 UI**、**本地原生 Rust 后端（`wx`）** 等各层的影响范围与构建要求。
 
+### 2026-12-11 01:30 — 同步上游 v4.0.0–v4.4.0（`e8f24a3b`）并准备 v4.4.0-alpha.1 预发行（`7285ea51`）
+
+- **上游同步范围（`v3.10.0` `e7c74cff` → `v4.4.0` `e8f24a3b`）**：
+  - 合入上游 `v4.0.0`–`v4.4.0` 全部更新，包括转发聊天记录卡片与交互式查看器、逐项媒体与多选消息下载（`#940`/`#921`）、原生通话记录（type `50`，`#1160`）与拍一拍（`49/62`）、语音通话控制与振铃超时、朋友圈完整发布与富媒体类型/互动同步/分享封面/音乐卡片/a8key WebView 浏览、联系人星标/拉黑/标签与企微/无密钥编辑、群聊折叠（Minimized Groups）与群二维码/公告、转账/收款列表、收藏笔记增删改与冲突处理、结构化事件目录、`wechat-error`、模块化 `wechat-core` 句柄与前端 Biome 规范（要求 Node `>=24.22.1`）。
+- **保留的 Alpha 独有功能与优化**：
+  - 完整保留 WCDB 本地增量同步、密钥提取、Diff 叠加与 `revealExternal` 定位、`wechat-hub` 多账号中心、MCP `/mcp` 端点、`chatlog` 扩展存储/自动化规则/定时总结/撤回快照（含 `recall.snapshot_captured`）及 Alpha 侧边栏联系人面板；退役已被上游原生替代的本地 type `50` 通话记录与 `49/62` 拍一拍模拟实现。
+  - 将 `wechat-store` 的 `CachedControl` 与上游 `Family::unchanged` 对齐，保留 `control_epochs` 与变更监听并消除多余 `PRAGMA data_version`/`user_version` 语句开销；在 `pats.rs` 撤回逻辑改用租约安全的 `profile_reader_owned`；同步更新 `native.generated.ts`、`sdk-route-parity`、接口清单及 `code-size`/`lint` 基线；桌面端继续移除自动更新模块（`automatic_updates: false`）。
+- **影响范围**：macOS 桌面端（Tauri）、前端 UI（`client-ui`）、本地原生 Rust 后端（`wx` / `wechat-*`）、共享 SDK / CLI / 接口清单（构建与脚本运行需 Node `>=24.22.1`）。
+- **验证与发布**：
+  - 在 **Linux x86_64**（已安装 `ffmpeg 6.1.1`）完成全套编译与检查：`cargo fmt --check` 与 `cargo clippy -- -D warnings`（Native 16 crate 及桌面端 `src-tauri`）均 0 警告通过；Rust 单元测试通过（`wechat-store` 236、`wechat-profile` 302、`wechat-wcdb-sync` 40、`wechat-core` 1,064 passed / 1 ignored、`wechat-api` 164、`wechat-hub` 10 + 1 doc、其余 10 个 crate 1,148 + 3 doc、桌面端 `agent-wechat-desktop` 89 passed / 4 ignored）；`shared`/`client-ui` 构建、`pnpm typecheck`（7/7）、`pnpm interfaces --check`（16+1+2）、`pnpm code-size`、`pnpm lint`、`pnpm i18n check` 与各 JS/TS 测试套件（`i18n` 27、`shared` 95、`client-ui` 586、`desktop+cli` 68、`ci` 98、`openclaw/agent-wechat` 530 passed / 1 skipped）全部通过。
+  - `python3 packages/desktop/test/wechat-key-capture.test.py` 在 Linux 下为 9 passed / 4 skipped / 2 errored（缺少 macOS `libcommonCrypto.dylib`），待在本地 Apple Silicon macOS 复核并完成 `.dmg` 打包后上传至 Draft 预发行版 [`v4.4.0-alpha.1`](https://github.com/teest114514/agent-wechat-alpha/releases/tag/v4.4.0-alpha.1)（App 与内置 `wx` 版本号为 `4.4.0`，仅 Apple Silicon、ad-hoc 签名、未经 Apple 公证、不含自动更新）。
+
 ### 2026-12-04 17:32 — 修复发送名片后当前会话不刷新（`8f5352b1`）
 
 - **聊天界面**：从编辑器发送名片或通过分享对话框发送后，客户端会读取已保存的消息并就地显示。即使实时事件延迟，也不需要切换会话；读取只针对原账号和目标会话，不会重发。
