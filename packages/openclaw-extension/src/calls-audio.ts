@@ -12,6 +12,9 @@ const CONTINUOUS_TARGET_LEAD_MS = 250;
 const SILENT_PEAK = 64;
 const LOOK_AHEAD_FRAMES = 2;
 const MAX_QUEUED_SPANS = 256;
+// Reply items a clear revokes, and items it has revoked, kept by recency. A
+// late chunk follows its clear closely, so older items no longer need fencing.
+const MAX_TRACKED_ITEMS = 256;
 type AudioSpan = { itemId: string; bytes: number };
 type PlayoutSpan = AudioSpan & { startsAt: number; endsAt: number };
 export type CallAudioClearReason = "application" | "barge-in" | "output-budget" | "continuity-reset" | "consultation" | "authority" | "provider";
@@ -22,9 +25,10 @@ function isSilent(pcm: Buffer): boolean {
 }
 
 /** Clocked call output with silence in the slots the provider leaves empty.
- * Response mode tracks provider reply items so a clear can reject their late
- * chunks. Continuous mode plays one unlabeled stream, keeps its newest audio
- * when the backlog grows, and accepts new audio after each clear. */
+ * Response mode tracks recent provider reply items so a clear can reject their
+ * late chunks, for any number of replies in a call. Continuous mode plays one
+ * unlabeled stream, keeps its newest audio when the backlog grows, and accepts
+ * new audio after each clear. */
 export class CallPcmOutput {
   private readonly queue: Buffer;
   private readOffset = 0;
@@ -54,10 +58,17 @@ export class CallPcmOutput {
   private readonly continuous: boolean;
   private readonly onResponseOverflow?: () => void;
   private readonly diagnostic?: (line: string) => void;
-  constructor(media: Pick<NativeCallMediaClient, "sendPcm" | "tracks">, format: CallAudioFormat,
-    voice: PreparedCallVoice, clearRemote: () => Promise<unknown>, failed: (error?: unknown) => void, trace?: CallAudioTrace,
-    options?: { continuous?: boolean; onResponseOverflow?: () => void; diagnostic?: (line: string) => void }) {
-    if (format.channels !== 1 || format.frameMs !== 20 || ![8000, 12000, 16000, 24000, 48000].includes(format.sampleRate)) throw Error("Calling PCM format unsupported");
+  constructor(
+    media: Pick<NativeCallMediaClient, "sendPcm" | "tracks">,
+    format: CallAudioFormat,
+    voice: PreparedCallVoice,
+    clearRemote: () => Promise<unknown>,
+    failed: (error?: unknown) => void,
+    trace?: CallAudioTrace,
+    options?: { continuous?: boolean; onResponseOverflow?: () => void; diagnostic?: (line: string) => void },
+  ) {
+    if (format.channels !== 1 || format.frameMs !== 20 || ![8000, 12000, 16000, 24000, 48000].includes(format.sampleRate))
+      throw Error("Calling PCM format unsupported");
     this.media = media;
     this.format = format;
     this.voice = voice;
@@ -67,7 +78,7 @@ export class CallPcmOutput {
     this.continuous = options?.continuous === true;
     this.onResponseOverflow = options?.onResponseOverflow;
     this.diagnostic = options?.diagnostic;
-    this.bytesPerMs = format.sampleRate * 2 / 1000;
+    this.bytesPerMs = (format.sampleRate * 2) / 1000;
     this.frameBytes = this.bytesPerMs * format.frameMs;
     const capacityMs = this.continuous ? MAX_CONTINUOUS_BACKLOG_MS : MAX_RESPONSE_BACKLOG_MS;
     this.queue = Buffer.alloc(this.bytesPerMs * capacityMs);
@@ -86,8 +97,7 @@ export class CallPcmOutput {
     for (const { itemId } of this.queuedSpans) items.set(itemId, this.playedBytes.get(itemId) ?? 0);
     for (const span of this.scheduledSpans) {
       const elapsed = Math.max(0, now - span.startsAt);
-      items.set(span.itemId, (items.get(span.itemId) ?? this.playedBytes.get(span.itemId) ?? 0)
-        + Math.min(span.bytes, elapsed * this.bytesPerMs));
+      items.set(span.itemId, (items.get(span.itemId) ?? this.playedBytes.get(span.itemId) ?? 0) + Math.min(span.bytes, elapsed * this.bytesPerMs));
     }
     // A new item rejected at capacity has played zero samples, but must still
     // be included in the SDK's conversation-item truncation request.
@@ -102,16 +112,21 @@ export class CallPcmOutput {
     this.trace?.add("providerOutputChunks");
     this.trace?.add("providerOutputSamples", audio.length / 2);
     this.trace?.gap("providerOutputGapMs", started);
-    this.trace?.measure("providerOutputChunkMs", audio.length * 500 / this.voice.sampleRate);
+    this.trace?.measure("providerOutputChunkMs", (audio.length * 500) / this.voice.sampleRate);
     // Item identity lets clear reject late chunks from an interrupted response.
     if (!item || item.length > 200 || audio.length % 2 !== 0 || audio.length > this.voice.sampleRate * 4) return this.fail();
-    if (this.revokedItems.has(item)) { this.trace?.add("outputStaleChunks"); return; }
-    if (!this.items.has(item) && this.items.size >= 256) return this.fail();
-    this.items.add(item);
+    if (this.revokedItems.has(item)) {
+      this.trace?.add("outputStaleChunks");
+      return;
+    }
+    this.trackItem(item);
     let converted: Buffer;
     try {
       converted = this.resampler.process(audio);
-    } catch { if (epoch === this.clearEpoch) this.fail(); return; }
+    } catch {
+      if (epoch === this.clearEpoch) this.fail();
+      return;
+    }
     this.trace?.measure("outputResampleMs", performance.now() - started);
     // A synchronous provider/resampler callback may interrupt this conversion.
     // Its output still belongs to the old resampler, even after clear returns.
@@ -139,11 +154,17 @@ export class CallPcmOutput {
     if (accepted < converted.length) {
       this.trace?.add("outputBudgetInterruptions");
       this.trace?.add("outputOverflowSamples", converted.length / 2);
-      this.log(`stage=buffer-limit reason=${spanAvailable ? "capacity" : "span-limit"} queuedMs=${this.pendingBytes / this.bytesPerMs} capacityMs=${this.queue.length / this.bytesPerMs} incomingMs=${converted.length / this.bytesPerMs}`);
+      this.log(
+        `stage=buffer-limit reason=${spanAvailable ? "capacity" : "span-limit"} queuedMs=${this.pendingBytes / this.bytesPerMs} capacityMs=${this.queue.length / this.bytesPerMs} incomingMs=${converted.length / this.bytesPerMs}`,
+      );
       this.overflowItem = item;
       // Preserve playback accounting until the public SDK reads it, cancels
       // generation and calls clear(). Never silently cut the response tail.
-      try { this.onResponseOverflow?.(); } catch { this.fail(); }
+      try {
+        this.onResponseOverflow?.();
+      } catch {
+        this.fail();
+      }
       if (!this.closed && epoch === this.clearEpoch) this.fail();
       return;
     }
@@ -167,10 +188,21 @@ export class CallPcmOutput {
     this.paused = true;
     this.log(`stage=clear reason=${reason} queuedMs=${this.pendingBytes / this.bytesPerMs}`);
     this.discard();
-    for (const item of this.items) this.revokedItems.add(item);
     // Continuous stream labels change with each clear, so the epoch check
     // already rejects audio from before it.
-    if (this.continuous) { this.items.clear(); this.revokedItems.clear(); }
+    if (!this.continuous) {
+      // Every item this clear revokes stays revoked, even past the limit.
+      const limit = Math.max(MAX_TRACKED_ITEMS, this.items.size);
+      for (const item of this.items) {
+        this.revokedItems.delete(item);
+        this.revokedItems.add(item);
+      }
+      for (const item of this.revokedItems) {
+        if (this.revokedItems.size <= limit) break;
+        this.revokedItems.delete(item);
+      }
+    }
+    this.items.clear();
     try {
       if (!this.resetResampler(epoch)) return;
       await this.clearRemote();
@@ -178,7 +210,28 @@ export class CallPcmOutput {
         this.paused = false;
         this.flush();
       }
-    } catch { if (epoch === this.clearEpoch) this.fail(); }
+    } catch {
+      if (epoch === this.clearEpoch) this.fail();
+    }
+  }
+  /** Records a chunk's reply item, newest last. Past the limit, the item whose
+   * audio arrived longest ago gives way unless it is still queued or playing,
+   * so the current reply keeps its playback accounting and stays revocable.
+   * Providers send one reply after another, so the item that gives way has
+   * finished; its played time is forgotten with it. */
+  private trackItem(item: string): void {
+    this.items.delete(item);
+    this.items.add(item);
+    if (this.items.size <= MAX_TRACKED_ITEMS) return;
+    const live = new Set([...this.queuedSpans, ...this.scheduledSpans].map((span) => span.itemId));
+    live.add(item);
+    if (this.overflowItem) live.add(this.overflowItem);
+    for (const old of this.items) {
+      if (live.has(old)) continue;
+      this.items.delete(old);
+      this.playedBytes.delete(old);
+      return;
+    }
   }
   private resetResampler(epoch: number): boolean {
     const resampler = this.voice.resampler(this.voice.sampleRate, this.format.sampleRate);
@@ -222,7 +275,10 @@ export class CallPcmOutput {
     const lead = Math.max(0, this.submittedUntilMs - now);
     // Limit our lead even after a timer stall. The daemon owns the packet clock.
     const available = Math.floor((LOOK_AHEAD_FRAMES * this.format.frameMs - lead) / this.format.frameMs);
-    if (available <= 0) { this.schedule(); return; }
+    if (available <= 0) {
+      this.schedule();
+      return;
+    }
     const epoch = this.clearEpoch;
     try {
       const generation = this.generation ?? this.media.tracks().sendTrack.generation;
@@ -248,11 +304,19 @@ export class CallPcmOutput {
       this.trace?.measure("daemonForwardMs", performance.now() - started);
       this.trace?.measure("outputLeadMs", leadAfterSubmit);
       if (!this.closed && this.clearEpoch === epoch && !this.timer) this.schedule();
-    } catch (error) { if (this.clearEpoch === epoch) this.fail(error); }
+    } catch (error) {
+      if (this.clearEpoch === epoch) this.fail(error);
+    }
   }
   private schedule(): void {
     const delay = this.submittedUntilMs - performance.now() - (LOOK_AHEAD_FRAMES - 1) * this.format.frameMs;
-    this.timer = setTimeout(() => { this.timer = undefined; this.flush(); }, Math.max(1, Math.ceil(delay)));
+    this.timer = setTimeout(
+      () => {
+        this.timer = undefined;
+        this.flush();
+      },
+      Math.max(1, Math.ceil(delay)),
+    );
     this.timer.unref();
   }
   private discard(): void {
@@ -268,12 +332,23 @@ export class CallPcmOutput {
     this.generation = undefined;
     this.overflowItem = undefined;
   }
-  private log(line: string): void { try { this.diagnostic?.(line); } catch { /* Diagnostics cannot affect audio. */ } }
+  private log(line: string): void {
+    try {
+      this.diagnostic?.(line);
+    } catch {
+      /* Diagnostics cannot affect audio. */
+    }
+  }
   private fail(error?: unknown): void {
     if (this.closed) return;
     this.trace?.add("outputFailures");
     this.close();
     this.failed(error);
   }
-  close(): void { this.closed = true; this.discard(); this.items.clear(); this.revokedItems.clear(); }
+  close(): void {
+    this.closed = true;
+    this.discard();
+    this.items.clear();
+    this.revokedItems.clear();
+  }
 }

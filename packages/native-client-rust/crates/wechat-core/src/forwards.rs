@@ -17,12 +17,20 @@ use wechat_protocol::forward::{
     MAX_COMBINE_FORWARD_ITEMS, MAX_FORWARD_APP_MSG_XML_BYTES,
 };
 
+#[path = "forward_combine.rs"]
+mod combine;
+use combine::plan_combined_record;
+#[path = "forward_media.rs"]
+mod media;
+use media::{PendingRecord, RecordReady};
+#[path = "forward_source.rs"]
+mod source;
+use source::{fallback_upload_name, upload_name};
+
 const MAX_NOTE_BYTES: usize = 64 * 1024;
 const MAX_TITLE_BYTES: usize = 1024;
 const MAX_MESSAGE_ID_BYTES: usize = 8192;
 const MAX_FORWARD_XML_NODES: u32 = 20_000;
-const MEDIA_JOB_POLL_STEP: Duration = Duration::from_millis(50);
-const ACCEPTED_PROJECTION_WAIT_LIMIT: Duration = Duration::from_secs(5);
 
 /// How selected messages are forwarded to the destination chat.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS, schemars::JsonSchema)]
@@ -61,10 +69,13 @@ pub struct MessageForwardRequest {
 impl MessageForwardRequest {
     /// Validate structural constraints on destination, message IDs, mode, title, and note.
     pub fn validate(&self) -> Result<()> {
-        ensure!(valid_chat_id(&self.destination), "invalid_forward_request");
+        ensure!(
+            valid_chat_id(&self.destination),
+            codes::INVALID_FORWARD_REQUEST
+        );
         ensure!(
             !self.message_ids.is_empty() && self.message_ids.len() <= MAX_COMBINE_FORWARD_ITEMS,
-            "invalid_forward_request"
+            codes::INVALID_FORWARD_REQUEST
         );
         let mut seen = BTreeSet::new();
         for id in &self.message_ids {
@@ -73,11 +84,11 @@ impl MessageForwardRequest {
                     && id.len() <= MAX_MESSAGE_ID_BYTES
                     && !id.chars().any(|ch| ch.is_control() || ch.is_whitespace())
                     && seen.insert(id.as_str()),
-                "invalid_forward_request"
+                codes::INVALID_FORWARD_REQUEST
             );
         }
         if let Some(source) = &self.source_thread_id {
-            ensure!(valid_chat_id(source), "invalid_forward_request");
+            ensure!(valid_chat_id(source), codes::INVALID_FORWARD_REQUEST);
         }
         if let Some(title) = &self.title {
             ensure!(
@@ -85,13 +96,13 @@ impl MessageForwardRequest {
                     && !title.trim().is_empty()
                     && title.len() <= MAX_TITLE_BYTES
                     && !title.chars().any(char::is_control),
-                "invalid_forward_request"
+                codes::INVALID_FORWARD_REQUEST
             );
         }
         if let Some(note) = &self.note {
             ensure!(
                 !note.is_empty() && note.len() <= MAX_NOTE_BYTES && !note.contains('\0'),
-                "invalid_forward_request"
+                codes::INVALID_FORWARD_REQUEST
             );
         }
         Ok(())
@@ -175,6 +186,9 @@ enum ForwardStepPayload {
         wire_xml: String,
         summary: String,
         created_at: u32,
+        /// A combined record with WeCom items, whose `wire_xml` is made before submission.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pending: Option<PendingRecord>,
     },
     Media {
         source_message_id: String,
@@ -205,6 +219,29 @@ struct ForwardPlan {
     owner: String,
     epoch: Option<Vec<u8>>,
     steps: Vec<ForwardStepPlan>,
+}
+
+/// The account a forward was admitted for: daemon owner, credential generation, account, uin and
+/// logout epoch. Checked before WeCom media is uploaded for it and before each step is submitted.
+#[derive(Clone)]
+struct ForwardFence {
+    owner: String,
+    authorization: [u8; 32],
+    own: String,
+    uin: u32,
+    epoch: Option<Vec<u8>>,
+}
+
+impl ForwardFence {
+    fn of(plan: &ForwardPlan) -> Self {
+        Self {
+            owner: plan.owner.clone(),
+            authorization: plan.authorization,
+            own: plan.own.clone(),
+            uin: plan.uin,
+            epoch: plan.epoch.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -459,44 +496,6 @@ fn sanitize_opt_single_line(value: Option<String>, max_bytes: usize) -> Option<S
         .filter(|v| !v.is_empty())
 }
 
-fn sanitize_opt_multiline(value: Option<String>, max_bytes: usize) -> Option<String> {
-    value
-        .map(|v| sanitize_multiline(&v, max_bytes))
-        .filter(|v| !v.trim().is_empty())
-}
-
-fn valid_hex32(value: &str) -> Option<String> {
-    let trimmed = value.trim();
-    (trimmed.len() == 32 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()))
-        .then(|| trimmed.to_ascii_lowercase())
-}
-
-fn format_record_time(create_time: i64) -> String {
-    chrono::DateTime::from_timestamp(create_time, 0)
-        .map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string())
-        .unwrap_or_else(|| "1970-01-01 00:00:00".into())
-}
-
-fn data_id_for(op_id: &str, index: usize) -> String {
-    let digest = Sha256::digest(format!("fwd-item:{op_id}:{index}").as_bytes());
-    format!("{:x}", digest)[..32].to_owned()
-}
-
-fn extract_nested_recordinfo(app: roxmltree::Node<'_, '_>, source_xml: &str) -> Option<String> {
-    let recorditem = xml_child(app, "recorditem")?;
-    if let Some(info) = xml_child(recorditem, "recordinfo") {
-        return source_xml.get(info.range()).map(str::to_owned);
-    }
-    let inner = xml_text(recorditem)?;
-    let doc = parse_xml_bounded(&inner, MAX_FORWARD_APP_MSG_XML_BYTES)?;
-    let root = doc.root_element();
-    if root.has_tag_name("recordinfo") && root.tag_name().namespace().is_none() {
-        inner.get(root.range()).map(str::to_owned)
-    } else {
-        None
-    }
-}
-
 fn app_session_summary(subtype: u32, title: Option<&str>) -> String {
     let label = match subtype {
         3 => "[Music]",
@@ -594,9 +593,9 @@ pub(crate) fn app_msg_echo_matches(
     }
     match subtype {
         19 => {
-            let a_render = crate::forwarded::render(stored_xml);
-            let b_render = crate::forwarded::render(incoming_xml);
-            a_render.is_some() && a_render == b_render
+            // Exact item text: display text hides item XML and cuts long text, so two
+            // different histories could look the same.
+            crate::chat_history::same_history(stored_xml, incoming_xml)
         }
         3..=5 => xml_field(a, "url") == xml_field(b, "url"),
         33 | 36 => {
@@ -738,429 +737,43 @@ fn contact_display_name(reader: &wechat_profile::ProfileReader, username: &str) 
     username.to_owned()
 }
 
-#[expect(clippy::too_many_lines)]
-fn build_combine_data_item(
-    op_id: &str,
-    index: usize,
-    msg: &wechat_profile::Message,
-    own_username: &str,
-    reader: &wechat_profile::ProfileReader,
-) -> Result<(RecordDataItem, String)> {
-    let peer = msg.peer.as_deref();
-    let sender_id = msg
-        .sender
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .or_else(|| (msg.outgoing == Some(true)).then_some(own_username))
-        .or(peer)
-        .unwrap_or(own_username);
-    let source_name = {
-        let cleaned = sanitize_single_line(&contact_display_name(reader, sender_id), 512);
-        if cleaned.is_empty() {
-            sanitize_single_line(sender_id, 256)
-        } else {
-            cleaned
-        }
-    };
-    let source_time = format_record_time(msg.create_time);
-    let real_chat_name = peer
-        .filter(|p| is_group_chat(p) && valid_chat_id(p))
-        .map(str::to_owned);
-    let raw_content = msg.content.text.as_deref().unwrap_or("");
-    let content = strip_group_sender_prefix(peer, msg.sender.as_deref(), raw_content);
-
-    let mut item = RecordDataItem {
-        data_id: data_id_for(op_id, index),
-        source_name: source_name.clone(),
-        source_time,
-        from_user: valid_chat_id(sender_id).then(|| sender_id.to_owned()),
-        real_chat_name,
-        src_msg_local_id: sanitize_opt_single_line(Some(msg.id.local_id.clone()), 64),
-        src_msg_create_time: u64::try_from(msg.create_time.max(0)).unwrap_or(0),
-        from_new_msg_id: sanitize_opt_single_line(msg.server_message_id.clone(), 64),
-        ..Default::default()
-    };
-
-    let preview: String;
-    match msg.message_type {
-        1 => {
-            let text = sanitize_multiline(content, 64 * 1024);
-            ensure!(!text.is_empty(), "unsupported_forward_message_type");
-            item.datatype = 1;
-            item.data_desc = Some(text.clone());
-            preview = sanitize_single_line(&text, 120);
-        }
-        3 => {
-            item.datatype = 2;
-            item.data_fmt = Some("jpg".into());
-            item.cdn_encry_ver = Some(1);
-            if let Some(doc) = parse_xml_bounded(content.trim(), 256 * 1024) {
-                if let Some(img) = xml_child(doc.root_element(), "img") {
-                    item.cdn_data_url = sanitize_opt_single_line(
-                        img.attribute("cdnmidimgurl")
-                            .or_else(|| img.attribute("cdnbigimgurl"))
-                            .map(str::to_owned),
-                        8192,
-                    );
-                    item.cdn_data_key =
-                        sanitize_opt_single_line(img.attribute("aeskey").map(str::to_owned), 128);
-                    item.cdn_thumb_url = sanitize_opt_single_line(
-                        img.attribute("cdnthumburl").map(str::to_owned),
-                        8192,
-                    );
-                    item.cdn_thumb_key = sanitize_opt_single_line(
-                        img.attribute("cdnthumbaeskey")
-                            .or_else(|| img.attribute("aeskey"))
-                            .map(str::to_owned),
-                        128,
-                    );
-                    item.data_size = img
-                        .attribute("length")
-                        .or_else(|| img.attribute("hdlength"))
-                        .and_then(|v| v.parse::<u64>().ok());
-                    item.thumb_size = img
-                        .attribute("cdnthumblength")
-                        .and_then(|v| v.parse::<u64>().ok());
-                    item.full_md5 = img.attribute("md5").and_then(valid_hex32);
-                }
-            }
-            ensure!(
-                item.cdn_data_url.is_some() || item.cdn_thumb_url.is_some(),
-                "unsupported_combine_message_type"
-            );
-            preview = "[Image]".into();
-        }
-        42 | 67 => {
-            bail!("unsupported_combine_message_type");
-        }
-        43 => {
-            item.datatype = 4;
-            item.data_fmt = Some("mp4".into());
-            item.cdn_encry_ver = Some(1);
-            if let Some(doc) = parse_xml_bounded(content.trim(), 256 * 1024) {
-                if let Some(video) = xml_child(doc.root_element(), "videomsg") {
-                    item.cdn_data_url = sanitize_opt_single_line(
-                        video.attribute("cdnvideourl").map(str::to_owned),
-                        8192,
-                    );
-                    item.cdn_data_key =
-                        sanitize_opt_single_line(video.attribute("aeskey").map(str::to_owned), 128);
-                    item.cdn_thumb_url = sanitize_opt_single_line(
-                        video.attribute("cdnthumburl").map(str::to_owned),
-                        8192,
-                    );
-                    item.cdn_thumb_key = sanitize_opt_single_line(
-                        video
-                            .attribute("cdnthumbaeskey")
-                            .or_else(|| video.attribute("aeskey"))
-                            .map(str::to_owned),
-                        128,
-                    );
-                    item.data_size = video
-                        .attribute("length")
-                        .and_then(|v| v.parse::<u64>().ok());
-                    item.thumb_size = video
-                        .attribute("cdnthumblength")
-                        .and_then(|v| v.parse::<u64>().ok());
-                    item.duration = video
-                        .attribute("playlength")
-                        .and_then(|v| v.parse::<u32>().ok());
-                    item.full_md5 = video.attribute("md5").and_then(valid_hex32);
-                }
-            }
-            ensure!(
-                item.cdn_data_url.is_some() || item.cdn_thumb_url.is_some(),
-                "unsupported_combine_message_type"
-            );
-            preview = "[Video]".into();
-        }
-        47 => {
-            ensure!(
-                !is_game_sticker(content),
-                "unsupported_forward_message_type"
-            );
-            item.datatype = 37;
-            item.data_desc = Some("[Sticker]".into());
-            if let Some(doc) = parse_xml_bounded(content.trim(), 128 * 1024) {
-                if let Some(emoji) = xml_child(doc.root_element(), "emoji") {
-                    item.full_md5 = emoji.attribute("md5").and_then(valid_hex32);
-                    item.cdn_data_url = sanitize_opt_single_line(
-                        emoji.attribute("cdnurl").map(str::to_owned),
-                        8192,
-                    );
-                    item.cdn_data_key =
-                        sanitize_opt_single_line(emoji.attribute("aeskey").map(str::to_owned), 128);
-                    item.data_size = emoji.attribute("len").and_then(|v| v.parse::<u64>().ok());
-                }
-            }
-            ensure!(
-                item.full_md5.is_some() || item.cdn_data_url.is_some(),
-                "unsupported_combine_message_type"
-            );
-            preview = "[Sticker]".into();
-        }
-        48 => {
-            let loc = crate::locations::parse(content.trim())
-                .context("unsupported_forward_message_type")?;
-            item.datatype = 6;
-            item.data_title = sanitize_opt_multiline(loc.name.clone(), 16 * 1024);
-            item.data_desc = sanitize_opt_multiline(loc.address.clone(), 64 * 1024);
-            item.location = Some(RecordLocationItem {
-                lng: loc.longitude.to_string(),
-                lat: loc.latitude.to_string(),
-                scale: loc.scale,
-                label: sanitize_opt_single_line(loc.address.clone(), 4096),
-                poiname: sanitize_opt_single_line(loc.name.clone(), 4096),
-                poiid: sanitize_opt_single_line(loc.poi_id.clone(), 1024),
-            });
-            preview = sanitize_single_line(&location_session_summary(&loc), 120);
-        }
-        49 => {
-            let trimmed = content.trim();
-            let doc = parse_xml_bounded(trimmed, MAX_FORWARD_APP_MSG_XML_BYTES)
-                .context("unsupported_forward_message_type")?;
-            let root = doc.root_element();
-            let app = if root.has_tag_name("msg") && root.tag_name().namespace().is_none() {
-                xml_child(root, "appmsg").context("unsupported_forward_message_type")?
-            } else {
-                bail!("unsupported_forward_message_type");
-            };
-            let subtype: u32 = xml_field(app, "type")
-                .and_then(|v| v.parse().ok())
-                .filter(|v| *v > 0)
-                .context("unsupported_forward_message_type")?;
-            ensure!(
-                allowed_forward_app_subtype(subtype),
-                "unsupported_forward_message_type"
-            );
-            // Enforce disableforward on all app messages.
-            let disabled = xml_child(app, "disableforward")
-                .or_else(|| {
-                    xml_child(app, "weappinfo").and_then(|w| xml_child(w, "disableforward"))
-                })
-                .and_then(xml_text)
-                .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "TRUE"));
-            ensure!(!disabled, "forward_disabled");
-
-            let title = sanitize_opt_multiline(xml_field(app, "title"), 16 * 1024);
-            let des = sanitize_opt_multiline(xml_field(app, "des"), 64 * 1024);
-            let url = sanitize_opt_single_line(xml_field(app, "url"), 8192);
-            match subtype {
-                1 => {
-                    let body = title.or(des).context("unsupported_forward_message_type")?;
-                    item.datatype = 1;
-                    item.data_desc = Some(body.clone());
-                    preview = sanitize_single_line(&body, 120);
-                }
-                57 => {
-                    let body = title.context("unsupported_forward_message_type")?;
-                    item.datatype = 1;
-                    item.data_desc = Some(body.clone());
-                    if let Some(refer) = xml_child(app, "refermsg") {
-                        if let (Some(svrid), Some(msg_type)) = (
-                            sanitize_opt_single_line(xml_field(refer, "svrid"), 64),
-                            xml_field(refer, "type").and_then(|v| v.parse::<i32>().ok()),
-                        ) {
-                            item.refer_msg = Some(RecordReferMsgItem {
-                                content: sanitize_multiline(
-                                    &xml_field(refer, "content").unwrap_or_default(),
-                                    4096,
-                                ),
-                                svrid,
-                                display_name: sanitize_single_line(
-                                    &xml_field(refer, "displayname").unwrap_or_default(),
-                                    256,
-                                ),
-                                msg_type,
-                            });
-                        }
-                    }
-                    preview = sanitize_single_line(&body, 120);
-                }
-                3 => {
-                    item.datatype = 7;
-                    item.data_title = title.clone();
-                    item.data_desc = des;
-                    item.link = url;
-                    preview =
-                        sanitize_single_line(&app_session_summary(subtype, title.as_deref()), 120);
-                }
-                4 | 5 => {
-                    item.datatype = 5;
-                    item.data_title = title.clone();
-                    item.data_desc = des.clone();
-                    item.link = url.clone();
-                    if let Some(clean_url) = url {
-                        item.web_url = Some(RecordWebUrlItem {
-                            page_title: title.clone().unwrap_or_default(),
-                            page_desc: des.unwrap_or_default(),
-                            clean_url,
-                            page_thumb_url: sanitize_opt_single_line(
-                                xml_field(app, "thumburl"),
-                                8192,
-                            ),
-                        });
-                    }
-                    preview =
-                        sanitize_single_line(&app_session_summary(subtype, title.as_deref()), 120);
-                }
-                6 => {
-                    item.datatype = 8;
-                    item.data_title = title.clone();
-                    item.cdn_encry_ver = Some(1);
-                    if let Some(attach) = xml_child(app, "appattach") {
-                        item.data_fmt = sanitize_opt_single_line(xml_field(attach, "fileext"), 64);
-                        item.cdn_data_url =
-                            sanitize_opt_single_line(xml_field(attach, "cdnattachurl"), 8192);
-                        item.cdn_data_key =
-                            sanitize_opt_single_line(xml_field(attach, "aeskey"), 128);
-                        item.data_size =
-                            xml_field(attach, "totallen").and_then(|v| v.parse::<u64>().ok());
-                    }
-                    item.full_md5 = xml_field(app, "md5").and_then(|v| valid_hex32(&v));
-                    ensure!(
-                        item.cdn_data_url.is_some() || item.cdn_thumb_url.is_some(),
-                        "unsupported_combine_message_type"
-                    );
-                    preview =
-                        sanitize_single_line(&app_session_summary(subtype, title.as_deref()), 120);
-                }
-                8 => {
-                    item.datatype = 37;
-                    item.data_desc = Some("[Sticker]".into());
-                    if let Some(attach) = xml_child(app, "appattach") {
-                        item.cdn_data_url =
-                            sanitize_opt_single_line(xml_field(attach, "cdnattachurl"), 8192);
-                        item.cdn_data_key =
-                            sanitize_opt_single_line(xml_field(attach, "aeskey"), 128);
-                        item.cdn_thumb_url =
-                            sanitize_opt_single_line(xml_field(attach, "cdnthumburl"), 8192);
-                        item.cdn_thumb_key = sanitize_opt_single_line(
-                            xml_field(attach, "cdnthumbaeskey")
-                                .or_else(|| xml_field(attach, "aeskey")),
-                            128,
-                        );
-                        item.data_size =
-                            xml_field(attach, "totallen").and_then(|v| v.parse::<u64>().ok());
-                        item.full_md5 =
-                            xml_field(attach, "emoticonmd5").and_then(|v| valid_hex32(&v));
-                    }
-                    if item.full_md5.is_none() {
-                        item.full_md5 = xml_field(app, "md5").and_then(|v| valid_hex32(&v));
-                    }
-                    ensure!(
-                        item.full_md5.is_some() || item.cdn_data_url.is_some(),
-                        "unsupported_combine_message_type"
-                    );
-                    preview = "[Sticker]".into();
-                }
-                19 => {
-                    item.datatype = 17;
-                    item.data_title = title.clone().or_else(|| Some("Chat History".into()));
-                    item.data_desc = des;
-                    item.nested_record_xml = extract_nested_recordinfo(app, trimmed);
-                    preview = app_session_summary(subtype, title.as_deref());
-                }
-                24 => {
-                    item.datatype = 21;
-                    item.data_title = title.clone();
-                    item.data_desc = des;
-                    preview = app_session_summary(subtype, title.as_deref());
-                }
-                33 | 36 => {
-                    item.datatype = 19;
-                    item.data_title = title.clone();
-                    item.data_desc = des;
-                    if let Some(weapp) = xml_child(app, "weappinfo") {
-                        if let Some(slice) = trimmed.get(weapp.range()) {
-                            item.preserved_child_xml = Some(slice.to_owned());
-                        }
-                    }
-                    preview = app_session_summary(subtype, title.as_deref());
-                }
-                51 => {
-                    item.datatype = 22;
-                    item.data_title = title.clone();
-                    item.data_desc = des;
-                    if let Some(finder) = xml_child(app, "finderFeed") {
-                        if let Some(slice) = trimmed.get(finder.range()) {
-                            item.preserved_child_xml = Some(slice.to_owned());
-                        }
-                    }
-                    preview = app_session_summary(subtype, title.as_deref());
-                }
-                63 => {
-                    item.datatype = 23;
-                    item.data_title = title.clone();
-                    item.data_desc = des;
-                    if let Some(live) = xml_child(app, "finderLive") {
-                        if let Some(slice) = trimmed.get(live.range()) {
-                            item.preserved_child_xml = Some(slice.to_owned());
-                        }
-                    }
-                    preview = app_session_summary(subtype, title.as_deref());
-                }
-                _ => {
-                    if let Some(link) = url {
-                        item.datatype = 5;
-                        item.data_title = title.clone();
-                        item.data_desc = des;
-                        item.link = Some(link);
-                    } else {
-                        item.datatype = 1;
-                        item.data_desc = Some(
-                            title
-                                .clone()
-                                .or(des)
-                                .unwrap_or_else(|| app_session_summary(subtype, None)),
-                        );
-                    }
-                    preview = app_session_summary(subtype, title.as_deref());
-                }
-            }
-        }
-        _ => bail!("unsupported_forward_message_type"),
-    }
-
-    let preview = sanitize_single_line(&preview, 120);
-    Ok((item, format!("{source_name}: {preview}")))
-}
-
 impl Core {
     /// Look up an existing `message_forward` operation by its original `Idempotency-Key`.
-    pub fn forward_by_key(&self, account: &str, key: &str) -> Result<Operation> {
+    pub(crate) fn forward_by_key(&self, account: &str, key: &str) -> Result<Operation> {
         let Some(record) = self.store.message_forward_by_key(account, key, None)? else {
-            bail!("forward_not_found");
+            bail!(codes::FORWARD_NOT_FOUND);
         };
         Ok(record.operation)
     }
 
-    /// Admit and execute a unified message-forward operation (`separate` or `combine`),
-    /// returning a durable `NativeOperation` (`kind: "message_forward"`).
-    pub async fn forward_messages(
+    /// Forward through `ForwardAccount` as a caller holding `media` scope.
+    #[cfg(test)]
+    pub(crate) async fn forward_messages(
         self: &Arc<Self>,
         account: &str,
         key: &str,
         request: MessageForwardRequest,
     ) -> Result<Operation> {
-        self.forward_messages_with_scope(account, key, request, true)
-            .await
+        self.forwards(account).forward(key, request, true).await
     }
 
     /// Admit and execute a unified message-forward operation while enforcing whether the
     /// caller holds `media` scope for downloading and forwarding attachments or stickers.
-    pub async fn forward_messages_with_scope(
+    pub(crate) async fn forward_messages_with_scope(
         self: &Arc<Self>,
         account: &str,
         key: &str,
         request: MessageForwardRequest,
         allow_media: bool,
     ) -> Result<Operation> {
-        ensure!(!self.stopping.load(Ordering::Acquire), "service_stopping");
+        ensure!(
+            !self.stopping.load(Ordering::Acquire),
+            codes::SERVICE_STOPPING
+        );
         request.validate()?;
         ensure!(
             !key.is_empty() && key.len() <= 200 && !key.chars().any(char::is_control),
-            "invalid_idempotency_key"
+            codes::INVALID_IDEMPOTENCY_KEY
         );
         let guard = self.lock_account(account).await?;
         let core = self.clone();
@@ -1233,14 +846,14 @@ impl Core {
                 }
             }
         }
-        bail!("operation_cannot_cancel")
+        bail!(codes::OPERATION_CANNOT_CANCEL)
     }
 
     fn authorized_forward_admission(&self, account: &str) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
         let cipher = self
             .store
             .runtime(account, "account-state")?
-            .context("auth_required")?;
+            .context(codes::AUTH_REQUIRED)?;
         let epoch = self.store.runtime(account, "logout-epoch")?;
         ensure!(
             self.store
@@ -1251,9 +864,33 @@ impl Core {
                     .runtime(account, "validated-generation")?
                     .as_deref()
                     == Some(self.ownership_generation.as_bytes()),
-            "auth_required"
+            codes::AUTH_REQUIRED
         );
         Ok((cipher, epoch))
+    }
+
+    /// The account state and its sealed record, when the account is still the one `fence` names,
+    /// not logged out and connected: what `begin_forward_step` checks before submission.
+    fn forward_state(
+        &self,
+        account: &str,
+        fence: &ForwardFence,
+    ) -> Result<(AccountState, Vec<u8>)> {
+        let state = self.account_state(account)?;
+        let expected = self
+            .store
+            .runtime(account, "account-state")?
+            .context(codes::AUTH_REQUIRED)?;
+        let current = self.authorized_forward_admission(account);
+        ensure!(
+            fence.owner == self.ownership_generation
+                && authorization(&state)? == fence.authorization
+                && fence.own == state.own_username
+                && fence.uin == state.uin
+                && current.is_ok_and(|(cipher, epoch)| cipher == expected && epoch == fence.epoch),
+            codes::AUTHORIZATION_GENERATION_CHANGED
+        );
+        Ok((state, expected))
     }
 
     #[expect(clippy::too_many_lines)]
@@ -1285,22 +922,25 @@ impl Core {
             let source_id = crate::source_message_id(opaque_id)?;
             let msg = reader
                 .message(&source_id, Some(&state.own_username))
-                .map_err(|_| anyhow::anyhow!("message_not_found"))?;
+                .map_err(|_| anyhow::anyhow!(codes::MESSAGE_NOT_FOUND))?;
             let peer = msg
                 .peer
                 .as_deref()
                 .filter(|p| !p.is_empty())
-                .context("message_not_found")?;
+                .context(codes::MESSAGE_NOT_FOUND)?;
             if let Some(expected_thread) = &request.source_thread_id {
-                ensure!(peer == expected_thread, "forward_source_thread_mismatch");
+                ensure!(
+                    peer == expected_thread,
+                    codes::FORWARD_SOURCE_THREAD_MISMATCH
+                );
             }
             if let Some(sid) = msg.server_message_id.as_deref() {
                 if self.store.recall_marker(account, peer, sid)?.is_some() {
-                    bail!("message_recalled");
+                    bail!(codes::MESSAGE_RECALLED);
                 }
             }
             // Type 10002 / recalled marker rows are not forwardable.
-            ensure!(msg.message_type != 10002, "message_recalled");
+            ensure!(msg.message_type != 10002, codes::MESSAGE_RECALLED);
             peers.insert(peer.to_owned());
             messages.push((opaque_id.clone(), msg));
         }
@@ -1330,7 +970,7 @@ impl Core {
                         1 => {
                             ensure!(
                                 !content.is_empty() && content.len() <= MAX_NOTE_BYTES,
-                                "unsupported_forward_message_type"
+                                codes::UNSUPPORTED_FORWARD_MESSAGE_TYPE
                             );
                             (
                                 client_num.to_string(),
@@ -1354,17 +994,17 @@ impl Core {
                                 msg.message_type,
                                 content,
                             )
-                            .context("unsupported_forward_message_type")?;
+                            .context(codes::UNSUPPORTED_FORWARD_MESSAGE_TYPE)?;
                             ensure!(
                                 parsed.card_kind != crate::ContactCardKind::Wecom,
-                                "unsupported_forward_message_type"
+                                codes::UNSUPPORTED_FORWARD_MESSAGE_TYPE
                             );
                             let trimmed = content.trim();
                             ensure!(
                                 !trimmed.is_empty()
                                     && trimmed.len() <= 64 * 1024
                                     && !trimmed.contains('\0'),
-                                "unsupported_forward_message_type"
+                                codes::UNSUPPORTED_FORWARD_MESSAGE_TYPE
                             );
                             let summary = crate::contact_cards::session_summary_for_card(
                                 msg.message_type,
@@ -1374,7 +1014,7 @@ impl Core {
                                 client_num.to_string(),
                                 ForwardStepPayload::ContactCard {
                                     msg_type: u32::try_from(msg.message_type)
-                                        .context("unsupported_forward_message_type")?,
+                                        .context(codes::UNSUPPORTED_FORWARD_MESSAGE_TYPE)?,
                                     xml: trimmed.to_owned(),
                                     summary,
                                     created_at,
@@ -1393,7 +1033,7 @@ impl Core {
                         47 => {
                             ensure!(
                                 !is_game_sticker(content),
-                                "unsupported_forward_message_type"
+                                codes::UNSUPPORTED_FORWARD_MESSAGE_TYPE
                             );
                             (
                                 format!("fwd_{}_{}", op_id.replace('-', ""), step_idx),
@@ -1403,10 +1043,11 @@ impl Core {
                             )
                         }
                         48 => {
-                            let validated = validate_location_xml(content)
-                                .map_err(|_| anyhow::anyhow!("unsupported_forward_message_type"))?;
+                            let validated = validate_location_xml(content).map_err(|_| {
+                                anyhow::anyhow!(codes::UNSUPPORTED_FORWARD_MESSAGE_TYPE)
+                            })?;
                             let parsed = crate::locations::parse(&validated)
-                                .context("unsupported_forward_message_type")?;
+                                .context(codes::UNSUPPORTED_FORWARD_MESSAGE_TYPE)?;
                             (
                                 client_num.to_string(),
                                 ForwardStepPayload::Location {
@@ -1420,23 +1061,23 @@ impl Core {
                         49 => {
                             let trimmed = content.trim();
                             let doc = parse_xml_bounded(trimmed, MAX_FORWARD_APP_MSG_XML_BYTES)
-                                .context("unsupported_forward_message_type")?;
+                                .context(codes::UNSUPPORTED_FORWARD_MESSAGE_TYPE)?;
                             let root = doc.root_element();
                             let app = if root.has_tag_name("msg")
                                 && root.tag_name().namespace().is_none()
                             {
                                 xml_child(root, "appmsg")
-                                    .context("unsupported_forward_message_type")?
+                                    .context(codes::UNSUPPORTED_FORWARD_MESSAGE_TYPE)?
                             } else {
-                                bail!("unsupported_forward_message_type");
+                                bail!(codes::UNSUPPORTED_FORWARD_MESSAGE_TYPE);
                             };
                             let subtype: u32 = xml_field(app, "type")
                                 .and_then(|v| v.parse().ok())
                                 .filter(|v| *v > 0)
-                                .context("unsupported_forward_message_type")?;
+                                .context(codes::UNSUPPORTED_FORWARD_MESSAGE_TYPE)?;
                             ensure!(
                                 allowed_forward_app_subtype(subtype),
-                                "unsupported_forward_message_type"
+                                codes::UNSUPPORTED_FORWARD_MESSAGE_TYPE
                             );
                             let disabled = xml_child(app, "disableforward")
                                 .or_else(|| {
@@ -1445,14 +1086,14 @@ impl Core {
                                 })
                                 .and_then(xml_text)
                                 .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "TRUE"));
-                            ensure!(!disabled, "forward_disabled");
+                            ensure!(!disabled, codes::FORWARD_DISABLED);
                             match subtype {
                                 57 => {
                                     let reply_text = xml_field(app, "title")
-                                        .context("unsupported_forward_message_type")?;
+                                        .context(codes::UNSUPPORTED_FORWARD_MESSAGE_TYPE)?;
                                     ensure!(
                                         reply_text.len() <= MAX_NOTE_BYTES,
-                                        "forward_payload_too_large"
+                                        codes::FORWARD_PAYLOAD_TOO_LARGE
                                     );
                                     (
                                         client_num.to_string(),
@@ -1494,12 +1135,13 @@ impl Core {
                                                 title.as_deref(),
                                             ),
                                             created_at,
+                                            pending: None,
                                         },
                                     )
                                 }
                             }
                         }
-                        _ => bail!("unsupported_forward_message_type"),
+                        _ => bail!(codes::UNSUPPORTED_FORWARD_MESSAGE_TYPE),
                     };
                     steps.push(ForwardStepPlan {
                         index: step_idx,
@@ -1510,59 +1152,15 @@ impl Core {
                     });
                 }
             }
-            MessageForwardMode::Combine => {
-                let mut record_items = Vec::with_capacity(messages.len());
-                let mut preview_lines = Vec::new();
-                for (idx, (_, msg)) in messages.iter().enumerate() {
-                    let (item, line) =
-                        build_combine_data_item(&op_id, idx, msg, &state.own_username, &reader)?;
-                    if preview_lines.len() < 4 {
-                        preview_lines.push(line);
-                    }
-                    record_items.push(item);
-                }
-                let is_chatroom = resolved_source_thread.as_deref().is_some_and(is_group_chat);
-                let raw_title = if let Some(override_title) = &request.title {
-                    override_title.trim().to_owned()
-                } else if is_chatroom {
-                    "Chat History for Group Chats".into()
-                } else if let Some(peer) = resolved_source_thread.as_deref() {
-                    let own_name = contact_display_name(&reader, &state.own_username);
-                    let peer_name = contact_display_name(&reader, peer);
-                    format!("Chat History for {own_name} and {peer_name}")
-                } else {
-                    "Chat History".into()
-                };
-                let title = {
-                    let cleaned = sanitize_single_line(&raw_title, MAX_TITLE_BYTES);
-                    if cleaned.is_empty() {
-                        "Chat History".into()
-                    } else {
-                        cleaned
-                    }
-                };
-                let description = sanitize_multiline(&preview_lines.join("\n"), 2000);
-                let payload = CombineRecordPayload {
-                    title: title.clone(),
-                    description,
-                    is_chat_room: is_chatroom,
-                    fav_create_time: u64::from(base_time),
-                    items: record_items,
-                };
-                let wire_xml = combine_record_xml(&state.own_username, &payload)?;
-                steps.push(ForwardStepPlan {
-                    index: 0,
-                    kind: "combined_record".into(),
-                    source_message_ids: request.message_ids.clone(),
-                    client_id: format!("fwd_{}_0", op_id.replace('-', "")),
-                    payload: ForwardStepPayload::AppMsg {
-                        subtype: 19,
-                        wire_xml,
-                        summary: app_session_summary(19, Some(&title)),
-                        created_at: base_time,
-                    },
-                });
-            }
+            MessageForwardMode::Combine => steps.push(plan_combined_record(
+                &op_id,
+                &messages,
+                &request,
+                resolved_source_thread.as_deref(),
+                &state.own_username,
+                &reader,
+                base_time,
+            )?),
         }
 
         if let Some(note) = &request.note {
@@ -1588,11 +1186,16 @@ impl Core {
             && steps.iter().any(|s| {
                 matches!(
                     s.payload,
-                    ForwardStepPayload::Media { .. } | ForwardStepPayload::Sticker { .. }
+                    ForwardStepPayload::Media { .. }
+                        | ForwardStepPayload::Sticker { .. }
+                        | ForwardStepPayload::AppMsg {
+                            pending: Some(_),
+                            ..
+                        }
                 )
             })
         {
-            bail!("forbidden");
+            bail!(codes::FORBIDDEN);
         }
 
         let receipts = ForwardReceipts {
@@ -1657,7 +1260,7 @@ impl Core {
         )?)?;
         ensure!(
             record.operation.kind == "message_forward" && receipts.items.len() == plan.steps.len(),
-            "forward_operation_identity_conflict"
+            codes::FORWARD_OPERATION_IDENTITY_CONFLICT
         );
         Ok((plan, receipts))
     }
@@ -1725,158 +1328,7 @@ impl Core {
     }
 }
 
-fn pick_forward_cached_asset(assets: &[crate::MediaAsset]) -> Option<crate::MediaAsset> {
-    let preferred = [
-        MediaVariant::Original,
-        MediaVariant::Standard,
-        MediaVariant::Normal,
-        MediaVariant::Best,
-    ];
-    for variant in preferred {
-        if let Some(asset) = assets
-            .iter()
-            .find(|a| a.state == "available" && a.variant == variant)
-        {
-            return Some(asset.clone());
-        }
-    }
-    None
-}
-
-fn pick_forward_download_candidates(assets: &[crate::MediaAsset]) -> Vec<crate::MediaAsset> {
-    let mut out = Vec::new();
-    for variant in [
-        MediaVariant::Original,
-        MediaVariant::Standard,
-        MediaVariant::Normal,
-    ] {
-        for asset in assets.iter().filter(|a| {
-            a.variant == variant && !matches!(a.state.as_str(), "expired" | "unsupported")
-        }) {
-            out.push(asset.clone());
-        }
-    }
-    out
-}
-
 impl Core {
-    async fn resolve_source_media_asset(
-        self: &Arc<Self>,
-        account: &str,
-        source_message_id: &str,
-        cancel: &AtomicBool,
-    ) -> Result<crate::MediaAsset> {
-        // First check if a full (non-thumbnail) asset is already cached locally.
-        let assets = {
-            let core = self.clone();
-            let account = account.to_owned();
-            let msg_id = source_message_id.to_owned();
-            blocking(move || core.media_assets(&account, &msg_id)).await?
-        };
-        if let Some(cached) = pick_forward_cached_asset(&assets) {
-            return Ok(cached);
-        }
-        // Otherwise trigger a download of an explicit non-thumbnail variant so a cached
-        // thumbnail never short-circuits `MediaVariant::Best`.
-        let candidates = pick_forward_download_candidates(&assets);
-        ensure!(!candidates.is_empty(), "forward_media_unavailable");
-        for candidate in candidates {
-            if cancel.load(Ordering::SeqCst) {
-                bail!("cancelled");
-            }
-            if self.stopping.load(Ordering::Acquire) {
-                bail!("forward_operation_interrupted");
-            }
-            let guard = self.lock_account(account).await?;
-            let job = {
-                let core = self.clone();
-                let account = account.to_owned();
-                let msg_id = source_message_id.to_owned();
-                let candidate_id = candidate.id.clone();
-                let candidate_variant = candidate.variant;
-                blocking(move || {
-                    let _guard = guard;
-                    core.start_media_transfer(
-                        &account,
-                        MediaTransferRequest {
-                            message_id: msg_id,
-                            asset_id: Some(candidate_id),
-                            quality: candidate_variant,
-                        },
-                    )
-                })
-                .await
-            };
-            let Ok(job) = job else {
-                continue;
-            };
-            let job = self.wait_media_job(account, &job.id, cancel).await?;
-            if job.state == "cancelled" || cancel.load(Ordering::SeqCst) {
-                bail!("cancelled");
-            }
-            if self.stopping.load(Ordering::Acquire) {
-                bail!("forward_operation_interrupted");
-            }
-            if job.state != "available" {
-                continue;
-            }
-            let Some(asset_id) = job.asset_id else {
-                continue;
-            };
-            let core = self.clone();
-            let account_s = account.to_owned();
-            if let Ok(asset) = blocking(move || core.media_asset(&account_s, &asset_id)).await {
-                if asset.variant != MediaVariant::Thumbnail {
-                    return Ok(asset);
-                }
-            }
-        }
-        bail!("forward_media_unavailable")
-    }
-
-    async fn wait_media_job(
-        self: &Arc<Self>,
-        account: &str,
-        job_id: &str,
-        cancel: &AtomicBool,
-    ) -> Result<crate::MediaJob> {
-        let mut cancel_sent = false;
-        let mut accepted_since: Option<Instant> = None;
-        loop {
-            let job = {
-                let core = self.clone();
-                let account = account.to_owned();
-                let job_id = job_id.to_owned();
-                blocking(move || core.media_job(&account, &job_id)).await?
-            };
-            if job.state == "accepted" {
-                if media_job_projection_settled(&job) {
-                    return Ok(job);
-                }
-                let started = *accepted_since.get_or_insert_with(Instant::now);
-                if started.elapsed() >= ACCEPTED_PROJECTION_WAIT_LIMIT {
-                    return Ok(job);
-                }
-            } else if !matches!(job.state.as_str(), "queued" | "running") {
-                return Ok(job);
-            }
-            if self.stopping.load(Ordering::Acquire) {
-                return Ok(job);
-            }
-            if cancel.load(Ordering::SeqCst)
-                && !cancel_sent
-                && matches!(job.state.as_str(), "queued" | "running")
-            {
-                cancel_sent = true;
-                let core = self.clone();
-                let account = account.to_owned();
-                let job_id = job_id.to_owned();
-                let _ = blocking(move || core.cancel_media_job(&account, &job_id)).await;
-            }
-            tokio::time::sleep(MEDIA_JOB_POLL_STEP).await;
-        }
-    }
-
     #[expect(clippy::too_many_lines)]
     async fn execute_forward(
         self: &Arc<Self>,
@@ -1895,7 +1347,7 @@ impl Core {
             return Ok(());
         }
         let start_step = record.step;
-        let (plan, mut receipts) = {
+        let (mut plan, mut receipts) = {
             let core = self.clone();
             blocking(move || core.load_forward_plan(&record)).await?
         };
@@ -1904,8 +1356,6 @@ impl Core {
         let mut stop_state: Option<&'static str> = None;
 
         for idx in start_step..plan.steps.len() {
-            let step = &plan.steps[idx];
-
             // Honor user cancellation vs daemon shutdown BEFORE starting the next unstarted step.
             if cancel.load(Ordering::SeqCst) {
                 for item in receipts.items.iter_mut().skip(idx) {
@@ -1918,8 +1368,21 @@ impl Core {
                 break;
             }
             if self.stopping.load(Ordering::Acquire) {
-                bail!("forward_operation_interrupted");
+                bail!(codes::FORWARD_OPERATION_INTERRUPTED);
             }
+            // Copy a combined record's WeCom media to the WeChat CDN and save its final XML.
+            match self
+                .prepare_combined_record(account, id, &mut plan, idx, &mut receipts, &cancel)
+                .await?
+            {
+                RecordReady::Submit => {}
+                RecordReady::Settled => return Ok(()),
+                RecordReady::Stop { stop, code } => {
+                    (overall_code, stop_state) = (Some(code), Some(stop.state()));
+                    break;
+                }
+            }
+            let step = &plan.steps[idx];
 
             // For media/sticker steps, fetch & stage verified bytes BEFORE fencing `submitting`,
             // so a missing/expired source fails cleanly without marking remote submission unknown.
@@ -1930,18 +1393,18 @@ impl Core {
                     filename,
                 } => {
                     let asset = match self
-                        .resolve_source_media_asset(account, source_message_id, &cancel)
+                        .resolve_source_media_asset(account, source_message_id, &cancel, None)
                         .await
                     {
                         Ok(asset) => asset,
                         Err(err) => {
-                            if err.to_string() == "forward_operation_interrupted"
+                            if codes::FORWARD_OPERATION_INTERRUPTED.is(&err)
                                 || (self.stopping.load(Ordering::Acquire)
                                     && !cancel.load(Ordering::SeqCst))
                             {
-                                bail!("forward_operation_interrupted");
+                                bail!(codes::FORWARD_OPERATION_INTERRUPTED);
                             }
-                            if cancel.load(Ordering::SeqCst) || err.to_string() == "cancelled" {
+                            if cancel.load(Ordering::SeqCst) || codes::CANCELLED.is(&err) {
                                 for item in receipts.items.iter_mut().skip(idx) {
                                     if item.state == "queued" {
                                         item.state = "cancelled".into();
@@ -1975,32 +1438,16 @@ impl Core {
                         break;
                     }
                     if self.stopping.load(Ordering::Acquire) {
-                        bail!("forward_operation_interrupted");
+                        bail!(codes::FORWARD_OPERATION_INTERRUPTED);
                     }
                     let core = self.clone();
                     let account_s = account.to_owned();
                     let asset_id = asset.id.clone();
                     let media_kind = *kind;
-                    let fallback_name = match kind {
-                        MediaKind::Image => "forwarded-image.jpg",
-                        MediaKind::Video => "forwarded-video.mp4",
-                        MediaKind::File => "forwarded-file.bin",
-                        MediaKind::Voice => "forwarded-voice.silk",
-                        MediaKind::Sticker => "forwarded-sticker.gif",
-                    }
-                    .to_owned();
-                    let desired_name = filename
-                        .clone()
-                        .or(asset.filename.clone())
-                        .filter(|s| {
-                            !s.is_empty()
-                                && s.len() <= 255
-                                && s != "."
-                                && s != ".."
-                                && !s.contains(['/', '\\'])
-                                && !s.chars().any(char::is_control)
-                        })
-                        .unwrap_or(fallback_name);
+                    let desired_name = upload_name(
+                        filename.clone().or(asset.filename.clone()),
+                        fallback_upload_name(*kind),
+                    );
                     let source = blocking(move || -> Result<String> {
                         let mut stream =
                             core.media_content_stream(&account_s, &asset_id, |_, _| None)?;
@@ -2015,7 +1462,7 @@ impl Core {
                                 .read_to_end(&mut raw)?;
                             ensure!(
                                 raw.len() <= crate::MAX_ORDINARY_SOURCE_BYTES,
-                                "forward_media_unavailable"
+                                codes::FORWARD_MEDIA_UNAVAILABLE
                             );
                             let decoded = wechat_media::wxgf_preview(&raw)?;
                             let upload_name = match decoded.inspection.content_type.as_str() {
@@ -2059,18 +1506,18 @@ impl Core {
                 }
                 ForwardStepPayload::Sticker { source_message_id } => {
                     let asset = match self
-                        .resolve_source_media_asset(account, source_message_id, &cancel)
+                        .resolve_source_media_asset(account, source_message_id, &cancel, None)
                         .await
                     {
                         Ok(asset) => asset,
                         Err(err) => {
-                            if err.to_string() == "forward_operation_interrupted"
+                            if codes::FORWARD_OPERATION_INTERRUPTED.is(&err)
                                 || (self.stopping.load(Ordering::Acquire)
                                     && !cancel.load(Ordering::SeqCst))
                             {
-                                bail!("forward_operation_interrupted");
+                                bail!(codes::FORWARD_OPERATION_INTERRUPTED);
                             }
-                            if cancel.load(Ordering::SeqCst) || err.to_string() == "cancelled" {
+                            if cancel.load(Ordering::SeqCst) || codes::CANCELLED.is(&err) {
                                 for item in receipts.items.iter_mut().skip(idx) {
                                     if item.state == "queued" {
                                         item.state = "cancelled".into();
@@ -2104,7 +1551,7 @@ impl Core {
                         break;
                     }
                     if self.stopping.load(Ordering::Acquire) {
-                        bail!("forward_operation_interrupted");
+                        bail!(codes::FORWARD_OPERATION_INTERRUPTED);
                     }
                     let uploaded_source_id = {
                         let core = self.clone();
@@ -2122,7 +1569,7 @@ impl Core {
                                     .read_to_end(&mut raw)?;
                                 ensure!(
                                     raw.len() <= crate::MAX_STICKER_IMAGE_SOURCE_BYTES,
-                                    "forward_media_unavailable"
+                                    codes::FORWARD_MEDIA_UNAVAILABLE
                                 );
                                 let decoded = wechat_media::wxgf_preview(&raw)?;
                                 core.upload_source(
@@ -2159,39 +1606,25 @@ impl Core {
                             break;
                         }
                     };
-                    let prep_job = {
-                        let guard = self.lock_account(account).await?;
-                        let core = self.clone();
-                        let account_s = account.to_owned();
-                        let prep_key = format!("__fwdprep:{id}:{idx}");
-                        let source_id_for_cleanup = uploaded_source_id.clone();
-                        blocking(move || -> Result<crate::MediaJob> {
-                            let _guard = guard;
-                            match core.prepare_sticker(
-                                &account_s,
-                                &prep_key,
-                                StickerPreparationRequest {
-                                    source_id: uploaded_source_id,
-                                    fit: true,
-                                    max_edge: None,
-                                    fps: None,
-                                    trim: None,
-                                },
-                            ) {
-                                Ok(job) => Ok(job),
-                                Err(err) => {
-                                    let _ = core
-                                        .store
-                                        .delete_media_source(&account_s, &source_id_for_cleanup);
-                                    Err(err)
-                                }
-                            }
-                        })
-                        .await
+                    let request = StickerPreparationRequest {
+                        source_id: uploaded_source_id.clone(),
+                        fit: true,
+                        max_edge: None,
+                        fps: None,
+                        trim: None,
                     };
-                    let prep_job = match prep_job {
+                    let prep_key = format!("__fwdprep:{id}:{idx}");
+                    let prepared = self.stickers(account)?.prepare(&prep_key, request).await;
+                    let prep_job = match prepared {
                         Ok(job) => self.wait_media_job(account, &job.id, &cancel).await?,
                         Err(_) => {
+                            let core = self.clone();
+                            let account_s = account.to_owned();
+                            let _ = blocking(move || {
+                                core.store
+                                    .delete_media_source(&account_s, &uploaded_source_id)
+                            })
+                            .await;
                             receipts.items[idx].state = "failed".into();
                             receipts.items[idx].error_code =
                                 Some("forward_media_unavailable".into());
@@ -2207,7 +1640,7 @@ impl Core {
                     };
                     if prep_job.state != "available" {
                         if self.stopping.load(Ordering::Acquire) && !cancel.load(Ordering::SeqCst) {
-                            bail!("forward_operation_interrupted");
+                            bail!(codes::FORWARD_OPERATION_INTERRUPTED);
                         }
                         if prep_job.state == "cancelled" || cancel.load(Ordering::SeqCst) {
                             for item in receipts.items.iter_mut().skip(idx) {
@@ -2240,35 +1673,19 @@ impl Core {
             let fenced = {
                 let guard = self.lock_account(account).await?;
                 let core = self.clone();
-                let account_s = account.to_owned();
-                let id_s = id.to_owned();
-                let expected_auth = plan.authorization;
-                let expected_own = plan.own.clone();
-                let expected_uin = plan.uin;
-                let expected_owner = plan.owner.clone();
-                let expected_epoch = plan.epoch.clone();
+                let (account_s, id_s, fence) =
+                    (account.to_owned(), id.to_owned(), ForwardFence::of(&plan));
                 blocking(move || -> Result<bool> {
                     let _guard = guard;
-                    let state = core.account_state(&account_s)?;
-                    let expected = core
-                        .store
-                        .runtime(&account_s, "account-state")?
-                        .context("auth_required")?;
-                    ensure!(
-                        expected_owner == core.ownership_generation
-                            && authorization(&state)? == expected_auth
-                            && expected_own == state.own_username
-                            && expected_uin == state.uin
-                            && core.store.runtime(&account_s, "logout-epoch")? == expected_epoch,
-                        "authorization_generation_changed"
-                    );
+                    let (_, expected) = core.forward_state(&account_s, &fence)?;
+                    let epoch = fence.epoch.as_deref();
                     core.store.begin_forward_step(
                         &account_s,
                         &id_s,
                         idx,
                         &expected,
-                        expected_epoch.as_deref(),
-                        &expected_owner,
+                        epoch,
+                        &fence.owner,
                     )
                 })
                 .await
@@ -2418,26 +1835,12 @@ impl Core {
                     let (_, preparation_id) = prepared_source.unwrap_or_default();
                     let preparation_id = preparation_id.unwrap_or_default();
                     let send_key = format!("__fwd:{id}:{idx}");
-                    let destination = plan.request.destination.clone();
-                    let job = {
-                        let guard = self.lock_account(account).await?;
-                        let core = self.clone();
-                        let account_s = account.to_owned();
-                        blocking(move || {
-                            let _guard = guard;
-                            core.send_sticker(
-                                &account_s,
-                                &send_key,
-                                StickerSendRequest {
-                                    kind: crate::StickerSendKind::Sticker,
-                                    thread_id: destination,
-                                    source: StickerSendSource::Prepared { preparation_id },
-                                },
-                            )
-                        })
-                        .await
+                    let request = StickerSendRequest {
+                        kind: crate::StickerSendKind::Sticker,
+                        thread_id: plan.request.destination.clone(),
+                        source: StickerSendSource::Prepared { preparation_id },
                     };
-                    match job {
+                    match self.stickers(account)?.send(&send_key, request).await {
                         Ok(job) => {
                             let done = self.wait_media_job(account, &job.id, &cancel).await?;
                             match done.state.as_str() {
@@ -2514,7 +1917,7 @@ impl Core {
                         let expected = core
                             .store
                             .runtime(&account_s, "account-state")?
-                            .context("auth_required")?;
+                            .context(codes::AUTH_REQUIRED)?;
                         let fence = core.session_fence(&account_s)?;
                         let desired = core.store.runtime(&account_s, "desired")?;
                         let native = core.account_upstream(&account_s)?;
@@ -2864,7 +2267,7 @@ impl Core {
                 &receipt,
             )?,
             ForwardStepPayload::Media { .. } | ForwardStepPayload::Sticker { .. } => {
-                bail!("forward_step_projected_externally")
+                bail!(codes::FORWARD_STEP_PROJECTED_EXTERNALLY)
             }
         };
         crate::message_id(&source)
@@ -3093,952 +2496,5 @@ impl Core {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn request_validation_enforces_mode_title_bounds_and_uniqueness() {
-        let valid_separate = MessageForwardRequest {
-            destination: "wxid_dest".into(),
-            message_ids: vec!["msg_1".into()],
-            source_thread_id: Some("wxid_src".into()),
-            mode: MessageForwardMode::Separate,
-            title: None,
-            note: Some("FYI".into()),
-        };
-        assert!(valid_separate.validate().is_ok());
-
-        // Title is rejected on separate mode.
-        let bad_title = MessageForwardRequest {
-            title: Some("Custom".into()),
-            ..valid_separate.clone()
-        };
-        assert!(bad_title.validate().is_err());
-
-        // Duplicate message IDs are rejected.
-        let dup_ids = MessageForwardRequest {
-            message_ids: vec!["msg_1".into(), "msg_1".into()],
-            ..valid_separate.clone()
-        };
-        assert!(dup_ids.validate().is_err());
-
-        // Empty message IDs are rejected.
-        let empty = MessageForwardRequest {
-            message_ids: vec![],
-            ..valid_separate.clone()
-        };
-        assert!(empty.validate().is_err());
-
-        // Combine mode accepts title override.
-        let valid_combine = MessageForwardRequest {
-            destination: "wxid_dest".into(),
-            message_ids: vec!["msg_1".into(), "msg_2".into()],
-            source_thread_id: None,
-            mode: MessageForwardMode::Combine,
-            title: Some("Project Notes".into()),
-            note: Some("See above".into()),
-        };
-        assert!(valid_combine.validate().is_ok());
-    }
-
-    #[test]
-    fn echo_matchers_reconcile_location_and_combined_record_normalization() {
-        let loc_a = "<msg><location x=\"37.7749\" y=\"-122.4194\" scale=\"15\" label=\"Civic Center\" poiname=\"Hall\"/></msg>";
-        let loc_b = "<msg><location poiname=\"Hall\" label=\"Civic Center\" scale=\"15\" y=\"-122.4194\" x=\"37.7749\"/></msg>";
-        let loc_c = "<msg><location x=\"37.7750\" y=\"-122.4194\" scale=\"15\" label=\"Civic Center\" poiname=\"Hall\"/></msg>";
-        assert!(location_echo_matches("wxid_peer", None, loc_a, None, loc_b));
-        assert!(!location_echo_matches(
-            "wxid_peer",
-            None,
-            loc_a,
-            None,
-            loc_c
-        ));
-
-        let record_cdata = "<msg><appmsg appid=\"\" sdkver=\"0\"><title>Chat History</title><des>Alice: Hi</des><type>19</type><recorditem><![CDATA[<recordinfo><title>Chat History</title><datalist count=\"1\"><dataitem datatype=\"1\"><sourcename>Alice</sourcename><datadesc>Hi</datadesc></dataitem></datalist></recordinfo>]]></recorditem></appmsg><fromusername>wxid_me</fromusername></msg>";
-        let record_escaped = "<msg><appmsg appid=\"\" sdkver=\"0\"><title>Chat History</title><des>Alice: Hi</des><type>19</type><recorditem>&lt;recordinfo&gt;&lt;title&gt;Chat History&lt;/title&gt;&lt;datalist count=&quot;1&quot;&gt;&lt;dataitem datatype=&quot;1&quot;&gt;&lt;sourcename&gt;Alice&lt;/sourcename&gt;&lt;datadesc&gt;Hi&lt;/datadesc&gt;&lt;/dataitem&gt;&lt;/datalist&gt;&lt;/recordinfo&gt;</recorditem></appmsg></msg>";
-        assert!(app_msg_echo_matches(
-            "wxid_peer",
-            None,
-            record_cdata,
-            None,
-            record_escaped
-        ));
-    }
-
-    #[test]
-    fn game_sticker_filter_allows_regular_gameext_zero_and_rejects_games() {
-        let regular_zero = r#"<?xml version="1.0"?><msg><emoji md5="0123456789abcdef0123456789abcdef" type="2" len="4096" width="240" height="240"/><gameext type="0" content="0"/></msg>"#;
-        let regular_no_gameext =
-            r#"<msg><emoji md5="0123456789abcdef0123456789abcdef" type="1" len="2048"/></msg>"#;
-        let game_rps = r#"<msg><emoji md5="0123456789abcdef0123456789abcdef" type="2" len="4096"/><gameext type="1" content="2"/></msg>"#;
-        let game_dice = r#"<msg><emoji md5="0123456789abcdef0123456789abcdef" type="2" len="4096"/><gameext type="2" content="5"/></msg>"#;
-        let game_md5_only =
-            r#"<msg><emoji md5="9bd1281af3a31710a45b84d736363691" type="2" len="4096"/></msg>"#;
-
-        assert!(!is_game_sticker(regular_zero));
-        assert!(!is_game_sticker(regular_no_gameext));
-        assert!(is_game_sticker(game_rps));
-        assert!(is_game_sticker(game_dice));
-        assert!(is_game_sticker(game_md5_only));
-    }
-
-    #[tokio::test]
-    async fn wait_media_job_waits_for_accepted_projection_and_repair_recovers_external_jobs() {
-        let temp = tempfile::tempdir().unwrap();
-        let store = Arc::new(crate::Store::open(&temp.path().join("data")).unwrap());
-        store.create_account("one").unwrap();
-        let core = Core::new(store.clone(), None).unwrap();
-
-        // Simulate `media.rs:4729`: job enters `accepted` BEFORE `messageIds` and
-        // `profileProjection: "complete"` are written by `project_media_send_receipts`.
-        let job_id = "media-race-job";
-        let (mut row, _) = store
-            .create_media_job(
-                "one",
-                job_id,
-                "send:k-race",
-                &"a".repeat(64),
-                "send",
-                &serde_json::json!({
-                    "threadId": "wxid_dest",
-                    "serverMessageId": "88001",
-                    "result": {
-                        "nativeReceipt": { "status": "server_accepted" }
-                    }
-                }),
-                b"sealed-placeholder",
-            )
-            .unwrap();
-        row.state = "accepted".into();
-        row.phase = "completed".into();
-        store.save_media_job("one", &row).unwrap();
-
-        let store_bg = store.clone();
-        let updater = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(120)).await;
-            let mut r = store_bg.media_job("one", job_id).unwrap();
-            r.data["result"]["profileProjection"] = serde_json::json!("complete");
-            r.data["result"]["messageIds"] = serde_json::json!(["msg_projected_1"]);
-            store_bg.save_media_job("one", &r).unwrap();
-        });
-
-        let cancel = AtomicBool::new(false);
-        let settled = core.wait_media_job("one", job_id, &cancel).await.unwrap();
-        updater.await.unwrap();
-        assert_eq!(settled.state, "accepted");
-        assert_eq!(
-            extract_media_job_message_id(&settled).as_deref(),
-            Some("msg_projected_1")
-        );
-        assert!(media_job_projection_settled(&settled));
-
-        // Also verify `repair_message_forwards` recovers a forward operation stuck in
-        // `projecting` for an externally projected media step once its child media job has
-        // populated `messageIds`.
-        let op_id = "fwd-repair-media";
-        let plan = ForwardPlan {
-            request: MessageForwardRequest {
-                destination: "wxid_dest".into(),
-                message_ids: vec!["msg_src_1".into()],
-                source_thread_id: Some("wxid_src".into()),
-                mode: MessageForwardMode::Separate,
-                title: None,
-                note: None,
-            },
-            resolved_source_thread: Some("wxid_src".into()),
-            own: "wxid_me".into(),
-            uin: 1,
-            authorization: [0; 32],
-            owner: core.ownership_generation.clone(),
-            epoch: None,
-            steps: vec![ForwardStepPlan {
-                index: 0,
-                kind: "message".into(),
-                source_message_ids: vec!["msg_src_1".into()],
-                client_id: "fwd_repair_0".into(),
-                payload: ForwardStepPayload::Media {
-                    source_message_id: "msg_src_1".into(),
-                    kind: MediaKind::Image,
-                    filename: Some("photo.jpg".into()),
-                },
-            }],
-        };
-        let receipts = ForwardReceipts {
-            items: vec![ForwardStepReceipt {
-                state: "accepted".into(),
-                server_id: Some("88001".into()),
-                local_message_id: None,
-                error_code: None,
-                projected_externally: true,
-                media_job_id: Some(job_id.into()),
-                projection_terminal: false,
-            }],
-        };
-        let initial_result = build_result(&plan, &receipts, None, None);
-        assert_eq!(initial_result.profile_projection, "pending");
-        let stamp = now();
-        let mut op = Operation {
-            id: op_id.into(),
-            account_id: "one".into(),
-            kind: "message_forward".into(),
-            state: "queued".into(),
-            result: serde_json::to_value(&initial_result).unwrap(),
-            created_at: stamp.clone(),
-            updated_at: stamp,
-        };
-        let sealed_req = core
-            .vault
-            .seal(
-                "one",
-                &purpose(op_id, "request"),
-                &serde_json::to_vec(&plan).unwrap(),
-            )
-            .unwrap();
-        let sealed_rec = core
-            .vault
-            .seal(
-                "one",
-                &purpose(op_id, "receipts"),
-                &serde_json::to_vec(&receipts).unwrap(),
-            )
-            .unwrap();
-        store
-            .create_message_forward(&op, "repair-key", &"b".repeat(64), &sealed_req, &sealed_rec)
-            .unwrap();
-        op.state = "running".into();
-        store.advance_message_forward(&op, "projecting", 0).unwrap();
-
-        let repaired = core.repair_message_forwards("one").unwrap();
-        assert_eq!(repaired, 1);
-        let done = store.operation("one", op_id).unwrap();
-        assert_eq!(done.state, "succeeded");
-        assert_eq!(done.result["profileProjection"], "complete");
-        assert_eq!(done.result["items"][0]["localMessageId"], "msg_projected_1");
-    }
-
-    #[test]
-    fn pick_forward_assets_skips_thumbnails_and_expired_variants() {
-        let mk = |id: &str, variant: MediaVariant, state: &str| crate::MediaAsset {
-            id: id.into(),
-            account_id: "one".into(),
-            message_id: Some("m1".into()),
-            kind: MediaKind::Image,
-            variant,
-            actual_variant: (state == "available").then_some(variant),
-            state: state.into(),
-            content_type: None,
-            byte_length: None,
-            advertised_byte_length: None,
-            auto_download_allowed: None,
-            sha256: None,
-            filename: None,
-            expires_at: None,
-            reason: None,
-            retryable: false,
-            job_id: None,
-            content_url: None,
-            animation_frames: None,
-            official_writeback: "unsupported".into(),
-            preview: None,
-        };
-
-        // Cached thumbnail alone is NEVER picked as cached or download candidate.
-        let thumb_only = vec![mk("thumb", MediaVariant::Thumbnail, "available")];
-        assert!(pick_forward_cached_asset(&thumb_only).is_none());
-        assert!(pick_forward_download_candidates(&thumb_only).is_empty());
-
-        // Cached thumbnail + expired original + pending standard -> picks pending standard.
-        let mixed = vec![
-            mk("thumb", MediaVariant::Thumbnail, "available"),
-            mk("orig", MediaVariant::Original, "expired"),
-            mk("std", MediaVariant::Standard, "pending"),
-        ];
-        assert!(pick_forward_cached_asset(&mixed).is_none());
-        let candidates = pick_forward_download_candidates(&mixed);
-        assert_eq!(candidates.len(), 1);
-        assert_eq!(candidates[0].id, "std");
-        assert_eq!(candidates[0].variant, MediaVariant::Standard);
-
-        // Available original beats pending standard.
-        let cached = vec![
-            mk("thumb", MediaVariant::Thumbnail, "available"),
-            mk("std", MediaVariant::Standard, "pending"),
-            mk("orig", MediaVariant::Original, "available"),
-        ];
-        assert_eq!(pick_forward_cached_asset(&cached).unwrap().id, "orig");
-    }
-
-    #[test]
-    #[expect(clippy::too_many_lines)]
-    fn repair_message_forwards_reconciles_recovery_and_promotes_received_accepted() {
-        let temp = tempfile::tempdir().unwrap();
-        let store = Arc::new(crate::Store::open(&temp.path().join("data")).unwrap());
-        store.create_account("one").unwrap();
-        let core = Core::new(store.clone(), None).unwrap();
-
-        // Case 1: 2-step forward where step 0 was accepted (externally projected) and step 1
-        // crashed in `submitting`. Startup recovery marks step 1 `needs_review`; local repair
-        // must keep step 1 `needs_review` (never reverting it to `queued`) while finishing step 0.
-        let job_id = "media-job-partial";
-        let (mut row, _) = store
-            .create_media_job(
-                "one",
-                job_id,
-                "send:k-partial-repair",
-                &"c".repeat(64),
-                "send",
-                &serde_json::json!({
-                    "threadId": "wxid_dest",
-                    "serverMessageId": "99001",
-                    "result": {
-                        "profileProjection": "complete",
-                        "messageIds": ["msg_out_step0"]
-                    }
-                }),
-                b"sealed",
-            )
-            .unwrap();
-        row.state = "accepted".into();
-        row.phase = "completed".into();
-        store.save_media_job("one", &row).unwrap();
-
-        let plan2 = ForwardPlan {
-            request: MessageForwardRequest {
-                destination: "wxid_dest".into(),
-                message_ids: vec!["m0".into(), "m1".into()],
-                source_thread_id: Some("wxid_src".into()),
-                mode: MessageForwardMode::Separate,
-                title: None,
-                note: None,
-            },
-            resolved_source_thread: Some("wxid_src".into()),
-            own: "wxid_me".into(),
-            uin: 1,
-            authorization: [0; 32],
-            owner: core.ownership_generation.clone(),
-            epoch: None,
-            steps: vec![
-                ForwardStepPlan {
-                    index: 0,
-                    kind: "message".into(),
-                    source_message_ids: vec!["m0".into()],
-                    client_id: "c0".into(),
-                    payload: ForwardStepPayload::Media {
-                        source_message_id: "m0".into(),
-                        kind: MediaKind::Image,
-                        filename: None,
-                    },
-                },
-                ForwardStepPlan {
-                    index: 1,
-                    kind: "message".into(),
-                    source_message_ids: vec!["m1".into()],
-                    client_id: "c1".into(),
-                    payload: ForwardStepPayload::Text {
-                        text: "second".into(),
-                        created_at: 1,
-                        client_id_num: 2,
-                    },
-                },
-            ],
-        };
-        let receipts2 = ForwardReceipts {
-            items: vec![
-                ForwardStepReceipt {
-                    state: "accepted".into(),
-                    server_id: Some("99001".into()),
-                    local_message_id: None,
-                    error_code: None,
-                    projected_externally: true,
-                    media_job_id: Some(job_id.into()),
-                    projection_terminal: false,
-                },
-                ForwardStepReceipt {
-                    state: "queued".into(),
-                    ..Default::default()
-                },
-            ],
-        };
-        let mut op2 = Operation {
-            id: "fwd-reconcile".into(),
-            account_id: "one".into(),
-            kind: "message_forward".into(),
-            state: "queued".into(),
-            result: serde_json::to_value(build_result(&plan2, &receipts2, None, None)).unwrap(),
-            created_at: now(),
-            updated_at: now(),
-        };
-        let req2 = core
-            .vault
-            .seal(
-                "one",
-                &purpose("fwd-reconcile", "request"),
-                &serde_json::to_vec(&plan2).unwrap(),
-            )
-            .unwrap();
-        let rec2 = core
-            .vault
-            .seal(
-                "one",
-                &purpose("fwd-reconcile", "receipts"),
-                &serde_json::to_vec(&receipts2).unwrap(),
-            )
-            .unwrap();
-        store
-            .create_message_forward(&op2, "k-reconcile", &"d".repeat(64), &req2, &rec2)
-            .unwrap();
-        // Simulate step 1 having entered `submitting` and been recovered by `recover_message_forwards`.
-        op2.result["items"][1]["state"] = serde_json::json!("needs_review");
-        op2.result["items"][1]["errorCode"] = serde_json::json!("operation_interrupted");
-        op2.result["code"] = serde_json::json!("operation_interrupted");
-        op2.state = "needs_review".into();
-        store
-            .advance_message_forward(&op2, "needs_review", 1)
-            .unwrap();
-
-        assert_eq!(core.repair_message_forwards("one").unwrap(), 1);
-        let after2 = store.operation("one", "fwd-reconcile").unwrap();
-        assert_eq!(after2.state, "needs_review");
-        assert_eq!(after2.result["profileProjection"], "complete");
-        assert_eq!(after2.result["items"][0]["localMessageId"], "msg_out_step0");
-        assert_eq!(after2.result["items"][1]["state"], "needs_review");
-        assert_eq!(
-            after2.result["items"][1]["errorCode"],
-            "operation_interrupted"
-        );
-
-        // Case 2: 1-step forward crashed in `received` after sealing an `accepted` receipt.
-        // Recovery marks it `needs_review` with `profileProjection: "pending"`; local repair
-        // finishes projection and promotes it to `succeeded` with `code` cleared.
-        let plan1 = ForwardPlan {
-            steps: vec![plan2.steps[0].clone()],
-            ..plan2
-        };
-        let receipts1 = ForwardReceipts {
-            items: vec![ForwardStepReceipt {
-                state: "accepted".into(),
-                server_id: Some("99001".into()),
-                local_message_id: None,
-                error_code: None,
-                projected_externally: true,
-                media_job_id: Some(job_id.into()),
-                projection_terminal: false,
-            }],
-        };
-        let mut op1 = Operation {
-            id: "fwd-received-crash".into(),
-            account_id: "one".into(),
-            kind: "message_forward".into(),
-            state: "queued".into(),
-            result: serde_json::json!({
-                "destination": "wxid_dest",
-                "mode": "separate",
-                "messageIds": ["m0"],
-                "partial": false,
-                "remoteOutcome": "unknown",
-                "profileProjection": "not_applicable",
-                "items": [{ "index": 0, "kind": "message", "sourceMessageIds": ["m0"], "state": "submitting", "clientId": "c0" }]
-            }),
-            created_at: now(),
-            updated_at: now(),
-        };
-        let req1 = core
-            .vault
-            .seal(
-                "one",
-                &purpose("fwd-received-crash", "request"),
-                &serde_json::to_vec(&plan1).unwrap(),
-            )
-            .unwrap();
-        let rec1 = core
-            .vault
-            .seal(
-                "one",
-                &purpose("fwd-received-crash", "receipts"),
-                &serde_json::to_vec(&receipts1).unwrap(),
-            )
-            .unwrap();
-        store
-            .create_message_forward(&op1, "k-received-crash", &"e".repeat(64), &req1, &rec1)
-            .unwrap();
-        op1.state = "needs_review".into();
-        op1.result["profileProjection"] = serde_json::json!("pending");
-        op1.result["code"] = serde_json::json!("operation_interrupted");
-        op1.result["items"][0]["state"] = serde_json::json!("needs_review");
-        store
-            .advance_message_forward(&op1, "needs_review", 0)
-            .unwrap();
-
-        assert_eq!(core.repair_message_forwards("one").unwrap(), 1);
-        let after1 = store.operation("one", "fwd-received-crash").unwrap();
-        assert_eq!(after1.state, "succeeded");
-        assert_eq!(after1.result["profileProjection"], "complete");
-        assert_eq!(after1.result["remoteOutcome"], "accepted");
-        assert!(after1.result.get("code").is_none());
-        assert_eq!(after1.result["items"][0]["state"], "accepted");
-        assert_eq!(after1.result["items"][0]["localMessageId"], "msg_out_step0");
-    }
-
-    #[test]
-    #[expect(clippy::too_many_lines)]
-    fn hold_forward_preserves_submitting_uncertainty_and_cancel_allows_queued_later_step() {
-        let temp = tempfile::tempdir().unwrap();
-        let store = Arc::new(crate::Store::open(&temp.path().join("data")).unwrap());
-        store.create_account("one").unwrap();
-        let core = Core::new(store.clone(), None).unwrap();
-
-        // Setup account runtime fences so `begin_forward_step` succeeds.
-        store
-            .put_runtime("one", "account-state", b"state-v1")
-            .unwrap();
-        store.put_runtime("one", "desired", b"connected").unwrap();
-        store
-            .put_runtime(
-                "one",
-                "validated-generation",
-                core.ownership_generation.as_bytes(),
-            )
-            .unwrap();
-        let state_gen = format!("{:x}", Sha256::digest(b"state-v1"));
-        store
-            .put_runtime(
-                "one",
-                "saved-login-accepted-state-generation",
-                state_gen.as_bytes(),
-            )
-            .unwrap();
-
-        let make_plan = |steps: Vec<ForwardStepPlan>| ForwardPlan {
-            request: MessageForwardRequest {
-                destination: "wxid_dest".into(),
-                message_ids: steps
-                    .iter()
-                    .flat_map(|s| s.source_message_ids.clone())
-                    .collect(),
-                source_thread_id: Some("wxid_src".into()),
-                mode: MessageForwardMode::Separate,
-                title: None,
-                note: None,
-            },
-            resolved_source_thread: Some("wxid_src".into()),
-            own: "wxid_me".into(),
-            uin: 1,
-            authorization: [0; 32],
-            owner: core.ownership_generation.clone(),
-            epoch: None,
-            steps,
-        };
-
-        // 1. After `begin_forward_step` moves phase to `submitting` (while sealed receipt is
-        // still `queued`), `hold_forward` must mark the in-flight item `needs_review` with
-        // `remoteOutcome: "unknown"`, NEVER `cancelled` / `not_attempted`.
-        let plan_sub = make_plan(vec![
-            ForwardStepPlan {
-                index: 0,
-                kind: "message".into(),
-                source_message_ids: vec!["m0".into()],
-                client_id: "c0".into(),
-                payload: ForwardStepPayload::Text {
-                    text: "hello".into(),
-                    created_at: 1,
-                    client_id_num: 1,
-                },
-            },
-            ForwardStepPlan {
-                index: 1,
-                kind: "message".into(),
-                source_message_ids: vec!["m1".into()],
-                client_id: "c1".into(),
-                payload: ForwardStepPayload::Text {
-                    text: "world".into(),
-                    created_at: 2,
-                    client_id_num: 2,
-                },
-            },
-        ]);
-        let receipts_sub = ForwardReceipts {
-            items: vec![
-                ForwardStepReceipt {
-                    state: "queued".into(),
-                    ..Default::default()
-                },
-                ForwardStepReceipt {
-                    state: "queued".into(),
-                    ..Default::default()
-                },
-            ],
-        };
-        let op_sub = Operation {
-            id: "fwd-sub-hold".into(),
-            account_id: "one".into(),
-            kind: "message_forward".into(),
-            state: "queued".into(),
-            result: serde_json::to_value(build_result(&plan_sub, &receipts_sub, None, None))
-                .unwrap(),
-            created_at: now(),
-            updated_at: now(),
-        };
-        let req_sub = core
-            .vault
-            .seal(
-                "one",
-                &purpose("fwd-sub-hold", "request"),
-                &serde_json::to_vec(&plan_sub).unwrap(),
-            )
-            .unwrap();
-        let rec_sub = core
-            .vault
-            .seal(
-                "one",
-                &purpose("fwd-sub-hold", "receipts"),
-                &serde_json::to_vec(&receipts_sub).unwrap(),
-            )
-            .unwrap();
-        store
-            .create_message_forward(&op_sub, "k-sub-hold", &"1".repeat(64), &req_sub, &rec_sub)
-            .unwrap();
-        assert!(store
-            .begin_forward_step(
-                "one",
-                "fwd-sub-hold",
-                0,
-                b"state-v1",
-                None,
-                &core.ownership_generation
-            )
-            .unwrap());
-
-        let held = core
-            .hold_forward("one", "fwd-sub-hold", Some("forward_operation_interrupted"))
-            .unwrap();
-        assert_eq!(held.state, "needs_review");
-        assert_eq!(held.result["remoteOutcome"], "unknown");
-        assert_eq!(held.result["items"][0]["state"], "needs_review");
-        assert_eq!(held.result["items"][1]["state"], "cancelled");
-
-        // 2. In a 2-step batch at `phase = "queued", step = 1` (step 0 accepted, step 1 not yet
-        // submitted), `cancel_message_forward` must signal the cancel flag instead of failing
-        // with `operation_cannot_cancel`.
-        let mut op_q = Operation {
-            id: "fwd-cancel-step1".into(),
-            account_id: "one".into(),
-            kind: "message_forward".into(),
-            state: "queued".into(),
-            result: serde_json::to_value(build_result(&plan_sub, &receipts_sub, None, None))
-                .unwrap(),
-            created_at: now(),
-            updated_at: now(),
-        };
-        let req_q = core
-            .vault
-            .seal(
-                "one",
-                &purpose("fwd-cancel-step1", "request"),
-                &serde_json::to_vec(&plan_sub).unwrap(),
-            )
-            .unwrap();
-        let rec_q = core
-            .vault
-            .seal(
-                "one",
-                &purpose("fwd-cancel-step1", "receipts"),
-                &serde_json::to_vec(&receipts_sub).unwrap(),
-            )
-            .unwrap();
-        store
-            .create_message_forward(&op_q, "k-cancel-step1", &"2".repeat(64), &req_q, &rec_q)
-            .unwrap();
-        op_q.state = "running".into();
-        store.advance_message_forward(&op_q, "queued", 1).unwrap();
-        let cancel_flag = Arc::new(AtomicBool::new(false));
-        core.cancels
-            .lock()
-            .unwrap()
-            .insert("fwd-cancel-step1".into(), cancel_flag.clone());
-        core.cancel_message_forward("one", "fwd-cancel-step1")
-            .unwrap();
-        assert!(cancel_flag.load(Ordering::SeqCst));
-
-        // 3. `repair_message_forwards` locally reconciles a `needs_review` media step once its
-        // child `media_jobs` row finishes (`accepted` -> `succeeded`, `failed` -> `failed`)
-        // without starting any network I/O.
-        let plan_media = make_plan(vec![ForwardStepPlan {
-            index: 0,
-            kind: "message".into(),
-            source_message_ids: vec!["m_vid".into()],
-            client_id: "c_vid".into(),
-            payload: ForwardStepPayload::Media {
-                source_message_id: "m_vid".into(),
-                kind: MediaKind::Video,
-                filename: Some("clip.mp4".into()),
-            },
-        }]);
-        for (op_id, key, hash_ch, job_id, job_state, expected_state) in [
-            (
-                "fwd-media-ok",
-                "k-media-ok",
-                "3",
-                "job-media-ok",
-                "accepted",
-                "succeeded",
-            ),
-            (
-                "fwd-media-fail",
-                "k-media-fail",
-                "4",
-                "job-media-fail",
-                "failed",
-                "failed",
-            ),
-        ] {
-            let (mut job_row, _) = store
-                .create_media_job(
-                    "one",
-                    job_id,
-                    &format!("send:__fwd:{op_id}:0"),
-                    &hash_ch.repeat(64),
-                    "send",
-                    &serde_json::json!({
-                        "threadId": "wxid_dest",
-                        "serverMessageId": "77701",
-                        "result": if job_state == "accepted" {
-                            serde_json::json!({
-                                "profileProjection": "complete",
-                                "messageIds": ["msg_vid_out"]
-                            })
-                        } else {
-                            serde_json::json!({})
-                        }
-                    }),
-                    b"sealed",
-                )
-                .unwrap();
-            job_row.state = job_state.into();
-            job_row.phase = "completed".into();
-            if job_state == "failed" {
-                job_row.error_code = Some("upload_failed".into());
-            }
-            store.save_media_job("one", &job_row).unwrap();
-
-            let receipts_m = ForwardReceipts {
-                items: vec![ForwardStepReceipt {
-                    state: "needs_review".into(),
-                    server_id: None,
-                    local_message_id: None,
-                    error_code: Some("submission_outcome_unknown".into()),
-                    projected_externally: true,
-                    media_job_id: Some(job_id.into()),
-                    projection_terminal: false,
-                }],
-            };
-            let mut op_m = Operation {
-                id: op_id.into(),
-                account_id: "one".into(),
-                kind: "message_forward".into(),
-                state: "queued".into(),
-                result: serde_json::to_value(build_result(
-                    &plan_media,
-                    &receipts_m,
-                    Some("submission_outcome_unknown".into()),
-                    None,
-                ))
-                .unwrap(),
-                created_at: now(),
-                updated_at: now(),
-            };
-            let req_m = core
-                .vault
-                .seal(
-                    "one",
-                    &purpose(op_id, "request"),
-                    &serde_json::to_vec(&plan_media).unwrap(),
-                )
-                .unwrap();
-            let rec_m = core
-                .vault
-                .seal(
-                    "one",
-                    &purpose(op_id, "receipts"),
-                    &serde_json::to_vec(&receipts_m).unwrap(),
-                )
-                .unwrap();
-            store
-                .create_message_forward(&op_m, key, &hash_ch.repeat(64), &req_m, &rec_m)
-                .unwrap();
-            op_m.state = "needs_review".into();
-            store
-                .advance_message_forward(&op_m, "needs_review", 0)
-                .unwrap();
-
-            assert_eq!(core.repair_message_forwards("one").unwrap(), 1);
-            let done = store.operation("one", op_id).unwrap();
-            assert_eq!(done.state, expected_state);
-            if expected_state == "succeeded" {
-                assert_eq!(done.result["items"][0]["state"], "accepted");
-                assert_eq!(done.result["items"][0]["localMessageId"], "msg_vid_out");
-                assert!(done.result.get("code").is_none());
-            } else {
-                assert_eq!(done.result["items"][0]["state"], "failed");
-                assert_eq!(done.result["code"], "upload_failed");
-            }
-            // Second pass does not re-select the settled operation.
-            assert_eq!(core.repair_message_forwards("one").unwrap(), 0);
-        }
-    }
-
-    #[tokio::test]
-    async fn execute_forward_distinguishes_daemon_shutdown_from_user_cancel() {
-        let temp = tempfile::tempdir().unwrap();
-        let store = Arc::new(crate::Store::open(&temp.path().join("data")).unwrap());
-        store.create_account("one").unwrap();
-        let core = Core::new(store.clone(), None).unwrap();
-
-        let plan = ForwardPlan {
-            request: MessageForwardRequest {
-                destination: "wxid_dest".into(),
-                message_ids: vec!["m0".into(), "m1".into()],
-                source_thread_id: Some("wxid_src".into()),
-                mode: MessageForwardMode::Separate,
-                title: None,
-                note: None,
-            },
-            resolved_source_thread: Some("wxid_src".into()),
-            own: "wxid_me".into(),
-            uin: 1,
-            authorization: [0; 32],
-            owner: core.ownership_generation.clone(),
-            epoch: None,
-            steps: vec![
-                ForwardStepPlan {
-                    index: 0,
-                    kind: "message".into(),
-                    source_message_ids: vec!["m0".into()],
-                    client_id: "c0".into(),
-                    payload: ForwardStepPayload::Text {
-                        text: "first".into(),
-                        created_at: 1,
-                        client_id_num: 1,
-                    },
-                },
-                ForwardStepPlan {
-                    index: 1,
-                    kind: "message".into(),
-                    source_message_ids: vec!["m1".into()],
-                    client_id: "c1".into(),
-                    payload: ForwardStepPayload::Text {
-                        text: "second".into(),
-                        created_at: 2,
-                        client_id_num: 2,
-                    },
-                },
-            ],
-        };
-
-        let seed = |op_id: &str, key: &str, ch: &str, receipts: &ForwardReceipts| {
-            let op = Operation {
-                id: op_id.into(),
-                account_id: "one".into(),
-                kind: "message_forward".into(),
-                state: "queued".into(),
-                result: serde_json::to_value(build_result(&plan, receipts, None, None)).unwrap(),
-                created_at: now(),
-                updated_at: now(),
-            };
-            let req = core
-                .vault
-                .seal(
-                    "one",
-                    &purpose(op_id, "request"),
-                    &serde_json::to_vec(&plan).unwrap(),
-                )
-                .unwrap();
-            let rec = core
-                .vault
-                .seal(
-                    "one",
-                    &purpose(op_id, "receipts"),
-                    &serde_json::to_vec(receipts).unwrap(),
-                )
-                .unwrap();
-            store
-                .create_message_forward(&op, key, &ch.repeat(64), &req, &rec)
-                .unwrap();
-            op
-        };
-
-        // 1. User cancel before step 0 settles as `cancelled` with code `cancelled`.
-        let queued_all = ForwardReceipts {
-            items: vec![
-                ForwardStepReceipt {
-                    state: "queued".into(),
-                    ..Default::default()
-                },
-                ForwardStepReceipt {
-                    state: "queued".into(),
-                    ..Default::default()
-                },
-            ],
-        };
-        seed("fwd-user-cancel", "k-user-cancel", "a", &queued_all);
-        core.execute_forward("one", "fwd-user-cancel", Arc::new(AtomicBool::new(true)))
-            .await
-            .unwrap();
-        let op_cancel = store.operation("one", "fwd-user-cancel").unwrap();
-        assert_eq!(op_cancel.state, "cancelled");
-        assert_eq!(op_cancel.result["code"], "cancelled");
-        assert_eq!(op_cancel.result["items"][0]["state"], "cancelled");
-
-        // 2. Daemon shutdown (`stopping`) before step 0 bails with `forward_operation_interrupted`
-        // and `hold_forward` settles as `failed` (distinct from user `cancelled`).
-        core.stopping.store(true, Ordering::Release);
-        seed("fwd-stop-step0", "k-stop-step0", "b", &queued_all);
-        let err0 = core
-            .execute_forward("one", "fwd-stop-step0", Arc::new(AtomicBool::new(false)))
-            .await
-            .unwrap_err();
-        assert_eq!(err0.to_string(), "forward_operation_interrupted");
-        let op0 = core
-            .hold_forward("one", "fwd-stop-step0", Some(&err0.to_string()))
-            .unwrap();
-        assert_eq!(op0.state, "failed");
-        assert_eq!(op0.result["code"], "forward_operation_interrupted");
-        assert_eq!(op0.result["items"][0]["state"], "failed");
-
-        // 3. Daemon shutdown (`stopping`) after step 0 accepted bails with
-        // `forward_operation_interrupted` and `hold_forward` settles as `needs_review` with
-        // step 0 `accepted` and remaining step 1 `cancelled`.
-        let step0_accepted = ForwardReceipts {
-            items: vec![
-                ForwardStepReceipt {
-                    state: "accepted".into(),
-                    server_id: Some("91001".into()),
-                    local_message_id: Some("msg_out_0".into()),
-                    error_code: None,
-                    projected_externally: false,
-                    media_job_id: None,
-                    projection_terminal: true,
-                },
-                ForwardStepReceipt {
-                    state: "queued".into(),
-                    ..Default::default()
-                },
-            ],
-        };
-        let mut op1 = seed("fwd-stop-step1", "k-stop-step1", "c", &step0_accepted);
-        op1.state = "running".into();
-        store.advance_message_forward(&op1, "queued", 1).unwrap();
-        let err1 = core
-            .execute_forward("one", "fwd-stop-step1", Arc::new(AtomicBool::new(false)))
-            .await
-            .unwrap_err();
-        assert_eq!(err1.to_string(), "forward_operation_interrupted");
-        let held1 = core
-            .hold_forward("one", "fwd-stop-step1", Some(&err1.to_string()))
-            .unwrap();
-        assert_eq!(held1.state, "needs_review");
-        assert_eq!(held1.result["code"], "forward_operation_interrupted");
-        assert_eq!(held1.result["items"][0]["state"], "accepted");
-        assert_eq!(held1.result["items"][1]["state"], "cancelled");
-    }
-}
+#[path = "forwards_tests.rs"]
+mod tests;

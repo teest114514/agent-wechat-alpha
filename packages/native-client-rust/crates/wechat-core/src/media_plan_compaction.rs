@@ -19,6 +19,7 @@
 //! official profile; it never sends a request or starts a transfer. Running it
 //! again finds nothing more to do.
 use super::*;
+use wechat_error::codes;
 
 /// Sealed voice plans smaller than this hold no audio.
 const VOICE_PLAN_MIN: usize = 1024;
@@ -222,8 +223,11 @@ impl Core {
         if voice::is_usable_inline_voice(audio, *length, *voice_format) {
             // The asset must still name the message it was captured from.
             self.authorize_media_record(account, row)?;
-            let source =
-                source_message_id(row.message_id.as_deref().context("media_message_missing")?)?;
+            let source = source_message_id(
+                row.message_id
+                    .as_deref()
+                    .context(codes::MEDIA_MESSAGE_MISSING)?,
+            )?;
             let message = reader.message(&source, own)?;
             let stored = profile_voice(reader, &message);
             let normalized = voice::normalize_encoded_voice(audio.to_vec(), *voice_format);
@@ -288,8 +292,11 @@ impl Core {
     }
     fn slim_blocked_batch(&self, account: &str, id: &str, sealed: &[u8]) -> Result<bool> {
         let purpose = format!("apply:{id}");
-        let mut batch: wechat_protocol::wire::SyncBatch =
+        // Read the journal entry with its WeCom (CGI 810) marker, so the
+        // rewrite keeps it and a retry still applies WeCom commands.
+        let mut journal: crate::runtime::openim_sync::JournalBatch =
             serde_json::from_slice(&self.vault.open_record(account, &purpose, sealed)?)?;
+        let batch = &mut journal.batch;
         let mut changed = false;
         for start in (0..batch.commands.len()).step_by(500) {
             let end = batch.commands.len().min(start + 500);
@@ -312,7 +319,7 @@ impl Core {
         }
         let resealed = self
             .vault
-            .seal(account, &purpose, &serde_json::to_vec(&batch)?)?;
+            .seal(account, &purpose, &serde_json::to_vec(&journal)?)?;
         self.store
             .replace_blocked_batch_payload(account, id, sealed, &resealed)
     }

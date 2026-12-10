@@ -34,17 +34,6 @@ pub struct InstalledStickerPack {
     pub download_status: Option<i64>,
 }
 
-/// One official pack item and its localized captions.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct InstalledPackSticker {
-    /// Official content identity.
-    pub id: String,
-    /// Official sort key within this pack.
-    pub sort_order: i64,
-    /// Caption language and text pairs, sorted by language.
-    pub captions: Vec<(String, String)>,
-}
-
 fn identity(value: String) -> Result<String> {
     if value.len() != 32 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(ProfileError::InvalidMetadata);
@@ -134,51 +123,6 @@ impl ProfileReader {
             return Err(ProfileError::ResourceLimit);
         }
         Ok(items)
-    }
-
-    /// Read ordered file identities and captions from an installed pack. No
-    /// network acquisition is initiated by this read.
-    pub fn installed_pack_stickers(&self, pack_id: &str) -> Result<Vec<InstalledPackSticker>> {
-        if pack_id.is_empty() || pack_id.len() > 1024 {
-            return Err(ProfileError::InvalidQuery);
-        }
-        let db = self.snapshot.open(self.emoticon_database()?)?;
-        let mut query = db.prepare(
-            "SELECT md5_,sort_order_ FROM kStoreEmoticonFilesTable \
-             WHERE package_id_=?1 ORDER BY sort_order_,rowid LIMIT 10001",
-        )?;
-        let rows = query
-            .query_map([pack_id], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        if rows.len() > MAX_ITEMS {
-            return Err(ProfileError::ResourceLimit);
-        }
-        let mut captions = db.prepare(
-            "SELECT language_,caption_ FROM kStoreEmoticonCaptionsTable \
-             WHERE package_id_=?1 AND md5_=?2 AND caption_<>'' ORDER BY language_ LIMIT 101",
-        )?;
-        let mut seen = std::collections::BTreeSet::new();
-        rows.into_iter()
-            .map(|(id, sort_order)| {
-                let id = identity(id)?;
-                if !seen.insert(id.clone()) {
-                    return Err(ProfileError::InvalidMetadata);
-                }
-                let captions = captions
-                    .query_map([pack_id, &id], |row| Ok((row.get(0)?, row.get(1)?)))?
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
-                if captions.len() > 100 {
-                    return Err(ProfileError::ResourceLimit);
-                }
-                Ok(InstalledPackSticker {
-                    id,
-                    sort_order,
-                    captions,
-                })
-            })
-            .collect()
     }
 }
 
@@ -382,60 +326,12 @@ pub fn apply_initialize_emoticon(
     password: &[u8],
     options: &crate::WriteOptions,
 ) -> Result<crate::DatabaseKey> {
-    use std::io::Read;
-    crate::projection::ownership(location, keys, options)?;
-    if password.len() != 32 {
-        return Err(ProfileError::InvalidKeysFile);
-    }
-    crate::verify_profile_password(location, keys, password)?;
-    let relative = "emoticon/emoticon.db";
-    let directory = location.storage.join("emoticon");
-    if !directory.exists() {
-        std::fs::create_dir(&directory)?;
-    }
-    if std::fs::canonicalize(&directory)? != directory || !std::fs::metadata(&directory)?.is_dir() {
-        return Err(ProfileError::UnsupportedFile);
-    }
-    let target = directory.join("emoticon.db");
-    if target.exists() || target.symlink_metadata().is_ok() {
-        return Err(ProfileError::UnsupportedFile);
-    }
-    let staged = wechat_platform::private_tempfile_in(&directory, ".emoticon-")?;
-    let db = rusqlite::Connection::open(staged.path())?;
-    let rc = unsafe {
-        rusqlite::ffi::sqlite3_key(db.handle(), password.as_ptr().cast(), password.len() as i32)
-    };
-    if rc != rusqlite::ffi::SQLITE_OK {
-        return Err(ProfileError::Database);
-    }
-    db.execute_batch("PRAGMA cipher_compatibility=4;PRAGMA cipher_page_size=4096;PRAGMA kdf_iter=256000;PRAGMA synchronous=FULL;")?;
-    crate::initialize::enable_wal(&db)?;
-    db.execute_batch(include_str!("layout/emoticon.db.sql"))?;
-    let integrity: String = db.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
-    if integrity != "ok" {
-        return Err(ProfileError::Database);
-    }
-    // Same WAL layout as initialize_profile; the staged file is renamed alone.
-    crate::initialize::finish_wal_database(db, staged.path())?;
-    staged.as_file().sync_all()?;
-    let mut page = [0u8; 4096];
-    std::fs::File::open(staged.path())?.read_exact(&mut page)?;
-    let mut salt = [0u8; 16];
-    salt.copy_from_slice(&page[..16]);
-    let raw = crate::keys::derive_key(password, &salt);
-    if !crate::keys::verify_first_page(&page, raw.expose(), &salt) {
-        return Err(ProfileError::KeyMismatch(relative.into()));
-    }
-    let key = crate::DatabaseKey::new(
-        relative.into(),
-        salt,
-        raw.expose()
-            .try_into()
-            .map_err(|_| ProfileError::InvalidKeysFile)?,
-    )?;
-    staged
-        .persist_noclobber(&target)
-        .map_err(|_| ProfileError::UnsupportedFile)?;
-    wechat_platform::sync_dir(&directory)?;
-    Ok(key)
+    crate::initialize::create_missing_database(
+        location,
+        keys,
+        password,
+        options,
+        "emoticon/emoticon.db",
+        include_str!("layout/emoticon.db.sql"),
+    )
 }

@@ -21,11 +21,11 @@ use zeroize::Zeroizing;
 const MAX_ROWS_PER_TABLE_TICK: i64 = 2_000;
 const RECENT_RESCAN_LIMIT: i64 = 50;
 
+type DerivedKeyCache = Mutex<BTreeMap<(PathBuf, [u8; 16], String), Zeroizing<String>>>;
+
 /// In-memory cache of PBKDF2-HMAC-SHA512 derived SQLCipher 4 raw page keys keyed by
 /// `(db_path, 16-byte page1 salt, key_hex)` so repeated opens never re-run 256k iterations.
-static DERIVED_KEY_CACHE: OnceLock<
-    Mutex<BTreeMap<(PathBuf, [u8; 16], String), Zeroizing<String>>>,
-> = OnceLock::new();
+static DERIVED_KEY_CACHE: OnceLock<DerivedKeyCache> = OnceLock::new();
 
 type KeyMap = BTreeMap<String, Zeroizing<String>>;
 type CachedKeys = ((i64, i64), Arc<KeyMap>);
@@ -68,7 +68,7 @@ fn thread_shard_cache() -> &'static Mutex<ThreadShardCache> {
     THREAD_SHARD_CACHE.get_or_init(Default::default)
 }
 
-fn derived_key_cache() -> &'static Mutex<BTreeMap<(PathBuf, [u8; 16], String), Zeroizing<String>>> {
+fn derived_key_cache() -> &'static DerivedKeyCache {
     DERIVED_KEY_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
@@ -447,7 +447,7 @@ pub(crate) fn open_wcdb_readonly(db_path: &Path, key_hex: &str) -> Result<Connec
             crate::keys::WCDB_KDF_ITERATIONS,
             &mut *derived,
         );
-        Zeroizing::new(hex::encode(&*derived))
+        Zeroizing::new(hex::encode(*derived))
     };
 
     // Try PBKDF2-derived raw key first, then raw key directly as fallback.
@@ -524,7 +524,10 @@ fn decode_maybe_zstd(raw: Option<rusqlite::types::Value>) -> Option<String> {
 }
 
 /// Parse `<atuserlist>` from native WCDB `source` XML for group mention indexing.
-fn extract_mention_kind(source_xml: Option<&str>, own_username: Option<&str>) -> Option<&'static str> {
+fn extract_mention_kind(
+    source_xml: Option<&str>,
+    own_username: Option<&str>,
+) -> Option<&'static str> {
     let xml = source_xml?;
     let start = xml.find("<atuserlist>")? + "<atuserlist>".len();
     let end = xml[start..].find("</atuserlist>")? + start;
@@ -593,7 +596,10 @@ pub fn count_native_messages(native_data_dir: &Path, keys_file: &Path) -> Option
     let mut counted_any = false;
     for (rel, path) in shards {
         let stamp = ShardStamp::read(&path);
-        let previous = cache.lock().ok().and_then(|entry| entry.get(&path).copied());
+        let previous = cache
+            .lock()
+            .ok()
+            .and_then(|entry| entry.get(&path).copied());
         if let Some((cached_stamp, cached_count)) = previous {
             if cached_stamp == stamp {
                 total += cached_count;
@@ -693,8 +699,7 @@ fn read_session_timestamps(
     else {
         return out;
     };
-    let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
-    else {
+    let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))) else {
         return out;
     };
     for (user, ts) in rows.flatten() {
@@ -1326,20 +1331,21 @@ fn classify_pair(
 fn md5_hex(data: &[u8]) -> u128 {
     // Use OpenSSL MD5 or simple pure-Rust RFC 1321.
     const S: [u32; 64] = [
-        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
-        5,  9, 14, 20, 5,  9, 14, 20, 5,  9, 14, 20, 5,  9, 14, 20,
-        4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
-        6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
+        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
+        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
     ];
     const K: [u32; 64] = [
-        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
-        0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
-        0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
-        0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
-        0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
-        0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
-        0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
-        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613,
+        0xfd469501, 0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193,
+        0xa679438e, 0x49b40821, 0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d,
+        0x02441453, 0xd8a1e681, 0xe7d3fbc8, 0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed,
+        0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a, 0xfffa3942, 0x8771f681, 0x6d9d6122,
+        0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70, 0x289b7ec6, 0xeaa127fa,
+        0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665, 0xf4292244,
+        0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb,
+        0xeb86d391,
     ];
     let mut msg = data.to_vec();
     let bit_len = (data.len() as u64).wrapping_mul(8);
@@ -1349,7 +1355,8 @@ fn md5_hex(data: &[u8]) -> u128 {
     }
     msg.extend_from_slice(&bit_len.to_le_bytes());
 
-    let (mut a0, mut b0, mut c0, mut d0) = (0x67452301u32, 0xefcdab89u32, 0x98badcfeu32, 0x10325476u32);
+    let (mut a0, mut b0, mut c0, mut d0) =
+        (0x67452301u32, 0xefcdab89u32, 0x98badcfeu32, 0x10325476u32);
     for chunk in msg.chunks_exact(64) {
         let mut m = [0u32; 16];
         for (i, w) in m.iter_mut().enumerate() {
@@ -1893,7 +1900,10 @@ mod tests {
 
         let (result, _) = run_incremental_sync(&mirror, tmp.path(), &keys, None).unwrap();
         assert_eq!(result.messages_synced, 6 + MAX_REPORTED_CHANGED_THREADS);
-        assert_eq!(result.changed_thread_ids, peers[..MAX_REPORTED_CHANGED_THREADS]);
+        assert_eq!(
+            result.changed_thread_ids,
+            peers[..MAX_REPORTED_CHANGED_THREADS]
+        );
         assert!(result.changed_thread_ids_truncated);
     }
 

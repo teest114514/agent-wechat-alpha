@@ -15,7 +15,7 @@ use wechat_store::{KeywordPushConfig, ScheduledSummaryJob, ScheduledSummaryRule}
 /// Split comma / Chinese-comma / semicolon / pipe / newline separated lists cleanly.
 pub fn split_rule_items(raw: &str) -> Vec<String> {
     let mut out = Vec::new();
-    for part in raw.split(|c| matches!(c, ',' | '，' | ';' | '；' | '|' | '\n' | '\r')) {
+    for part in raw.split([',', '，', ';', '；', '|', '\n', '\r']) {
         let trimmed = part.trim();
         if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
             out.push(trimmed.to_owned());

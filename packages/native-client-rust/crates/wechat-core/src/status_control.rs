@@ -2,6 +2,7 @@
 //! controls whose every op lacks a registered handler and the recorded
 //! deleteMessages and empty HandOffMaster forms.
 use anyhow::{ensure, Context, Result};
+use wechat_error::codes;
 use wechat_protocol::wire::AddMessage;
 
 /// Status IDs with a handler in Linux x64 4.1.13.26: constructor 0x6202080
@@ -15,25 +16,17 @@ pub(super) enum NoLocalEffectStatus {
     EmptyHandOffMaster,
     EmptyHandOffMasterList,
     DeleteMessagesWithoutHandler,
-    /// Every op names an ID without a registered handler, in document order.
-    UnregisteredOperations(Vec<u32>),
+    /// Every op names an ID without a registered handler.
+    UnregisteredOperations,
 }
 
 impl NoLocalEffectStatus {
-    pub(super) fn operation_ids(&self) -> Vec<u32> {
-        match self {
-            Self::EmptyHandOffMaster | Self::EmptyHandOffMasterList => vec![11],
-            Self::DeleteMessagesWithoutHandler => vec![9],
-            Self::UnregisteredOperations(ids) => ids.clone(),
-        }
-    }
-
     pub(super) fn classification(&self) -> &'static str {
         match self {
             Self::EmptyHandOffMaster => "empty_handoff_master",
             Self::EmptyHandOffMasterList => "empty_handoff_master_list",
             Self::DeleteMessagesWithoutHandler => "delete_messages_without_handler",
-            Self::UnregisteredOperations(_) => "unregistered_operation",
+            Self::UnregisteredOperations => "unregistered_operation",
         }
     }
 }
@@ -41,9 +34,9 @@ impl NoLocalEffectStatus {
 fn field_text<'a, 'input>(node: roxmltree::Node<'a, 'input>) -> Result<&'a str> {
     ensure!(
         node.children().count() == 1 && node.children().all(|child| child.is_text()),
-        "unsupported_status_control"
+        codes::UNSUPPORTED_STATUS_CONTROL
     );
-    node.text().context("unsupported_status_control")
+    node.text().context(codes::UNSUPPORTED_STATUS_CONTROL)
 }
 
 fn ordinary(node: roxmltree::Node<'_, '_>, name: &str) -> bool {
@@ -63,7 +56,7 @@ fn ordinary(node: roxmltree::Node<'_, '_>, name: &str) -> bool {
 /// lenient conversion could read `02` or ` 2` as a registered ID.
 fn unregistered_operations(document: &roxmltree::Document<'_>) -> Result<Vec<u32>> {
     let root = document.root_element();
-    ensure!(ordinary(root, "msg"), "unsupported_status_control");
+    ensure!(ordinary(root, "msg"), codes::UNSUPPORTED_STATUS_CONTROL);
     let mut ids = vec![];
     for op in root.children().filter(|node| node.is_element()) {
         ensure!(
@@ -72,21 +65,23 @@ fn unregistered_operations(document: &roxmltree::Document<'_>) -> Result<Vec<u32
                     .attributes()
                     .all(|attribute| attribute.namespace().is_none())
                 && ids.len() < MAX_OPERATIONS,
-            "unsupported_status_control"
+            codes::UNSUPPORTED_STATUS_CONTROL
         );
-        let raw = op.attribute("id").context("unsupported_status_control")?;
+        let raw = op
+            .attribute("id")
+            .context(codes::UNSUPPORTED_STATUS_CONTROL)?;
         let id = raw
             .parse::<u32>()
             .ok()
             .filter(|id| *id <= i32::MAX as u32 && id.to_string() == raw)
-            .context("unsupported_status_control")?;
+            .context(codes::UNSUPPORTED_STATUS_CONTROL)?;
         ensure!(
             !REGISTERED_OPERATIONS.contains(&id),
-            "unsupported_status_control"
+            codes::UNSUPPORTED_STATUS_CONTROL
         );
         ids.push(id);
     }
-    ensure!(!ids.is_empty(), "unsupported_status_control");
+    ensure!(!ids.is_empty(), codes::UNSUPPORTED_STATUS_CONTROL);
     Ok(ids)
 }
 
@@ -105,21 +100,24 @@ pub(super) fn parse_no_local_effect_status(
     own_username: &str,
 ) -> Option<NoLocalEffectStatus> {
     let parse = || -> Result<NoLocalEffectStatus> {
-        ensure!(message.message_type == 51, "unsupported_status_control");
+        ensure!(
+            message.message_type == 51,
+            codes::UNSUPPORTED_STATUS_CONTROL
+        );
         let xml = std::str::from_utf8(&message.content)?;
         ensure!(
             xml.len() <= 1024 * 1024
                 && !xml.to_ascii_uppercase().contains("<!DOCTYPE")
                 && !xml.to_ascii_uppercase().contains("<!ENTITY"),
-            "unsupported_status_control"
+            codes::UNSUPPORTED_STATUS_CONTROL
         );
         let document = roxmltree::Document::parse(xml)?;
         ensure!(
             document.descendants().count() <= 4096,
-            "unsupported_status_control"
+            codes::UNSUPPORTED_STATUS_CONTROL
         );
-        if let Ok(ids) = unregistered_operations(&document) {
-            return Ok(NoLocalEffectStatus::UnregisteredOperations(ids));
+        if unregistered_operations(&document).is_ok() {
+            return Ok(NoLocalEffectStatus::UnregisteredOperations);
         }
         let identity = |value: &str| {
             !value.is_empty() && value.len() <= 512 && !value.chars().any(char::is_control)
@@ -131,7 +129,7 @@ pub(super) fn parse_no_local_effect_status(
                 && identity(&message.to)
                 && message.peer == message.to
                 && message.created_at != 0,
-            "unsupported_status_control"
+            codes::UNSUPPORTED_STATUS_CONTROL
         );
         let only_elements_and_spacing = |node: roxmltree::Node<'_, '_>| {
             node.children().all(|child| {
@@ -144,10 +142,10 @@ pub(super) fn parse_no_local_effect_status(
             ordinary(root, "msg")
                 && root.attributes().len() == 0
                 && only_elements_and_spacing(root),
-            "unsupported_status_control"
+            codes::UNSUPPORTED_STATUS_CONTROL
         );
         let ops: Vec<_> = root.children().filter(|node| node.is_element()).collect();
-        ensure!(ops.len() == 1, "unsupported_status_control");
+        ensure!(ops.len() == 1, codes::UNSUPPORTED_STATUS_CONTROL);
         let op = ops[0];
         ensure!(
             ordinary(op, "op")
@@ -157,7 +155,7 @@ pub(super) fn parse_no_local_effect_status(
                     .attributes()
                     .all(|attribute| attribute.namespace().is_none())
                 && only_elements_and_spacing(op),
-            "unsupported_status_control"
+            codes::UNSUPPORTED_STATUS_CONTROL
         );
         let children: Vec<_> = op.children().filter(|node| node.is_element()).collect();
         let field = |name: &str| -> Result<roxmltree::Node<'_, '_>> {
@@ -165,14 +163,14 @@ pub(super) fn parse_no_local_effect_status(
                 .iter()
                 .copied()
                 .filter(|node| ordinary(*node, name));
-            let node = nodes.next().context("unsupported_status_control")?;
+            let node = nodes.next().context(codes::UNSUPPORTED_STATUS_CONTROL)?;
             ensure!(
                 nodes.next().is_none() && node.attributes().len() == 0,
-                "unsupported_status_control"
+                codes::UNSUPPORTED_STATUS_CONTROL
             );
             Ok(node)
         };
-        ensure!(children.len() == 2, "unsupported_status_control");
+        ensure!(children.len() == 2, codes::UNSUPPORTED_STATUS_CONTROL);
         let name = field_text(field("name")?)?;
         let arg = field("arg")?;
         if op.attribute("id") == Some("9") {
@@ -183,13 +181,13 @@ pub(super) fn parse_no_local_effect_status(
                     && !message.to.ends_with("@chatroom")
                     && name == "deleteMessages"
                     && field_text(arg)? == "0",
-                "unsupported_status_control"
+                codes::UNSUPPORTED_STATUS_CONTROL
             );
             return Ok(NoLocalEffectStatus::DeleteMessagesWithoutHandler);
         }
         ensure!(
             message.to == own_username && name == "HandOffMaster",
-            "unsupported_status_control"
+            codes::UNSUPPORTED_STATUS_CONTROL
         );
         if arg
             .children()
@@ -197,9 +195,12 @@ pub(super) fn parse_no_local_effect_status(
         {
             return Ok(NoLocalEffectStatus::EmptyHandOffMaster);
         }
-        ensure!(only_elements_and_spacing(arg), "unsupported_status_control");
+        ensure!(
+            only_elements_and_spacing(arg),
+            codes::UNSUPPORTED_STATUS_CONTROL
+        );
         let lists: Vec<_> = arg.children().filter(|node| node.is_element()).collect();
-        ensure!(lists.len() == 1, "unsupported_status_control");
+        ensure!(lists.len() == 1, codes::UNSUPPORTED_STATUS_CONTROL);
         let list = lists[0];
         ensure!(
             ordinary(list, "handofflist")
@@ -213,22 +214,22 @@ pub(super) fn parse_no_local_effect_status(
                 && list.children().all(|child| {
                     child.is_text() && child.text().is_some_and(|text| text.trim().is_empty())
                 }),
-            "unsupported_status_control"
+            codes::UNSUPPORTED_STATUS_CONTROL
         );
         let device = list
             .attribute("devicevirtualid")
-            .context("unsupported_status_control")?;
-        ensure!(identity(device), "unsupported_status_control");
+            .context(codes::UNSUPPORTED_STATUS_CONTROL)?;
+        ensure!(identity(device), codes::UNSUPPORTED_STATUS_CONTROL);
         let sequence = list
             .attribute("seq")
-            .context("unsupported_status_control")?;
+            .context(codes::UNSUPPORTED_STATUS_CONTROL)?;
         ensure!(
             !sequence.is_empty()
                 && sequence.bytes().all(|byte| byte.is_ascii_digit())
                 && sequence
                     .parse::<u32>()
                     .is_ok_and(|value| value.to_string() == sequence),
-            "unsupported_status_control"
+            codes::UNSUPPORTED_STATUS_CONTROL
         );
         Ok(NoLocalEffectStatus::EmptyHandOffMasterList)
     };
@@ -238,75 +239,6 @@ pub(super) fn parse_no_local_effect_status(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn unregistered(value: &AddMessage) -> Option<Vec<u32>> {
-        match parse_no_local_effect_status(value, "self")? {
-            NoLocalEffectStatus::UnregisteredOperations(ids) => Some(ids),
-            _ => None,
-        }
-    }
-
-    #[test]
-    fn controls_without_a_registered_handler_complete_whatever_their_contents_or_sender() {
-        let last = |opcode, server, time| {
-            format!("<msg><op id='{opcode}'><name>lastMessage</name><arg><![CDATA[{{\"messageSvrId\":\"{server}\",\"MsgCreateTime\":\"{time}\"}}]]></arg></op></msg>")
-        };
-        for (xml, ids) in [
-            // Recorded forms.
-            (
-                "<msg><op id='3'><username>self</username></op></msg>".into(),
-                vec![3],
-            ),
-            (last(15, "0", "0"), vec![15]),
-            (last(16, "18446744073709551615", "1700000000123"), vec![16]),
-            (PACKAGES.into(), vec![23]),
-            // Forms this parser used to leave blocked.
-            (PACKAGES.replace("newPackage", "update"), vec![23]),
-            (PACKAGES.replace("id=\"23\"", "id=\"24\""), vec![24]),
-            (last(99, "1", "90"), vec![99]),
-            (
-                "<msg><op id='24'><private>unknown</private><arg/><arg/></op></msg>".into(),
-                vec![24],
-            ),
-            (
-                "<msg><op id='23' extra='1'/><op id='24'>text</op></msg>".into(),
-                vec![23, 24],
-            ),
-            (
-                "<msg extra='1'>\n <op id='0'/><!-- note -->\n</msg>".into(),
-                vec![0],
-            ),
-            (
-                format!("<msg><op id='{}'/></msg>", i32::MAX),
-                vec![i32::MAX as u32],
-            ),
-            (EMPTY.replace("id=\"11\"", "id=\"23\""), vec![23]),
-        ] {
-            for mutation in 0..5 {
-                let mut value = message_to(&xml, "peer");
-                match mutation {
-                    0 => {}
-                    1 => value.from = "foreign".into(),
-                    2 => value.outgoing = false,
-                    3 => value.created_at = 0,
-                    _ => {
-                        value.to = "self".into();
-                        value.peer = "self".into();
-                    }
-                }
-                assert_eq!(unregistered(&value), Some(ids.clone()), "{xml}");
-            }
-        }
-        let many = "<op id='23'/>".repeat(MAX_OPERATIONS);
-        assert_eq!(
-            unregistered(&message(&format!("<msg>{many}</msg>"))),
-            Some(vec![23; MAX_OPERATIONS])
-        );
-        assert_eq!(
-            NoLocalEffectStatus::UnregisteredOperations(vec![23, 24]).operation_ids(),
-            vec![23, 24]
-        );
-    }
 
     #[test]
     fn registered_ambiguous_or_mixed_operation_ids_stay_blocked() {

@@ -38,6 +38,7 @@ const KNOWN_SUMMARY_KINDS = new Set<string>([
   "location_sharing",
   "file_upload",
   "group_announcement",
+  "group_note",
 ]);
 
 export function isKnownNativeSummary(summary: MessageSummary | null | undefined): summary is MessageSummary {
@@ -61,29 +62,50 @@ export function sameNativeSummary(a: MessageSummary | null | undefined, b: Messa
 
 export function summaryQuoteLabel(summary: MessageSummary): string {
   switch (summary.kind) {
-    case "contact_card": return "contact card";
-    case "call": return summary.media === "video" ? "video call" : summary.media === "voice" ? "voice call" : "call";
-    case "note": return "note";
-    case "mini_program": return "Mini Program";
-    case "channels_live": return "Channels Live";
-    case "transfer": return "transfer";
-    case "red_packet": return "red packet";
-    case "split_bill": return "split bill";
-    case "location_sharing": return "location sharing notice";
-    case "file_upload": return "file upload notice";
-    case "group_announcement": return "group announcement";
-    default: return "message";
+    case "contact_card":
+      return "contact card";
+    case "call":
+      return summary.media === "video" ? "video call" : summary.media === "voice" ? "voice call" : "call";
+    case "note":
+      return "note";
+    case "mini_program":
+      return "Mini Program";
+    case "channels_live":
+      return "Channels Live";
+    case "transfer":
+      return "transfer";
+    case "red_packet":
+      return "red packet";
+    case "split_bill":
+      return "split bill";
+    case "location_sharing":
+      return "location sharing notice";
+    case "file_upload":
+      return "file upload notice";
+    case "group_announcement":
+      return "group announcement";
+    case "group_note":
+      return "Group Note";
+    default:
+      return "message";
   }
 }
 
 export function formatNativeSummary(summary: MessageSummary, fallback?: string | null): string {
   switch (summary.kind) {
     case "contact_card": {
-      const kindLabel = summary.cardKind === "official_account" ? "Official Account"
-        : summary.cardKind === "wecom" ? "WeCom"
-        : summary.cardKind === "customer_support" ? "Customer Support"
-        : summary.cardKind === "photo_account" ? "Photo Account"
-        : "Personal";
+      const kindLabel =
+        summary.cardKind === "official_account"
+          ? "Official Account"
+          : summary.cardKind === "wecom"
+            ? "WeCom"
+            : summary.cardKind === "customer_support"
+              ? "Customer Support"
+              : summary.cardKind === "photo_account"
+                ? "Photo Account"
+                : summary.cardKind === "channels"
+                  ? "Channels"
+                  : "Personal";
       const nickname = summary.nickname?.trim();
       const rawUsername = summary.username?.trim();
       const username = rawUsername && !rawUsername.endsWith("@stranger") ? rawUsername : undefined;
@@ -97,7 +119,9 @@ export function formatNativeSummary(summary: MessageSummary, fallback?: string |
         alias ? `WeChat ID: ${alias}` : undefined,
         username && username !== name ? `Username: ${username}` : undefined,
         region ? `Region: ${region}` : undefined,
-      ].filter(Boolean).join(" · ");
+      ]
+        .filter(Boolean)
+        .join(" · ");
       return `[Contact card (${kindLabel})] ${name}${extra ? ` (${extra})` : ""}`;
     }
     case "call": {
@@ -137,9 +161,16 @@ export function formatNativeSummary(summary: MessageSummary, fallback?: string |
     case "location_sharing":
       return summary.title?.trim() ? `[Location sharing notice]\n${summary.title.trim()}` : "[Location sharing notice]";
     case "file_upload":
-      return summary.filename?.trim() ? `[File upload notice]\n${summary.filename.trim()}` : "[File upload notice]";
+      return summary.filename?.trim() ? `[File uploading] ${summary.filename.trim()}` : "[File uploading]";
     case "group_announcement":
       return `[Group announcement]\n${summary.text}`;
+    case "group_note": {
+      // The body is the note's whole text: title, example line, numbered entries and extra text.
+      const head = [summary.title?.trim(), summary.format?.trim()].filter(Boolean).join("\n");
+      const entries = summary.entries.map((entry, index) => `${index + 1}. ${entry.text}`).join("\n");
+      const text = fallback?.trim() || [head, entries, summary.extra?.trim()].filter(Boolean).join("\n\n");
+      return `[Group Note]\n${text}`;
+    }
     default:
       return fallback?.trim() || "[Message]";
   }

@@ -213,7 +213,8 @@ fn attach_agent_sync_rate(
         None
     };
     status.agent_total_messages = agent_total;
-    status.sync_rate = wechat_wcdb_sync::compute_sync_rate(agent_total, status.native_total_messages);
+    status.sync_rate =
+        wechat_wcdb_sync::compute_sync_rate(agent_total, status.native_total_messages);
     Ok(())
 }
 
@@ -225,7 +226,14 @@ fn wcdb_reconciled_counts(
     mirror: Option<&Arc<WcdbServerIdIndex>>,
 ) -> (i64, i64, i64) {
     type Counts = (i64, i64, i64);
-    type Cache = BTreeMap<String, (Weak<WcdbServerIdIndex>, Option<Weak<WcdbServerIdIndex>>, Counts)>;
+    type Cache = BTreeMap<
+        String,
+        (
+            Weak<WcdbServerIdIndex>,
+            Option<Weak<WcdbServerIdIndex>>,
+            Counts,
+        ),
+    >;
     static COUNTS: OnceLock<Mutex<Cache>> = OnceLock::new();
 
     // The index caches own the maps; this cache only retains the result and
@@ -502,6 +510,7 @@ struct ThreadOverlayQuery {
 /// When the user opens a conversation, syncs ONLY that conversation's `Msg_<md5>` table
 /// using cached SQLCipher keys, then records the differences for the requested page.
 /// Supports unlimited backward cursor pagination (`beforeTs` + `beforeLocalId`).
+#[expect(clippy::too_many_lines)]
 async fn thread_wcdb_overlay(
     State(app): State<App>,
     Extension(c): Extension<Claims>,
@@ -973,6 +982,7 @@ fn find_forward_item_remote<'a>(
     None
 }
 
+#[expect(clippy::too_many_lines)]
 async fn wcdb_media(
     State(app): State<App>,
     Extension(c): Extension<Claims>,

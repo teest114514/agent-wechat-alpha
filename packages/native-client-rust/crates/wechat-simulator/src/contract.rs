@@ -88,6 +88,14 @@ pub enum Request {
         subtype: u32,
         content: String,
     },
+    /// Pat a member of a chat. The reply carries the filled-in pat system
+    /// message; like the real service, nothing is echoed to the sender.
+    SendPat {
+        session: Session,
+        chat: String,
+        patted: String,
+        client_id: String,
+    },
     Poll {
         session: Session,
         after: u64,
@@ -120,9 +128,19 @@ pub enum Request {
         session: Session,
         room: String,
     },
+    GroupQrCode {
+        session: Session,
+        room: String,
+    },
     Room {
         session: Session,
         room: String,
+    },
+    /// A Moments request. The reply is the raw response the native client
+    /// decodes.
+    Moments {
+        session: Session,
+        request: MomentsRpc,
     },
 }
 impl Request {
@@ -142,6 +160,7 @@ impl Request {
             Self::SendContactCard { .. } => "send_contact_card",
             Self::SendLocation { .. } => "send_location",
             Self::SendAppMsg { .. } => "send_app_msg",
+            Self::SendPat { .. } => "send_pat",
             Self::Poll { .. } => "poll",
             Self::Media { .. } => "media",
             Self::Read { .. } => "read",
@@ -150,7 +169,9 @@ impl Request {
             Self::GroupMutation { .. } => "group_mutation",
             Self::ContactMutation { .. } => "contact_mutation",
             Self::GroupDetail { .. } => "group_detail",
+            Self::GroupQrCode { .. } => "group_qr_code",
             Self::Room { .. } => "room",
+            Self::Moments { request, .. } => request.op(),
         }
     }
 }
@@ -183,6 +204,63 @@ pub enum MediaRequest {
     },
 }
 
+/// A Moments request, by the CGI it stands for.
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MomentsRpc {
+    /// A Moments sync (CGI 214) with the account's sync key.
+    Sync { key: Vec<u8> },
+    /// One post (CGI 210).
+    Post { id: u64 },
+    /// A like, or with `text` a comment (CGI 213).
+    Comment {
+        id: u64,
+        client_id: String,
+        #[serde(default)]
+        text: Option<String>,
+    },
+    /// An unlike, or with `comment` deleting the comment with that 32-bit ID
+    /// (CGI 218).
+    ObjectOp {
+        id: u64,
+        #[serde(default)]
+        comment: Option<i32>,
+    },
+    /// Publish the post XML (`ObjectDesc`) the hub built, created at
+    /// `create_time` (CGI 209). A repeated client ID returns the post it
+    /// published.
+    Publish {
+        client_id: String,
+        create_time: u32,
+        xml: String,
+    },
+    /// Delete this account's own post (CGI 218); deleting a post that is
+    /// gone is harmless, as on WeChat.
+    DeletePost { id: u64 },
+    /// A feed page (CGI 211): posts older than `max_id`, or the newest when it
+    /// is 0.
+    Feed { max_id: u64 },
+    /// One person's album page (CGI 212), in the same way.
+    Album { username: String, max_id: u64 },
+}
+impl MomentsRpc {
+    /// The request's name, for counting what the hub asked for.
+    pub fn op(&self) -> &'static str {
+        match self {
+            Self::Sync { .. } => "moments_sync",
+            Self::Post { .. } => "moments_post",
+            Self::Comment { text: None, .. } => "moments_like",
+            Self::Comment { .. } => "moments_comment",
+            Self::ObjectOp { comment: None, .. } => "moments_unlike",
+            Self::ObjectOp { .. } => "moments_delete_comment",
+            Self::Publish { .. } => "moments_publish",
+            Self::DeletePost { .. } => "moments_delete",
+            Self::Feed { .. } => "moments_feed",
+            Self::Album { .. } => "moments_album",
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Challenge {
     pub id: String,
@@ -202,10 +280,23 @@ pub struct SendReply {
     pub server_id: Option<String>,
 }
 
+/// Reply to [`Request::SendPat`].
+#[derive(Serialize, Deserialize)]
+pub struct PatReply {
+    pub accepted: bool,
+    pub server_id: Option<String>,
+    /// The `<sysmsg type="pat">` the service fills in for the sender.
+    pub sysmsg: String,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct PollReply {
     pub sequence: u64,
     pub notified: bool,
+    /// A Moments notice is waiting. A poll takes it, so it is delivered once,
+    /// as a push notice is.
+    #[serde(default)]
+    pub moments: bool,
 }
 
 #[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -356,7 +447,59 @@ pub enum Control {
         #[serde(default)]
         sender: Option<String>,
     },
+    /// Someone pats a member of a chat. It arrives as the type-10002 pat
+    /// system message the service sends, with a group's `sender:` prefix.
+    Pat {
+        account: String,
+        peer: String,
+        /// Who pats: the contact in a direct chat (the default); required in a
+        /// joined group.
+        #[serde(default)]
+        sender: Option<String>,
+        /// Who is patted. Defaults to the account.
+        #[serde(default)]
+        patted: Option<String>,
+    },
+    /// A contact, or the account from another device when `author` is
+    /// absent, publishes a Moments post. It reaches the account as a
+    /// Moments sync object. The reply carries the post's decimal `id`.
+    MomentPost {
+        account: String,
+        #[serde(default)]
+        author: Option<String>,
+        text: String,
+        /// Raise a Moments notice (push selector 0x100) now.
+        #[serde(default = "yes")]
+        notify: bool,
+    },
+    /// A contact likes or comments on a post, or deletes one of their own
+    /// comments. It reaches the account as a Moments action group; a comment's
+    /// reply carries its `commentId`.
+    MomentAction {
+        account: String,
+        /// The post's decimal ID.
+        post: String,
+        from: String,
+        kind: MomentActionKind,
+        #[serde(default)]
+        text: Option<String>,
+        /// The comment to delete, as `commentId` named it.
+        #[serde(default)]
+        comment: Option<i32>,
+        #[serde(default = "yes")]
+        notify: bool,
+    },
 }
+/// What a contact does on a Moments post, as [`Control::MomentAction`] sets.
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MomentActionKind {
+    Like,
+    Comment,
+    /// Delete the contact's own comment named by `comment`.
+    DeleteComment,
+}
+
 fn yes() -> bool {
     true
 }

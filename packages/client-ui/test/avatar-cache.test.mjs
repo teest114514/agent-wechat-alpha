@@ -16,6 +16,18 @@ const deferred = () => {
   });
   return { promise, resolve };
 };
+/** Resolves once `ready()` holds: at once, or after a change the cache announces for the key. */
+const whenKey = (cache, account, username, ready) =>
+  new Promise((resolve) => {
+    let off = () => {};
+    const check = () => {
+      if (!ready()) return;
+      off();
+      resolve();
+    };
+    off = cache.subscribeKey(account, username, check);
+    check();
+  });
 const persistentAvatarStore = (t) => {
   const cache = new BrowserCache("https://hub.test", "hub", {
     factory: new IDBFactory(),
@@ -33,11 +45,7 @@ test("avatar cache shares requests within an account and keeps account bytes sep
     },
   });
   t.after(() => cache.close());
-  await Promise.all([
-    cache.load("a", "mei"),
-    cache.load("a", "mei"),
-    cache.load("b", "mei"),
-  ]);
+  await Promise.all([cache.load("a", "mei"), cache.load("a", "mei"), cache.load("b", "mei")]);
   assert.equal(calls, 2);
   assert.notEqual(cache.get("a", "mei"), cache.get("b", "mei"));
   assert.equal(await (await fetch(cache.get("a", "mei"))).text(), "a");
@@ -46,8 +54,7 @@ test("a late cached response cannot replace a newer avatar refresh", async (t) =
   const late = deferred();
   let calls = 0;
   const cache = new AvatarCache({
-    avatar: () =>
-      ++calls === 1 ? late.promise : Promise.resolve(response("new")),
+    avatar: () => (++calls === 1 ? late.promise : Promise.resolve(response("new"))),
   });
   t.after(() => cache.close());
   const initial = cache.load("a", "mei");
@@ -78,11 +85,7 @@ test("lazy avatars refresh only missing bytes, deduplicate members and keep cach
   // A conversation-list lookup must not start any network download.
   await cache.load("a", "missing");
   assert.equal(requested.length, 0);
-  await Promise.all([
-    cache.ensure("a", "missing"),
-    cache.ensure("a", "missing"),
-    cache.ensure("a", "cached"),
-  ]);
+  await Promise.all([cache.ensure("a", "missing"), cache.ensure("a", "missing"), cache.ensure("a", "cached")]);
   assert.deepEqual(requested, [{ account: "a", username: "missing" }]);
   assert.ok(cache.get("a", "missing"));
   await cache.ensure("a", "missing");
@@ -102,9 +105,7 @@ test("lazy avatar requests are limited and stop queued work when the connection 
     },
     operation: async () => gate.promise,
   });
-  const requests = Array.from({ length: 12 }, (_, n) =>
-    cache.ensure("a", `member${n}`),
-  );
+  const requests = Array.from({ length: 12 }, (_, n) => cache.ensure("a", `member${n}`));
   await new Promise((done) => setTimeout(done, 0));
   assert.equal(requested.length, 4);
   cache.close();
@@ -137,9 +138,7 @@ test("cached avatar reads cannot flood the hub while a conversation loads", asyn
       return response("photo");
     },
   });
-  const requests = Array.from({ length: 20 }, (_, n) =>
-    cache.load("a", `member-${n}`),
-  );
+  const requests = Array.from({ length: 20 }, (_, n) => cache.load("a", `member-${n}`));
   await new Promise((done) => setTimeout(done, 0));
   assert.equal(calls, 2);
   cache.close();
@@ -172,11 +171,7 @@ test("visible cached avatars refresh after one hour and hidden avatars do not", 
   await cache.ensure("a", "shown", true);
   assert.equal(refreshes.length, 0);
   now++;
-  await Promise.all([
-    cache.ensure("a", "shown", true),
-    cache.ensure("a", "shown", true),
-    cache.ensure("a", "hidden", true),
-  ]);
+  await Promise.all([cache.ensure("a", "shown", true), cache.ensure("a", "shown", true), cache.ensure("a", "hidden", true)]);
   assert.deepEqual(refreshes, [["a", "shown"]]);
   hide();
   now += 3600000;
@@ -200,9 +195,7 @@ test("an avatar still shown elsewhere remains visible and queued hidden download
     },
   });
   t.after(() => cache.close());
-  const hides = Array.from({ length: 6 }, (_, n) =>
-    cache.show("a", `visible-${n}`),
-  );
+  const hides = Array.from({ length: 6 }, (_, n) => cache.show("a", `visible-${n}`));
   const secondView = cache.show("a", "visible-5");
   await new Promise((done) => setTimeout(done, 10));
   assert.equal(refreshes.length, 4);
@@ -245,12 +238,15 @@ test("read-open admission pauses avatar refreshes while retaining visible cached
 test("temporary cached-avatar failure retries after the short backoff", async (t) => {
   let now = 100_000;
   let reads = 0;
-  const cache = new AvatarCache({
-    avatar: async () => {
-      if (++reads === 1) throw new Error("transient");
-      return response("photo");
+  const cache = new AvatarCache(
+    {
+      avatar: async () => {
+        if (++reads === 1) throw new Error("transient");
+        return response("photo");
+      },
     },
-  }, () => now);
+    () => now,
+  );
   t.after(() => cache.close());
   await cache.ensure("a", "peer");
   await cache.ensure("a", "peer");
@@ -272,12 +268,10 @@ test("5xx cached-avatar failures retry after the short backoff while 4xx errors 
       avatar: async (_account, username) => {
         reads[username]++;
         if (username === "serverError") {
-          if (reads.serverError === 1)
-            throw new NativeApiError(503, "profile_io_failed", true);
+          if (reads.serverError === 1) throw new NativeApiError(503, "profile_io_failed", true);
           return response("recovered");
         }
-        if (username === "profileUnavailable")
-          throw new NativeApiError(409, "profile_unavailable");
+        if (username === "profileUnavailable") throw new NativeApiError(409, "profile_unavailable");
         throw new NativeApiError(403, "forbidden");
       },
     },
@@ -293,11 +287,7 @@ test("5xx cached-avatar failures retry after the short backoff while 4xx errors 
     hideForbidden();
   });
 
-  await Promise.all([
-    cache.ensure("a", "serverError", true),
-    cache.ensure("a", "profileUnavailable", true),
-    cache.ensure("a", "forbidden", true),
-  ]);
+  await Promise.all([cache.ensure("a", "serverError", true), cache.ensure("a", "profileUnavailable", true), cache.ensure("a", "forbidden", true)]);
   assert.deepEqual(reads, {
     serverError: 1,
     profileUnavailable: 1,
@@ -306,11 +296,7 @@ test("5xx cached-avatar failures retry after the short backoff while 4xx errors 
 
   // After 10 seconds, only the 5xx failure retries; 4xx errors stay quiet.
   now += 10_000;
-  await Promise.all([
-    cache.ensure("a", "serverError", true),
-    cache.ensure("a", "profileUnavailable", true),
-    cache.ensure("a", "forbidden", true),
-  ]);
+  await Promise.all([cache.ensure("a", "serverError", true), cache.ensure("a", "profileUnavailable", true), cache.ensure("a", "forbidden", true)]);
   assert.deepEqual(reads, {
     serverError: 2,
     profileUnavailable: 1,
@@ -320,27 +306,27 @@ test("5xx cached-avatar failures retry after the short backoff while 4xx errors 
 
   // Repeated 60-second visible timer ticks must not re-poll 4xx failures before 1 hour.
   now += 3_589_999;
-  await Promise.all([
-    cache.ensure("a", "profileUnavailable", true),
-    cache.ensure("a", "forbidden", true),
-  ]);
+  await Promise.all([cache.ensure("a", "profileUnavailable", true), cache.ensure("a", "forbidden", true)]);
   assert.equal(reads.profileUnavailable, 1);
   assert.equal(reads.forbidden, 1);
 
   // Once the full 1-hour AVATAR_TTL elapses, 4xx entries may check again.
   now += 1;
-  await Promise.all([
-    cache.ensure("a", "profileUnavailable", true),
-    cache.ensure("a", "forbidden", true),
-  ]);
+  await Promise.all([cache.ensure("a", "profileUnavailable", true), cache.ensure("a", "forbidden", true)]);
   assert.equal(reads.profileUnavailable, 2);
   assert.equal(reads.forbidden, 2);
 });
 
 test("idle avatar URLs are evicted while visible avatars stay pinned", async (t) => {
-  const cache = new AvatarCache({
-    avatar: async (_account, username) => response(username),
-  }, undefined, undefined, undefined, 2);
+  const cache = new AvatarCache(
+    {
+      avatar: async (_account, username) => response(username),
+    },
+    undefined,
+    undefined,
+    undefined,
+    2,
+  );
   t.after(() => cache.close());
   await cache.load("a", "visible");
   const release = cache.show("a", "visible");
@@ -354,14 +340,21 @@ test("idle avatar URLs are evicted while visible avatars stay pinned", async (t)
 });
 
 test("avatar key listeners see only their key's changes and their account's clear", async (t) => {
-  const cache = new AvatarCache({
-    avatar: async (_account, username) => response(username),
-  }, undefined, undefined, undefined, 2);
+  const cache = new AvatarCache(
+    {
+      avatar: async (_account, username) => response(username),
+    },
+    undefined,
+    undefined,
+    undefined,
+    2,
+  );
   t.after(() => cache.close());
   const notifications = [];
-  const listen = (account, user) => cache.subscribeKey(account, user, () => {
-    notifications.push([account, user, Boolean(cache.get(account, user))]);
-  });
+  const listen = (account, user) =>
+    cache.subscribeKey(account, user, () => {
+      notifications.push([account, user, Boolean(cache.get(account, user))]);
+    });
   const stopMei = listen("a", "mei");
   const stopOther = listen("a", "other");
   const stopOtherAccount = listen("b", "mei");
@@ -373,7 +366,10 @@ test("avatar key listeners see only their key's changes and their account's clea
   await cache.load("a", "other");
   assert.deepEqual(notifications.splice(0), [["a", "other", true]]);
   await cache.load("b", "mei");
-  assert.deepEqual(notifications.splice(0), [["a", "mei", false], ["b", "mei", true]]);
+  assert.deepEqual(notifications.splice(0), [
+    ["a", "mei", false],
+    ["b", "mei", true],
+  ]);
 
   stopMei();
   cache.clear("a");
@@ -391,12 +387,18 @@ test("avatar key listeners see only their key's changes and their account's clea
 
 test("releasing a visible avatar evicts and revokes its URL, and return reloads it immediately", async (t) => {
   const reads = [];
-  const cache = new AvatarCache({
-    avatar: async (_account, username) => {
-      reads.push(username);
-      return response(username);
+  const cache = new AvatarCache(
+    {
+      avatar: async (_account, username) => {
+        reads.push(username);
+        return response(username);
+      },
     },
-  }, () => 1000, undefined, persistentAvatarStore(t), 1);
+    () => 1000,
+    undefined,
+    persistentAvatarStore(t),
+    1,
+  );
   t.after(() => cache.close());
 
   const releasePrevious = cache.show("a", "previous");
@@ -434,14 +436,20 @@ test("evicting a stale avatar preserves the cooldown after a failed refresh", as
     checkedAt: 1,
     refreshedAt: 1,
   });
-  const cache = new AvatarCache({
-    avatar: async (_account, username) => response(username),
-    refreshAvatar: async () => {
-      refreshes++;
-      return { id: "refresh" };
+  const cache = new AvatarCache(
+    {
+      avatar: async (_account, username) => response(username),
+      refreshAvatar: async () => {
+        refreshes++;
+        return { id: "refresh" };
+      },
+      operation: async () => ({ state: "failed" }),
     },
-    operation: async () => ({ state: "failed" }),
-  }, () => now, undefined, persistent, 1);
+    () => now,
+    undefined,
+    persistent,
+    1,
+  );
   t.after(() => cache.close());
 
   await cache.ensure("a", "stale");
@@ -476,6 +484,7 @@ test("reloading an evicted stale avatar from IDB does not cancel its in-flight r
   });
 
   const reloaded = deferred();
+  const clearPolling = deferred();
   const cache = new AvatarCache(
     {
       avatar: async (_account, username) => {
@@ -485,7 +494,10 @@ test("reloading an evicted stale avatar from IDB does not cancel its in-flight r
       refreshAvatar: async (_account, username) => ({ id: username }),
       operation: async (_account, id) => {
         if (id === "stale") await gate.promise;
-        else await clearGate.promise;
+        else {
+          clearPolling.resolve();
+          await clearGate.promise;
+        }
         return { state: "succeeded" };
       },
     },
@@ -497,7 +509,7 @@ test("reloading an evicted stale avatar from IDB does not cancel its in-flight r
   t.after(() => cache.close());
 
   const hideStale = cache.show("a", "stale");
-  await new Promise((r) => setTimeout(r, 15));
+  await whenKey(cache, "a", "stale", () => cache.get("a", "stale"));
   assert.equal(await resolveObjectURL(cache.get("a", "stale"))?.text(), "old-bytes");
 
   // Scroll offscreen, evict stale, then scroll back while refresh is still polling.
@@ -509,18 +521,20 @@ test("reloading an evicted stale avatar from IDB does not cancel its in-flight r
   assert.equal(await resolveObjectURL(cache.get("a", "stale"))?.text(), "old-bytes");
 
   // Completing the in-flight refresh must still load the fresh hub bytes.
+  const refreshing = cache.refresh("a", "stale");
   gate.resolve();
   await reloaded.promise;
-  await new Promise((r) => setTimeout(r, 15));
+  await refreshing;
   assert.equal(await resolveObjectURL(cache.get("a", "stale"))?.text(), "fresh-stale");
   showAgain();
 
   // In contrast, clear(account) must fence an in-flight refresh from reloading.
   const hideCleared = cache.show("a", "cleared");
-  await new Promise((r) => setTimeout(r, 15));
+  await clearPolling.promise;
+  const clearedRefresh = cache.refresh("a", "cleared");
   cache.clear("a");
   clearGate.resolve();
-  await new Promise((r) => setTimeout(r, 15));
+  await clearedRefresh;
   assert.equal(cache.get("a", "cleared"), "");
   hideCleared();
 });

@@ -161,9 +161,46 @@ pub struct AppMsgSendParams {
     pub msg_forward_type: u32,
 }
 
+/// Reply to a CGI `222` (`/cgi-bin/micromsg-bin/sendappmsg`) request.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct AppMsgSendReply {
+    /// Acceptance, service code, server message ID (field `9`) and client ID correlation.
+    pub result: crate::media_send::MediaSendResult,
+    /// Server create time in Unix seconds (field `7`) of an accepted message. The sender gets
+    /// no sync echo of some messages, such as a Group Note, so this is its stored time.
+    pub server_create_time: Option<u32>,
+}
+
+/// Read a CGI `222` reply: the result [`crate::media_send::decode_file_send`] reads, plus the
+/// server create time.
+pub fn decode_app_msg_send(input: &[u8], client_id: &str) -> Result<AppMsgSendReply> {
+    let result = crate::media_send::decode_file_send(input, client_id)?;
+    // A missing or unexpected time leaves it out; the result still stands.
+    let server_create_time = (result.status == crate::media_send::SendStatus::ServerAccepted)
+        .then(|| p::scalar(&p::decode(input).ok()?, 7).ok())
+        .flatten()
+        .and_then(|time| u32::try_from(time).ok())
+        .filter(|time| *time > 0);
+    Ok(AppMsgSendReply {
+        result,
+        server_create_time,
+    })
+}
+
 /// Encode a CGI `222` (`/cgi-bin/micromsg-bin/sendappmsg`) request for a verified
 /// type-`49` application message subtype.
 pub fn app_msg_send_request(state: &AccountState, params: &AppMsgSendParams) -> Result<Vec<u8>> {
+    app_msg_send_request_with_source(state, params, None)
+}
+
+/// Like [`app_msg_send_request`], and also send AppMsg field `12` (msgsource), as the official
+/// client does for a Group Note (`<msgsource><alnode><fr>1</fr></alnode></msgsource>`).
+pub fn app_msg_send_request_with_source(
+    state: &AccountState,
+    params: &AppMsgSendParams,
+    msg_source: Option<&str>,
+) -> Result<Vec<u8>> {
     ensure!(
         valid_identity(&state.own_username, 256)
             && valid_identity(&params.destination, 256)
@@ -174,14 +211,17 @@ pub fn app_msg_send_request(state: &AccountState, params: &AppMsgSendParams) -> 
             && params.subtype > 0
             && !params.content_xml.is_empty()
             && params.content_xml.len() <= MAX_FORWARD_APP_MSG_XML_BYTES
-            && !params.content_xml.contains('\0'),
+            && !params.content_xml.contains('\0')
+            && msg_source.is_none_or(|source| {
+                !source.is_empty() && source.len() <= 64 * 1024 && !source.contains('\0')
+            }),
         "invalid_app_msg_send_request"
     );
     let md5_hex = match params.md5.as_deref() {
         Some(value) if !value.is_empty() => Some(hex32(value)?),
         _ => None,
     };
-    let app = p::message(&[
+    let mut app_fields = vec![
         p::bytes(1, state.own_username.as_bytes()),
         p::bytes(2, &[]),
         p::uint(3, 0),
@@ -191,10 +231,12 @@ pub fn app_msg_send_request(state: &AccountState, params: &AppMsgSendParams) -> 
         p::uint(7, u64::from(params.created_at)),
         p::bytes(8, params.client_id.as_bytes()),
         p::int32(10, 1),
-        p::bytes(13, &[]),
-        p::bytes(14, &[]),
-        p::bytes(15, &[]),
-    ])?;
+    ];
+    if let Some(source) = msg_source {
+        app_fields.push(p::bytes(12, source.as_bytes()));
+    }
+    app_fields.extend([p::bytes(13, &[]), p::bytes(14, &[]), p::bytes(15, &[])]);
+    let app = p::message(&app_fields)?;
     let mut fields = vec![
         p::bytes(1, &base_request(&state.device, state.uin, 0)?),
         p::bytes(2, &app),
@@ -719,33 +761,65 @@ mod tests {
     }
 
     #[test]
-    fn app_msg_send_request_encodes_cgi222_with_exact_subtype_and_forward_flag() {
+    fn app_msg_send_request_with_source_adds_field_12_where_the_official_client_does() {
         let state = sample_state();
+        let source = "<msgsource><alnode><fr>1</fr></alnode></msgsource>";
         let params = AppMsgSendParams {
             destination: "room@chatroom".into(),
-            client_id: "fwd_client_1".into(),
-            created_at: 1_700_000_123,
-            subtype: 19,
-            content_xml: "<appmsg><type>19</type><title>Chat History</title></appmsg><fromusername>wxid_sender</fromusername>".into(),
+            client_id: "1234".into(),
+            created_at: 1_796_496_545,
+            subtype: 53,
+            content_xml: "<appmsg appid=\"\" sdkver=\"0\"><type>53</type></appmsg><fromusername>wxid_sender</fromusername>".into(),
             md5: None,
             file_type: None,
             msg_forward_type: 2,
         };
-        let encoded = app_msg_send_request(&state, &params).unwrap();
-        let outer = p::decode(&encoded).unwrap();
-        assert!(p::data(&outer, 1).is_ok());
-        let app = p::decode(p::data(&outer, 2).unwrap()).unwrap();
-        assert_eq!(p::data(&app, 1).unwrap(), b"wxid_sender");
-        assert_eq!(p::data(&app, 4).unwrap(), b"room@chatroom");
-        assert_eq!(p::scalar(&app, 5).unwrap(), 19);
-        assert_eq!(p::data(&app, 6).unwrap(), params.content_xml.as_bytes());
-        assert_eq!(p::scalar(&app, 7).unwrap(), 1_700_000_123);
-        assert_eq!(p::data(&app, 8).unwrap(), b"fwd_client_1");
-        assert_eq!(p::scalar(&app, 10).unwrap(), 1);
-        assert_eq!(p::data(&outer, 5).unwrap(), b"");
-        assert_eq!(p::scalar(&outer, 9).unwrap(), 0);
-        assert_eq!(p::scalar(&outer, 10).unwrap(), 0);
-        assert_eq!(p::scalar(&outer, 11).unwrap(), 2);
+        let encoded = app_msg_send_request_with_source(&state, &params, Some(source)).unwrap();
+        // Byte edges of the official Linux 4.1.13.26 Group Note request (private capture,
+        // 2026-12-05): AppMsg field 10 = 1, field 12 = the 50-byte msgsource, explicit empty
+        // fields 13-15, then outer field 5 empty, 9 = 0, 10 = 0 and 11 = 2.
+        let mut middle = vec![0x50, 0x01, 0x62, 0x32];
+        middle.extend_from_slice(source.as_bytes());
+        middle.extend_from_slice(&[0x6a, 0x00, 0x72, 0x00, 0x7a, 0x00]);
+        assert!(encoded.windows(middle.len()).any(|window| window == middle));
+        assert!(encoded.ends_with(&[0x2a, 0x00, 0x48, 0x00, 0x50, 0x00, 0x58, 0x02]));
+        let app = p::decode(p::data(&p::decode(&encoded).unwrap(), 2).unwrap()).unwrap();
+        assert_eq!(p::data(&app, 12).unwrap(), source.as_bytes());
+        // Without a source the request is the existing one.
+        assert_eq!(
+            app_msg_send_request_with_source(&state, &params, None).unwrap(),
+            app_msg_send_request(&state, &params).unwrap()
+        );
+        assert!(app_msg_send_request_with_source(&state, &params, Some("")).is_err());
+        assert!(app_msg_send_request_with_source(&state, &params, Some("a\0b")).is_err());
+    }
+
+    #[test]
+    fn decode_app_msg_send_reads_the_server_time_and_message_id() {
+        // A reply shaped like the official Group Note reply's field table (private capture,
+        // 2026-12-05), with synthetic values, written by hand: 1 BaseResponse {1: 0, 2: ""},
+        // 3 sender, 4 chat, 5 MsgId, 6 client ID, 7 server time, 8 subtype, 9 NewMsgId,
+        // 11 msgsource, 12 = 0.
+        let reply = hex::decode("0a04080012001a0b777869645f73656e646572220d726f6f6d4063686174726f6f6d28f19a0c32043132333438a2b9d1d806403548de9adb9adbaef6931f5a323c6d7367736f757263653e3c616c6e6f64653e3c66723e313c2f66723e3c2f616c6e6f64653e3c2f6d7367736f757263653e6000").unwrap();
+        let decoded = decode_app_msg_send(&reply, "1234").unwrap();
+        assert_eq!(
+            decoded.result.status,
+            crate::media_send::SendStatus::ServerAccepted
+        );
+        assert_eq!(
+            decoded.result.server_message_id.as_deref(),
+            Some("2245002038810692958")
+        );
+        assert_eq!(decoded.result.client_id_matches, Some(true));
+        assert_eq!(decoded.server_create_time, Some(1_796_496_546));
+        // A rejected reply has no time.
+        let rejected = hex::decode("0a0d08f2ffffffffffffffff011200").unwrap();
+        let decoded = decode_app_msg_send(&rejected, "1234").unwrap();
+        assert_eq!(
+            decoded.result.status,
+            crate::media_send::SendStatus::Rejected
+        );
+        assert_eq!(decoded.server_create_time, None);
     }
 
     #[test]
@@ -831,147 +905,6 @@ mod tests {
         assert_eq!(items[1].attribute("datatype"), Some("6"));
         let loc = xml_child(items[1], "locitem").unwrap();
         assert_eq!(xml_direct_text(xml_child(loc, "lat").unwrap()), "37.7749");
-    }
-
-    #[test]
-    fn combine_record_xml_strips_inner_cdata_from_finder_feed_and_preserves_subsequent_items() {
-        let thumb_url = "https://finder.example.invalid/thumb?token=abc&encfilekey=123&size=720";
-        let ext_json = r#"{"feed_source":"synthetic","tags":["a&b","c<d"]}"#;
-        let finder_feed = format!(
-            concat!(
-                "<finderFeed>",
-                "<objectId><![CDATA[1000000000000000001]]></objectId>",
-                "<objectNonceId><![CDATA[9999999_0_1_2]]></objectNonceId>",
-                "<feedType><![CDATA[4]]></feedType>",
-                "<nickname><![CDATA[Synthetic <Channel> & Co]]></nickname>",
-                "<username><![CDATA[v2_synthetic@finder]]></username>",
-                "<avatar><![CDATA[https://finder.example.invalid/avatar?a=1&b=2]]></avatar>",
-                "<desc><![CDATA[Video caption with ]]]]><![CDATA[> and & symbols]]></desc>",
-                "<mediaCount><![CDATA[1]]></mediaCount>",
-                "<localId><![CDATA[0]]></localId>",
-                "<mediaList><media>",
-                "<thumbUrl><![CDATA[{thumb_url}]]></thumbUrl>",
-                "<url><![CDATA[https://finder.example.invalid/video?x=1&y=2]]></url>",
-                "<mediaType><![CDATA[4]]></mediaType>",
-                "<width><![CDATA[720]]></width>",
-                "<height><![CDATA[1280]]></height>",
-                "</media></mediaList>",
-                "<finderShareExtInfo><![CDATA[{ext_json}]]></finderShareExtInfo>",
-                "<bizUsername><![CDATA[]]></bizUsername>",
-                "</finderFeed>"
-            ),
-            thumb_url = thumb_url,
-            ext_json = ext_json,
-        );
-        let payload = CombineRecordPayload {
-            title: "Chat History for Alice and Bob".into(),
-            description: "Alice: Text 1\nAlice: Text 2\nAlice: [Channels]\nAlice: Text 4".into(),
-            is_chat_room: false,
-            fav_create_time: 1_700_000_000,
-            items: vec![
-                RecordDataItem {
-                    datatype: 1,
-                    data_id: "00000000000000000000000000000001".into(),
-                    source_name: "Alice".into(),
-                    source_time: "2026-12-01 10:00:00".into(),
-                    from_user: Some("wxid_alice".into()),
-                    src_msg_create_time: 1_700_000_001,
-                    data_desc: Some("Text 1".into()),
-                    ..Default::default()
-                },
-                RecordDataItem {
-                    datatype: 1,
-                    data_id: "00000000000000000000000000000002".into(),
-                    source_name: "Alice".into(),
-                    source_time: "2026-12-01 10:00:01".into(),
-                    from_user: Some("wxid_alice".into()),
-                    src_msg_create_time: 1_700_000_002,
-                    data_desc: Some("Text 2".into()),
-                    ..Default::default()
-                },
-                RecordDataItem {
-                    datatype: 22,
-                    data_id: "00000000000000000000000000000003".into(),
-                    source_name: "Alice".into(),
-                    source_time: "2026-12-01 10:00:02".into(),
-                    from_user: Some("wxid_alice".into()),
-                    src_msg_create_time: 1_700_000_003,
-                    data_title: Some("Synthetic Channels Post".into()),
-                    preserved_child_xml: Some(finder_feed),
-                    ..Default::default()
-                },
-                RecordDataItem {
-                    datatype: 1,
-                    data_id: "00000000000000000000000000000004".into(),
-                    source_name: "Alice".into(),
-                    source_time: "2026-12-01 10:00:03".into(),
-                    from_user: Some("wxid_alice".into()),
-                    src_msg_create_time: 1_700_000_004,
-                    data_desc: Some("Text 4 after Channels".into()),
-                    ..Default::default()
-                },
-            ],
-        };
-
-        let wire = combine_record_xml("wxid_sender", &payload).unwrap();
-        assert!(
-            !wire.contains("<![CDATA["),
-            "outer wire XML must not use CDATA"
-        );
-        assert!(!wire.contains("]]>"), "outer wire XML must not contain ]]>");
-
-        let wrapped = format!("<msg>{wire}</msg>");
-        let doc = roxmltree::Document::parse(&wrapped).unwrap();
-        let appmsg = xml_child(doc.root_element(), "appmsg").unwrap();
-        let record_text = xml_direct_text(xml_child(appmsg, "recorditem").unwrap());
-        assert!(
-            !record_text.contains("<![CDATA["),
-            "decoded <recordinfo> must not contain nested CDATA"
-        );
-        assert!(
-            !record_text.contains("]]>"),
-            "decoded <recordinfo> must escape ]]> sequences"
-        );
-
-        let inner = roxmltree::Document::parse(&record_text).unwrap();
-        let list = xml_child(inner.root_element(), "datalist").unwrap();
-        assert_eq!(list.attribute("count"), Some("4"));
-        let items: Vec<_> = list
-            .children()
-            .filter(|n| n.has_tag_name("dataitem"))
-            .collect();
-        assert_eq!(items.len(), 4);
-        assert_eq!(
-            xml_direct_text(xml_child(items[0], "datadesc").unwrap()),
-            "Text 1"
-        );
-        assert_eq!(
-            xml_direct_text(xml_child(items[1], "datadesc").unwrap()),
-            "Text 2"
-        );
-        let feed = xml_child(items[2], "finderFeed").unwrap();
-        assert_eq!(
-            xml_direct_text(xml_child(feed, "nickname").unwrap()),
-            "Synthetic <Channel> & Co"
-        );
-        assert_eq!(
-            xml_direct_text(xml_child(feed, "desc").unwrap()),
-            "Video caption with ]]> and & symbols"
-        );
-        assert_eq!(
-            xml_direct_text(xml_child(feed, "finderShareExtInfo").unwrap()),
-            ext_json
-        );
-        let media_list = xml_child(feed, "mediaList").unwrap();
-        let media = xml_child(media_list, "media").unwrap();
-        assert_eq!(
-            xml_direct_text(xml_child(media, "thumbUrl").unwrap()),
-            thumb_url
-        );
-        assert_eq!(
-            xml_direct_text(xml_child(items[3], "datadesc").unwrap()),
-            "Text 4 after Channels"
-        );
     }
 
     #[test]

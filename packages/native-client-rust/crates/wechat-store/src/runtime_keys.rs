@@ -168,6 +168,17 @@ const fn event(prefix: &'static str, max_key: usize) -> RuntimeKind {
         "Once-only event receipt.",
     )
 }
+/// A once-only event receipt from earlier releases; no longer written.
+const fn retired_event(prefix: &'static str, max_key: usize) -> RuntimeKind {
+    kind(
+        prefix,
+        Tail::Text,
+        max_key,
+        R30,
+        Growth::PerTraffic,
+        "Once-only event receipt from earlier releases; no longer written.",
+    )
+}
 
 /// Every kind of runtime note. Order doesn't matter: a key belongs to the kind
 /// with the longest matching prefix whose tail fits.
@@ -176,6 +187,9 @@ pub static RUNTIME_KINDS: &[RuntimeKind] = &[
     singleton("account-state", "Sealed account credentials."),
     singleton("account-sync-store-create", "Sealed parameters for creating the sync store; removed once it exists."),
     singleton("auto-connect", "Whether the account connects when the daemon starts."),
+    singleton("contact-labels-receipt", "Sealed reply of the last contact label list fetch."),
+    singleton("contact-profile-backfill:done", "The one-time lookup of friends saved before whole contact records has finished."),
+    singleton("contact-profile-backfill:queue", "Sealed queue of friends the one-time lookup still has to look up; removed when it finishes."),
     singleton("contact-cursor-publication", "Sealed contact cursor journal while it is published."),
     singleton("contact-projected-cursor", "Contact sync cursor already projected into the profile."),
     singleton("contact-projected-received-generation", "Generation of the projected contact cursor."),
@@ -197,6 +211,13 @@ pub static RUNTIME_KINDS: &[RuntimeKind] = &[
     singleton("metadata-contacts-unavailable", "Contacts the catalog could not return (at most 10,000 entries)."),
     singleton("native-profile-origin", "How the account's profile was created."),
     singleton("official-profile-selected", "The attached official profile."),
+    singleton("openim-cursor-publication", "Sealed WeCom reliable-sync (sync_12) cursor journal while it is published."),
+    singleton("openim-lookup-receipt", "Sealed reply of the last WeCom contact or group lookup the sync asked for (CGI 881 or 407)."),
+    singleton("openim-projected-cursor", "WeCom reliable-sync cursor already projected into the profile."),
+    singleton("openim-projected-received-generation", "Generation of the projected WeCom reliable-sync cursor."),
+    singleton("openim-received-cursor", "WeCom reliable-sync cursor (sync_12) received from the server."),
+    singleton("openim-resource-receipt", "Sealed reply of the last WeCom company-label fetch (CGI 453)."),
+    singleton("openim-sync-receipt", "Sealed reply of the last WeCom sync request (CGI 810 or 15031) that WeChat rejected."),
     singleton("profile-bootstrap", "Profile creation in progress."),
     singleton("profile-identity-binding", "Which profile identity this account owns."),
     singleton("profile-recovery-pending", "Profile recovery still has to run."),
@@ -232,6 +253,7 @@ pub static RUNTIME_KINDS: &[RuntimeKind] = &[
     kind("sync-control:", Tail::Text, RECEIPT, R7, Growth::PerTraffic, "Sealed raw bytes of a control command; kept forever when skipped (owner decision 2026-11-19) or referenced by recall-control:, otherwise removed after 7 days."),
     kind("skipped-control:", Tail::Text, RECEIPT, KEEP, Growth::Archive, "Kind of a skipped command, kept as long as its raw bytes under sync-control: (owner decision 2026-11-19)."),
     kind("recall-control:", Tail::Sha256, 15 + 64, KEEP, Growth::Archive, "Evidence of one incoming recall, kept with its raw command."),
+    kind("favorite-skipped:", Tail::Sha256, 17 + 64, KEEP, Growth::Archive, "Sealed raw bytes of a Favorites sync command this build skipped, once per distinct command; kept like skipped message commands (owner decision 2026-11-19)."),
     // Per-contact, per-group and per-thread state.
     kind("contact-notifications-unresolved:", Tail::Text, USER, KEEP, Growth::PerEntity, "A contact's notification setting is still unknown."),
     kind("contact-pinning-unresolved:", Tail::Text, USER, KEEP, Growth::PerEntity, "A contact's pin is still unknown."),
@@ -244,8 +266,13 @@ pub static RUNTIME_KINDS: &[RuntimeKind] = &[
     // Queued work, removed when it finishes.
     kind("big-xml-expand:", Tail::Sha256, 15 + 64, KEEP, Growth::PerJob, "Sealed BigXml expansion job."),
     kind("contact-remark-refresh:", Tail::Sha256, 23 + 64, KEEP, Growth::PerJob, "Queued contact remark lookup."),
+    kind("favorite-note-conflict:", Tail::Suffixed, ID, RuntimeRetention::RemoveExpiredNoteConflict, Growth::PerJob, "Temporary dedup for a repeated conflicting Favorites note edit (at most 64 per account; holds only operational IDs and timestamps, never note text; removed 1 hour after confirmation, immediately if the copy row disappears or WeChat refuses it, and at most 24 hours after creation)."),
+    kind("openim-labels:", Tail::Sha256, 14 + 64, KEEP, Growth::PerJob, "Queued WeCom company-label fetch (CGI 453) for one application."),
+    kind("openim-labels-fetched:", Tail::Sha256, 22 + 64, KEEP, Growth::PerEntity, "When the last WeCom company-label fetch for one application ran, so reads don't repeat it within 30 minutes."),
+    kind("openim-refresh:", Tail::Sha256, 15 + 64, KEEP, Growth::PerJob, "Queued WeCom contact or group lookup (CGI 881 or 407)."),
     kind("incoming-group-pending:", Tail::Sha256, 23 + 64, KEEP, Growth::PerJob, "Sealed group refresh job."),
     kind("metadata-hydrated:", Tail::Text, ID, KEEP, Growth::PerJob, "Catalog hydration in progress for a metadata receipt."),
+    kind("metadata-unreadable:", Tail::Text, ID, KEEP, Growth::PerJob, "Catalog contacts whose record couldn't be read, with passes so far."),
     kind("metadata-pending:", Tail::Text, ID, KEEP, Growth::PerJob, "Metadata receipt still to apply."),
     kind("read-pending:", Tail::Text, THREAD, KEEP, Growth::PerJob, "Read state still to submit for a thread."),
     kind("received-media:", Tail::Text, ID, KEEP, Growth::PerJob, "Automatic download queued for a received attachment."),
@@ -267,9 +294,11 @@ pub static RUNTIME_KINDS: &[RuntimeKind] = &[
     kind("job-event:", Tail::Text, ID, R30, Growth::PerTraffic, "Newest progress event of a media job."),
     kind("send-projected:", Tail::Text, ID, KEEP, Growth::OtherCleanup, "A text send is projected; removed with its send after 90 days."),
     kind("send-projection:", Tail::Text, ID, KEEP, Growth::OtherCleanup, "Profile write receipt for an accepted send; removed with its send after 90 days."),
+    kind("pat-send-reply:", Tail::Text, ID, KEEP, Growth::OtherCleanup, "Sealed reply of an accepted pat send, from which its profile row is written; removed with its send after 90 days."),
     kind("media-projection:", Tail::Text, ID, KEEP, Growth::OtherCleanup, "Profile write receipt for an accepted media send; removed with its job after 90 days."),
     kind("sticker-send:", Tail::Text, ID, KEEP, Growth::OtherCleanup, "Profile write receipt for an accepted sticker send; removed with its job after 90 days."),
     kind("forward-projection:", Tail::Text, ID, KEEP, Growth::OtherCleanup, "Profile write receipt for an accepted message forward; removed with its forward after 90 days."),
+    kind("moment-deleted:", Tail::Text, 15 + 20, R30, Growth::PerTraffic, "WeChat accepted this account's deletion of its own post with this ID; the value keeps when, and the post's creation time. A read of the ID returns the post marked deleted without asking WeChat, which refuses a lookup of a deleted post: the stored post, or its ID, author and creation time once the profile drops it. Lists leave the post out. Removed after 30 days, like other receipts."),
     kind("thread-read-notification:", Tail::Sha256, 25 + 64, RuntimeRetention::Retire(READ_NOTIFICATION, RECEIPT_DAYS), Growth::PerTraffic, "A read notification was submitted; its key is retired so it is never sent twice."),
     kind("retention-day:", Tail::Text, 32, KEEP, Growth::OtherCleanup, "Row-ID marker for one day; retention removes markers after 400 days."),
     // Sign-in.
@@ -285,19 +314,21 @@ pub static RUNTIME_KINDS: &[RuntimeKind] = &[
     kind("call-media-diagnostic:", Tail::Text, CALL, R7, Growth::PerTraffic, "Media diagnostics of a call."),
     kind("call-media-error:", Tail::Text, CALL, R7, Growth::PerTraffic, "Media error of a call."),
     // Once-only event receipts.
-    event("event:auto-media-job:", 22 + ID),
-    event("event:auto-media-unavailable:", MESSAGE),
+    retired_event("event:auto-media-job:", 22 + ID),
+    retired_event("event:auto-media-unavailable:", MESSAGE),
     event("event:blocked:", 14 + RECEIPT),
     event("event:blocked-v2:", 17 + RECEIPT),
     event("event:contact:", 14 + RECEIPT),
     event("event:contact-delete:", 21 + RECEIPT),
+    event("event:contact-labels-unsaved:", 29 + RECEIPT_USER),
     event("event:contact-mutation:", 23 + ID),
     event("event:contact-mutation-event:", 29 + ID),
     event("event:contact-pin:", 18 + RECEIPT_USER),
     event("event:contact-pin-event:", 24 + RECEIPT),
-    event("event:control-no-local-effect:", 30 + RECEIPT),
-    event("event:control-observed:", 23 + RECEIPT),
-    event("event:control-skipped:", 22 + RECEIPT),
+    retired_event("event:contact-record-unreadable:", 32 + RECEIPT_USER),
+    retired_event("event:control-no-local-effect:", 30 + RECEIPT),
+    retired_event("event:control-observed:", 23 + RECEIPT),
+    retired_event("event:control-skipped:", 22 + RECEIPT),
     event("event:friend-attention:", 23 + RECEIPT + 72),
     event("event:friend-message-event:", 27 + RECEIPT),
     event("event:group-detail:", 19 + ID),
@@ -308,19 +339,25 @@ pub static RUNTIME_KINDS: &[RuntimeKind] = &[
     event("event:group-refreshed:", 22 + RECEIPT),
     event("event:message:", MESSAGE),
     event("event:message-expanded:", MESSAGE),
+    // Keyed by a digest of the notice's content, not its profile row ID.
+    kind("event:moment-notice:", Tail::Sha256, 20 + 64, KEEP, Growth::Archive, "Once-only receipt of a Moments notice event, kept for the notice's life, one per notice like its profile row, so a notice the Moments sync names again is never announced twice."),
+    kind("event:moment-notice-removed:", Tail::Sha256, 28 + 64, KEEP, Growth::Archive, "Once-only receipt of a removed Moments notice event, kept like the notice's own receipt."),
     event("event:partial-thread-entry-read:", 32 + RECEIPT),
     event("event:partial-thread-exit-read:", 31 + RECEIPT),
+    event("event:pat-recall:", 17 + RECEIPT),
     event("event:payment-updated:", 22 + RECEIPT + 1 + MESSAGE),
     event("event:push:", 64),
     event("event:read-thread:", 18 + 64),
-    event("event:received:", 15 + RECEIPT),
+    retired_event("event:received:", 15 + RECEIPT),
     event("event:remote-thread-read:", 25 + RECEIPT),
     event("event:thread-pin:", 17 + ID),
+    event("event:upload-completed:", 23 + MESSAGE),
+    event("event:upload-removed:", 21 + MESSAGE),
     event("event:voice-updated:", MESSAGE + 72),
     event("event:worker:", 128),
-    singleton("event:profile-recovery-pending", "Once-only event: profile recovery is pending."),
-    kind("event:profile-wal-conversion:", Tail::Sha256, 29 + 64, KEEP, Growth::Singleton, "Once-only event per distinct profile WAL conversion report; a few per account."),
-    kind("event:profile-wal-conversion-skipped:", Tail::Sha256, 37 + 64, R30, Growth::PerTraffic, "Once-only event per distinct skipped WAL conversion error, hashed to bound the key."),
+    singleton("event:profile-recovery-pending", "Once-only event receipt from earlier releases; no longer written."),
+    kind("event:profile-wal-conversion:", Tail::Sha256, 29 + 64, KEEP, Growth::Singleton, "Once-only event receipt from earlier releases; no longer written."),
+    kind("event:profile-wal-conversion-skipped:", Tail::Sha256, 37 + 64, R30, Growth::PerTraffic, "Once-only event receipt from earlier releases; no longer written."),
 ];
 
 /// Where a key belongs.
@@ -512,7 +549,16 @@ mod tests {
                     assert!(issue.starts_with('#'), "{}", kind.pattern());
                     assert_eq!(kind.retention, RuntimeRetention::Keep, "{}", kind.pattern());
                 }
-                Growth::OtherCleanup | Growth::Archive | Growth::PerJob => {
+                Growth::PerJob => assert!(
+                    matches!(
+                        kind.retention,
+                        RuntimeRetention::Keep | RuntimeRetention::RemoveExpiredNoteConflict
+                    ),
+                    "{} is per-job with unexpected retention {:?}",
+                    kind.pattern(),
+                    kind.retention
+                ),
+                Growth::OtherCleanup | Growth::Archive => {
                     assert_eq!(kind.retention, RuntimeRetention::Keep, "{}", kind.pattern())
                 }
                 Growth::Singleton | Growth::PerEntity => {}
@@ -608,5 +654,123 @@ mod tests {
             crate::retention::aged_runtime("not-a-kind:1"),
             RuntimeRetention::Keep
         );
+    }
+
+    #[test]
+    fn favorite_note_conflict_retention_enforces_expiry_and_24_hour_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::Store::open(&dir.path().join("data")).unwrap();
+        store.create_account("one").unwrap();
+        let t0 = 1_800_000_000i64;
+        let skew = 300i64;
+        let hour = 3_600i64;
+        let day = 86_400i64;
+        let confirmed = format!("favorite-note-conflict:7:{}", "a".repeat(32));
+        let pending = format!("favorite-note-conflict:7:{}", "b".repeat(32));
+        let within_skew = format!("favorite-note-conflict:7:{}", "c".repeat(32));
+        let future_created = format!("favorite-note-conflict:7:{}", "d".repeat(32));
+        let overstated = format!("favorite-note-conflict:7:{}", "e".repeat(32));
+        let inverted = format!("favorite-note-conflict:7:{}", "f".repeat(32));
+        let corrupt = format!("favorite-note-conflict:7:{}", "0".repeat(32));
+        store
+            .put_runtime(
+                "one",
+                &confirmed,
+                format!(r#"{{"createdAt":{t0},"expiresAt":{}}}"#, t0 + hour).as_bytes(),
+            )
+            .unwrap();
+        store
+            .put_runtime(
+                "one",
+                &pending,
+                format!(r#"{{"createdAt":{t0},"expiresAt":{}}}"#, t0 + day).as_bytes(),
+            )
+            .unwrap();
+        store
+            .put_runtime(
+                "one",
+                &within_skew,
+                format!(
+                    r#"{{"createdAt":{},"expiresAt":{}}}"#,
+                    t0 + skew,
+                    t0 + skew + hour
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        store
+            .put_runtime(
+                "one",
+                &future_created,
+                format!(
+                    r#"{{"createdAt":{},"expiresAt":{}}}"#,
+                    t0 + skew + 1,
+                    t0 + skew + 1 + hour
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        store
+            .put_runtime(
+                "one",
+                &overstated,
+                format!(r#"{{"createdAt":{t0},"expiresAt":{}}}"#, t0 + day + 1).as_bytes(),
+            )
+            .unwrap();
+        store
+            .put_runtime(
+                "one",
+                &inverted,
+                format!(r#"{{"createdAt":{},"expiresAt":{}}}"#, t0 + 100, t0 + 50).as_bytes(),
+            )
+            .unwrap();
+        store.put_runtime("one", &corrupt, b"not-json").unwrap();
+
+        let audit = store.control("one", |db| audit_runtime(db)).unwrap();
+        assert_eq!(
+            (
+                audit.unknown_rows,
+                audit.malformed_rows,
+                audit.oversized_rows
+            ),
+            (0, 0, 0)
+        );
+        assert_eq!(
+            audit.families["favorite-note-conflict:<…:…>"].growth,
+            "perJob"
+        );
+        assert_eq!(audit.families["favorite-note-conflict:<…:…>"].rows, 7);
+
+        // At t0: corrupt, >5 min future createdAt, >24h expiresAt, and
+        // expiresAt < createdAt entries are all removed; valid entries stay.
+        store.retention_step("one", t0, 0).unwrap();
+        assert!(store.runtime("one", &corrupt).unwrap().is_none());
+        assert!(store.runtime("one", &future_created).unwrap().is_none());
+        assert!(store.runtime("one", &overstated).unwrap().is_none());
+        assert!(store.runtime("one", &inverted).unwrap().is_none());
+        assert!(store.runtime("one", &confirmed).unwrap().is_some());
+        assert!(store.runtime("one", &pending).unwrap().is_some());
+        assert!(store.runtime("one", &within_skew).unwrap().is_some());
+
+        // 1 second before 1 hour: retention changes nothing and takes no write lock.
+        let before = store.counts();
+        store.retention_step("one", t0 + hour - 1, 0).unwrap();
+        assert_eq!(store.counts().since(&before).write_transaction_count(), 0);
+        assert!(store.runtime("one", &confirmed).unwrap().is_some());
+
+        // At 1 hour: confirmed note is removed; pending & within_skew stay.
+        store.retention_step("one", t0 + hour, 0).unwrap();
+        assert!(store.runtime("one", &confirmed).unwrap().is_none());
+        assert!(store.runtime("one", &pending).unwrap().is_some());
+        assert!(store.runtime("one", &within_skew).unwrap().is_some());
+
+        // At 1 hour + 5 min: within_skew expires.
+        store.retention_step("one", t0 + skew + hour, 0).unwrap();
+        assert!(store.runtime("one", &within_skew).unwrap().is_none());
+        assert!(store.runtime("one", &pending).unwrap().is_some());
+
+        // At 24 hours: pending is removed.
+        store.retention_step("one", t0 + day, 0).unwrap();
+        assert!(store.runtime("one", &pending).unwrap().is_none());
     }
 }

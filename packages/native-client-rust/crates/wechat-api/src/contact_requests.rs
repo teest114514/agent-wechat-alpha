@@ -1,5 +1,5 @@
 use super::*;
-use wechat_core::ContactMutation;
+use wechat_store::Operation;
 pub(super) fn routes() -> Router<App> {
     Router::new()
         .api_route("/v1/accounts/{a}/search/contacts", post(search))
@@ -28,7 +28,12 @@ async fn search(
     Json(input): Json<contracts::NativeContactSearchRequest>,
 ) -> ApiResult<Json<Value>> {
     c.require(Some(&a), "read")?;
-    checked::<contracts::NativeContactSearch>(app.core.search_contacts(&a, &input.query).await?)
+    let found = app
+        .core
+        .contact_account(&a)
+        .search(&input.query, input.group_id.as_deref())
+        .await?;
+    checked::<contracts::NativeContactSearch>(found)
 }
 async fn list(
     State(app): State<App>,
@@ -44,10 +49,7 @@ async fn list(
         limit: q.limit,
         cursor: q.cursor,
     };
-    let value = app
-        .core
-        .read(&a.clone(), move |core| core.contact_requests(&a, &q))
-        .await?;
+    let value = app.core.contact_account(&a).requests(q).await?;
     checked::<contracts::NativeContactRequestPage>(value)
 }
 async fn one(
@@ -56,28 +58,15 @@ async fn one(
     Path((a, id)): Path<(String, String)>,
 ) -> ApiResult<Json<Value>> {
     c.require(Some(&a), "read")?;
-    let value = app
-        .core
-        .read(&a.clone(), move |core| core.contact_request(&a, &id))
-        .await?;
+    let value = app.core.contact_account(&a).request(&id).await?;
     checked::<contracts::NativeContactRequest>(value)
 }
-async fn submit(
-    app: App,
-    c: Claims,
-    a: String,
-    headers: HeaderMap,
-    action: ContactMutation,
-) -> ApiResult<(StatusCode, Json<Value>)> {
-    c.require(Some(&a), "admin")?;
-    let op = app
-        .core
-        .mutate_contact(&a, action, idempotency_key(&headers)?)
-        .await?;
+/// The 202 response for an admitted contact mutation.
+pub(super) fn accepted(operation: Operation) -> ApiResult<(StatusCode, Json<Value>)> {
     Ok((
         StatusCode::ACCEPTED,
         checked::<contracts::NativeOperation>(
-            serde_json::to_value(op).map_err(anyhow::Error::from)?,
+            serde_json::to_value(operation).map_err(anyhow::Error::from)?,
         )?,
     ))
 }
@@ -88,18 +77,15 @@ async fn send(
     headers: HeaderMap,
     Json(input): Json<contracts::NativeContactRequestSend>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    submit(
-        app,
-        c,
-        a,
-        headers,
-        ContactMutation::SendRequest {
-            recipient_ref: input.recipient_ref,
-            message: input.message,
-            privacy: input.privacy.map(privacy_settings),
-        },
+    c.require(Some(&a), "admin")?;
+    let key = idempotency_key(&headers)?;
+    let privacy = input.privacy.map(privacy_settings);
+    let contacts = app.core.contact_account(&a);
+    accepted(
+        contacts
+            .send_request(key, input.recipient_ref, input.message, privacy)
+            .await?,
     )
-    .await
 }
 async fn accept(
     State(app): State<App>,
@@ -108,37 +94,29 @@ async fn accept(
     headers: HeaderMap,
     Json(input): Json<contracts::NativeContactRequestAccept>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    submit(
-        app,
-        c,
-        a,
-        headers,
-        ContactMutation::AcceptRequest {
-            id,
-            expected_version: input.expected_version,
-            privacy: input.privacy.map(privacy_settings),
-        },
+    c.require(Some(&a), "admin")?;
+    let key = idempotency_key(&headers)?;
+    let privacy = input.privacy.map(privacy_settings);
+    let contacts = app.core.contact_account(&a);
+    accepted(
+        contacts
+            .accept_request(key, id, input.expected_version, privacy)
+            .await?,
     )
-    .await
 }
 async fn delete(
     State(app): State<App>,
     Extension(c): Extension<Claims>,
     Path((a, id)): Path<(String, String)>,
-    headers: HeaderMap,
     Json(input): Json<contracts::NativeContactRequestVersion>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    submit(
-        app,
-        c,
-        a,
-        headers,
-        ContactMutation::DeleteRequest {
-            id,
-            expected_version: input.expected_version,
-        },
+    c.require(Some(&a), "admin")?;
+    let contacts = app.core.contact_account(&a);
+    accepted(
+        contacts
+            .delete_request(&attempt_key(), id, input.expected_version)
+            .await?,
     )
-    .await
 }
 fn privacy_settings(
     input: contracts::NativeContactPrivacySettings,
@@ -153,44 +131,43 @@ async fn update_contact(
     State(app): State<App>,
     Extension(c): Extension<Claims>,
     Path((a, id)): Path<(String, String)>,
-    headers: HeaderMap,
     Json(input): Json<contracts::NativeContactUpdate>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     c.require(Some(&a), "admin")?;
-    let operation = app
-        .core
-        .update_contact(
-            &a,
-            &id,
-            wechat_core::ContactUpdate {
-                privacy: input.privacy.map(privacy_settings),
-                remark: input.remark,
-                expected_version: input.expected_version,
-            },
-            idempotency_key(&headers)?,
-        )
-        .await?;
-    Ok((
-        StatusCode::ACCEPTED,
-        checked::<contracts::NativeOperation>(
-            serde_json::to_value(operation).map_err(anyhow::Error::from)?,
-        )?,
-    ))
+    let update = wechat_core::ContactUpdate {
+        privacy: input.privacy.map(privacy_settings),
+        remark: input.remark,
+        label_ids: input.label_ids,
+        starred: input.starred,
+        blocked: input.blocked,
+        expected_version: input.expected_version,
+    };
+    accepted(
+        app.core
+            .contact_account(&a)
+            .update(&attempt_key(), &id, update)
+            .await?,
+    )
 }
 async fn remove(
     State(app): State<App>,
     Extension(c): Extension<Claims>,
     Path((a, id)): Path<(String, String)>,
-    headers: HeaderMap,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    submit(
-        app,
-        c,
-        a,
-        headers,
-        ContactMutation::RemoveContact { username: id },
+    c.require(Some(&a), "admin")?;
+    accepted(
+        app.core
+            .contact_account(&a)
+            .remove(&attempt_key(), id)
+            .await?,
     )
-    .await
+}
+/// Editing or removing a contact, or deleting a request's local history,
+/// leaves the same state when repeated and shows nothing to anyone else, so
+/// these routes take no Idempotency-Key: each request is its own attempt and
+/// any key sent is ignored. The operation store still names each attempt.
+fn attempt_key() -> String {
+    format!("generated:{:032x}", rand::random::<u128>())
 }
 async fn by_key(
     State(app): State<App>,
@@ -201,10 +178,10 @@ async fn by_key(
     c.require(Some(&a), "admin")?;
     let op = app
         .core
-        .store
-        .contact_mutation_by_key(&a, &q.key, None)?
-        .ok_or(ApiError(StatusCode::NOT_FOUND, "not_found"))?
-        .operation;
+        .contact_account(&a)
+        .mutation_by_key(&q.key)
+        .await?
+        .ok_or(ApiError(StatusCode::NOT_FOUND, "not_found"))?;
     checked::<contracts::NativeOperation>(serde_json::to_value(op).map_err(anyhow::Error::from)?)
 }
 
@@ -222,7 +199,7 @@ mod tests {
     use axum::{body::Body, http::Request};
     use tower::ServiceExt;
     #[tokio::test]
-    async fn every_contact_mutation_requires_account_admin_and_a_key() {
+    async fn contact_mutations_require_account_admin_and_a_key_where_needed() {
         let temp = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::open(&temp.path().join("data")).unwrap());
         store.create_account("one").unwrap();
@@ -261,10 +238,15 @@ mod tests {
                 json!({"privacy":{"chatsOnly":true,"hideMyPosts":false,"hideTheirPosts":false},"expectedVersion":"current"}),
             ),
         ] {
+            // Only sending and accepting a request take a key.
+            let key_required = method == "POST";
             for (bearer, key, status) in [
                 (&read, Some("key"), StatusCode::FORBIDDEN),
                 (&token.to_string(), None, StatusCode::BAD_REQUEST),
             ] {
+                if key.is_none() && !key_required {
+                    continue;
+                }
                 let mut request = Request::builder()
                     .method(method)
                     .uri(format!("/v1/accounts/one/{path}"))
@@ -280,6 +262,63 @@ mod tests {
                     .unwrap();
                 assert_eq!(response.status(), status, "{method} {path}");
             }
+        }
+    }
+    /// A change submitted while the daemon shuts down is refused before it is
+    /// admitted, as unavailable, so the caller can send it again.
+    #[tokio::test]
+    async fn every_contact_change_during_shutdown_reports_service_stopping() {
+        use http_body_util::BodyExt;
+        let temp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&temp.path().join("data")).unwrap());
+        store.create_account("one").unwrap();
+        let core = Core::new(store, None).unwrap();
+        core.shutdown();
+        let token = "0123456789abcdef0123456789abcdef";
+        let app = crate::router(core, token);
+        for (method, path, body) in [
+            (
+                "POST",
+                "contact-requests",
+                json!({"recipientRef":"opaque","message":"hello"}),
+            ),
+            (
+                "POST",
+                "contact-requests/fr_peer/accept",
+                json!({"expectedVersion":"current"}),
+            ),
+            (
+                "DELETE",
+                "contact-requests/fr_peer",
+                json!({"expectedVersion":"current"}),
+            ),
+            ("DELETE", "contacts/peer", json!({})),
+            (
+                "PATCH",
+                "contacts/peer",
+                json!({"remark":"Friend","expectedVersion":"current"}),
+            ),
+        ] {
+            let request = Request::builder()
+                .method(method)
+                .uri(format!("/v1/accounts/one/{path}"))
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .header("idempotency-key", "key")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            let status = response.status();
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                (status, body),
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({"error":{"code":"service_stopping"}})
+                ),
+                "{method} {path}"
+            );
         }
     }
     #[tokio::test]

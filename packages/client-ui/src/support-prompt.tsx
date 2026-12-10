@@ -3,19 +3,11 @@ import { ArrowUpRight, Check, CircleAlert, MessageSquare, Star, X } from "lucide
 import type { NativeIdentity } from "@agent-wechat/shared";
 import { desktop } from "./desktop.ts";
 import { t } from "./i18n.ts";
-import {
-  buildIssueUrl,
-  GITHUB_REPO_URL,
-  SupportPromptController,
-  type SupportPromptStep,
-} from "./support-prompt.ts";
+import { buildIssueUrl, GITHUB_REPO_URL, SupportPromptController, type SupportPromptStep } from "./support-prompt.ts";
 import "./support-prompt.css";
 
 export function useSupportIssueUrl(hubVersion?: Pick<NativeIdentity, "version" | "target"> | null): string {
-  return useMemo(
-    () => buildIssueUrl({ desktop, desktopVersion: null, hubVersion }),
-    [hubVersion],
-  );
+  return useMemo(() => buildIssueUrl({ desktop, desktopVersion: null, hubVersion }), [hubVersion]);
 }
 
 /**
@@ -74,8 +66,7 @@ export function SupportPrompt({
   onIssue: () => void;
   onDismiss: () => void;
 }) {
-  const isThanks =
-    step === "thanks-star" || step === "thanks-already" || step === "thanks-issue";
+  const isThanks = step === "thanks-star" || step === "thanks-already" || step === "thanks-issue";
 
   const primaryActionRef = useRef<HTMLAnchorElement | null>(null);
   const closeButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -92,12 +83,7 @@ export function SupportPrompt({
     }
   }, [step, isThanks]);
 
-  const iconClass =
-    step === "star"
-      ? "support-prompt-icon star"
-      : isThanks
-        ? "support-prompt-icon done"
-        : "support-prompt-icon";
+  const iconClass = step === "star" ? "support-prompt-icon star" : isThanks ? "support-prompt-icon done" : "support-prompt-icon";
 
   const icon =
     step === "star" ? (
@@ -147,13 +133,7 @@ export function SupportPrompt({
           <p className="support-prompt-title">{title}</p>
           <p className="support-prompt-description">{description}</p>
         </div>
-        <button
-          ref={closeButtonRef}
-          type="button"
-          className="support-prompt-close"
-          aria-label={t("supportPrompt.dismiss")}
-          onClick={onDismiss}
-        >
+        <button ref={closeButtonRef} type="button" className="support-prompt-close" aria-label={t("supportPrompt.dismiss")} onClick={onDismiss}>
           <X className="icon" aria-hidden="true" strokeWidth={1.8} />
         </button>
       </div>
@@ -228,11 +208,7 @@ export function SupportPrompt({
                 {t("supportPrompt.issueAction")}
                 <ArrowUpRight className="icon" aria-hidden="true" strokeWidth={1.8} />
               </a>
-              <button
-                type="button"
-                className="support-prompt-btn ghost"
-                onClick={onDismiss}
-              >
+              <button type="button" className="support-prompt-btn ghost" onClick={onDismiss}>
                 {t("supportPrompt.dismiss")}
               </button>
             </>
@@ -251,22 +227,12 @@ export function SupportSettingsLinks({ issueUrl }: { issueUrl: string }) {
         <small>{t("supportPrompt.settingsDescription")}</small>
       </span>
       <div className="support-settings-links">
-        <a
-          className="support-prompt-btn secondary"
-          href={GITHUB_REPO_URL}
-          target="_blank"
-          rel="noopener noreferrer"
-        >
+        <a className="support-prompt-btn secondary" href={GITHUB_REPO_URL} target="_blank" rel="noopener noreferrer">
           <Star className="icon" aria-hidden="true" strokeWidth={1.7} />
           {t("supportPrompt.starAction")}
           <ArrowUpRight className="icon" aria-hidden="true" strokeWidth={1.8} />
         </a>
-        <a
-          className="support-prompt-btn secondary"
-          href={issueUrl}
-          target="_blank"
-          rel="noopener noreferrer"
-        >
+        <a className="support-prompt-btn secondary" href={issueUrl} target="_blank" rel="noopener noreferrer">
           {t("supportPrompt.reportIssue")}
           <ArrowUpRight className="icon" aria-hidden="true" strokeWidth={1.8} />
         </a>

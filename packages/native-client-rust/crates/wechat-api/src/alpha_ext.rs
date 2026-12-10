@@ -179,6 +179,7 @@ fn wcdb_message_value(
         location: None,
         // Mirror rows already contain a display body, not the original summary metadata.
         summary: None,
+        chat_history: None,
         body: if recall.is_some() {
             Some("[Message recalled]".to_owned())
         } else {
@@ -230,14 +231,7 @@ pub(super) async fn wcdb_message(app: &App, a: String, id: String) -> ApiResult<
 }
 
 pub(super) async fn avatar(app: &App, a: String, id: String) -> ApiResult<Response> {
-    let core_res = app
-        .core
-        .read(&a.clone(), {
-            let a = a.clone();
-            let id = id.clone();
-            move |core| core.avatar(&a, &id)
-        })
-        .await;
+    let core_res = app.core.contact_account(&a).avatar(&id).await;
     let (media_type, bytes) = match core_res {
         Ok(media) => (media.media_type, media.bytes),
         Err(primary_err) => {
@@ -281,12 +275,14 @@ pub(super) fn event_stream(app: App, c: Claims, a: String, mut after: i64) -> Re
     }));
     let events = async_stream::stream! {
         let _sub = subscription;
+        let _running = app.core.loop_running(wechat_core::LoopKind::EventStream);
         let mut last_epoch = None;
         let mut last_check = tokio::time::Instant::now();
         let mut has_more = false;
         let fallback = Duration::from_secs(15);
         yield Ok::<_,std::convert::Infallible>(Event::default().comment("connected"));
         loop {
+            let pass = app.core.loop_pass(wechat_core::LoopKind::EventStream);
             if app.core.stopping.load(std::sync::atomic::Ordering::SeqCst) || !c.valid(&app.core.store) {
                 break;
             }
@@ -315,6 +311,7 @@ pub(super) fn event_stream(app: App, c: Claims, a: String, mut after: i64) -> Re
                 }
             }
             // Recheck authorization and shutdown sooner than the database fallback.
+            drop(pass);
             let wait = Duration::from_secs(5).min(fallback.saturating_sub(last_check.elapsed()));
             let _ = tokio::time::timeout(wait, notified).await;
         }
@@ -534,7 +531,13 @@ mod event_tests {
         }
         for _ in 0..101 {
             core.store
-                .append_event("one", "test", &Value::Null)
+                .append_event(
+                    "one",
+                    &wechat_store::Diagnostic::new(
+                        wechat_store::EventKind::AccountPush,
+                        Value::Null,
+                    ),
+                )
                 .unwrap();
         }
         tokio::time::timeout(Duration::from_secs(2), async {

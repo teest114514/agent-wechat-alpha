@@ -189,15 +189,53 @@ pub async fn group(r: &Remote, config: &settings::File, command: GroupCommand) -
             .await
         }
         GroupCommand::Rename { id, name, options } => {
+            let path = format!("groups/{}", encode(&id));
             mutation(
                 r,
                 config,
                 reqwest::Method::PATCH,
-                &format!("groups/{}", encode(&id)),
+                &path,
                 json!({"name":name}),
                 options,
             )
             .await
+        }
+        GroupCommand::Remark {
+            id,
+            remark,
+            clear,
+            options,
+        } => {
+            // clap guarantees exactly one of a remark or --clear.
+            let remark = remark.as_deref().unwrap_or("").trim();
+            if !clear && remark.is_empty() {
+                bail!("a remark of only spaces is not allowed; use --clear to clear it");
+            }
+            group_setting(r, &id, json!({ "remark": remark }), options).await
+        }
+        GroupCommand::Announce { id, text, options } => {
+            let path = format!("groups/{}/announcement", encode(&id));
+            let text = text.replace("\r\n", "\n");
+            let body = json!({"text": text.trim_matches([' ', '\n', '\r'])});
+            mutation(r, config, reqwest::Method::PUT, &path, body, options).await
+        }
+        GroupCommand::QrCode { id, output } => {
+            let path = r.path(&format!("groups/{}/qr-code", encode(&id)))?;
+            let response = r.response(reqwest::Method::GET, &path, None, None).await?;
+            let url = response
+                .headers()
+                .get("x-qr-code-url")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            let bytes = super::bounded_bytes(response, 4 * 1024 * 1024).await?;
+            private_output(&output, &bytes)?;
+            Ok(json!({"output":output,"byteLength":bytes.len(),"url":url}))
+        }
+        GroupCommand::SaveToContacts { id, options } => {
+            group_setting(r, &id, json!({"savedToContacts": true}), options).await
+        }
+        GroupCommand::RemoveFromContacts { id, options } => {
+            group_setting(r, &id, json!({"savedToContacts": false}), options).await
         }
         GroupCommand::Leave { id, options } => {
             mutation(
@@ -215,9 +253,8 @@ pub async fn group(r: &Remote, config: &settings::File, command: GroupCommand) -
             display_name,
             options,
         } => {
-            mutation(
+            setting(
                 r,
-                config,
                 reqwest::Method::PUT,
                 &format!("groups/{}/my-name", encode(&id)),
                 json!({"displayName":display_name}),
@@ -226,32 +263,76 @@ pub async fn group(r: &Remote, config: &settings::File, command: GroupCommand) -
             .await
         }
         GroupCommand::ClearAnnouncement { id, options } => {
-            mutation(
-                r,
-                config,
-                reqwest::Method::DELETE,
-                &format!("groups/{}/announcement", encode(&id)),
-                json!({}),
-                options,
-            )
-            .await
+            let path = format!("groups/{}/announcement", encode(&id));
+            setting(r, reqwest::Method::DELETE, &path, json!({}), options).await
         }
     }
 }
 pub async fn pin_thread(
     r: &Remote,
-    config: &settings::File,
     thread_id: &str,
     pinned: bool,
-    options: MutationOptions,
+    options: SettingOptions,
 ) -> Result<Value> {
-    mutation(
+    let path = format!("threads/{}/pin", encode(thread_id));
+    setting(
         r,
-        config,
         reqwest::Method::PUT,
-        &format!("threads/{}/pin", encode(thread_id)),
+        &path,
         json!({"pinned": pinned}),
         options,
+    )
+    .await
+}
+/// Change one group setting (remark or save to Contacts) through `PATCH /groups/{id}`.
+async fn group_setting(
+    r: &Remote,
+    id: &str,
+    body: Value,
+    options: SettingOptions,
+) -> Result<Value> {
+    let path = format!("groups/{}", encode(id));
+    setting(r, reqwest::Method::PATCH, &path, body, options).await
+}
+/// Apply a change that sets a value, such as a pin, mute or remark. Repeating
+/// it leaves the same result, so it sends no idempotency key and keeps no
+/// receipt: after a lost reply, run the command again.
+pub async fn setting(
+    r: &Remote,
+    method: reqwest::Method,
+    path: &str,
+    body: Value,
+    options: SettingOptions,
+) -> Result<Value> {
+    if options.wait > 900 {
+        bail!("wait must be at most 900 seconds");
+    }
+    let op = r.request(method, &r.path(path)?, Some(body), None).await?;
+    let id = op["id"].as_str().unwrap_or_default().to_owned();
+    // Contact edits, and a WeCom chat's pin or mute on the thread routes,
+    // are contact operations.
+    let contact = path.starts_with("contacts/") || path.starts_with("contact-requests/");
+    let allowed = match (contact, path.starts_with("threads/")) {
+        (true, _) => &["contact_mutation"][..],
+        (false, true) => &["group_mutation", "contact_mutation"][..],
+        (false, false) => &["group_mutation"][..],
+    };
+    let check = |op: &Value| {
+        let kind_ok = allowed.iter().any(|kind| op["kind"] == *kind);
+        if op["accountId"].as_str() != Some(r.account()?)
+            || !kind_ok
+            || op["id"] != id
+            || id.is_empty()
+        {
+            bail!("operation identity unverified");
+        }
+        Ok(())
+    };
+    wait_operation_checked(
+        r,
+        op.clone(),
+        if options.detach { 0 } else { options.wait },
+        check,
     )
     .await
 }
@@ -266,18 +347,17 @@ pub async fn mutation(
     if options.wait > 900 {
         bail!("wait must be at most 900 seconds");
     }
-    let kind = if path == "contact-requests"
-        || path.starts_with("contact-requests/")
-        || path.starts_with("contacts/")
-    {
+    let kind = if path.starts_with("contact-requests") {
         "contact_mutation"
     } else {
         "group_mutation"
     };
-    let collection = if kind == "contact_mutation" {
-        "contact-mutations"
+    // How to recover after a lost reply: contact changes can be looked up by
+    // key; a group change is safe to send again with the same key.
+    let recovery = if kind == "contact_mutation" {
+        "inspect contact-mutations/by-idempotency-key before a new action"
     } else {
-        "group-mutations"
+        "run the same command again with that key"
     };
     let hash = format!(
         "{:x}",
@@ -289,13 +369,18 @@ pub async fn mutation(
     let (receipt_path, mut saved) = receipt(config, r, path, kind, &hash, &key, None)?;
     eprintln!("Change receipt: {}", receipt_path.display());
     let op = if let Some(id) = saved["operationId"].as_str() {
-        r.get(&r.path(&format!("operations/{}", encode(id)))?)
+        r.get(&r.path(&format!("account-operations/{}", encode(id)))?)
             .await?
     } else {
         saved["state"] = json!("submitting");
         write_replace(&receipt_path, &saved)?;
         let op=r.request(method,&r.path(path)?,Some(body),Some(&key)).await
-            .with_context(||format!("contact/group result unavailable; retain the same idempotency key from {} and inspect {collection}/by-idempotency-key before a new action",receipt_path.display()))?;
+            .with_context(|| {
+                format!(
+                    "contact/group result unavailable; retain the same idempotency key from {} and {recovery}",
+                    receipt_path.display()
+                )
+            })?;
         if op["accountId"].as_str() != Some(r.account()?)
             || op["kind"] != kind
             || op["id"].as_str().is_none_or(str::is_empty)
@@ -324,99 +409,8 @@ pub async fn mutation(
     out["receiptPath"] = json!(receipt_path);
     Ok(out)
 }
-pub async fn jobs(r: &Remote, command: JobsAction) -> Result<Value> {
-    match command {
-        JobsAction::Resource(action) => resource(r, "jobs", action).await,
-        JobsAction::RepairWriteback {
-            limit,
-            detach,
-            wait,
-        } => {
-            if !(1..=100).contains(&limit) {
-                bail!("media repair limit must be 1..100");
-            }
-            let operation = r
-                .post(&r.path("media-writeback/repair")?, json!({"limit":limit}))
-                .await?;
-            wait_operation(r, operation, if detach { 0 } else { wait }).await
-        }
-    }
-}
-pub async fn resource(r: &Remote, kind: &str, command: ResourceAction) -> Result<Value> {
-    match command {
-        ResourceAction::Get { id } => r.get(&r.path(&format!("{kind}/{}", encode(&id)))?).await,
-        ResourceAction::Cancel { id } => {
-            if kind == "operations" {
-                r.request(
-                    reqwest::Method::DELETE,
-                    &r.path(&format!("operations/{}", encode(&id)))?,
-                    None,
-                    None,
-                )
-                .await
-            } else {
-                r.post(
-                    &r.path(&format!("{kind}/{}/cancel", encode(&id)))?,
-                    json!({}),
-                )
-                .await
-            }
-        }
-        ResourceAction::Retry {
-            id,
-            reuse_completed_upload,
-        } => {
-            if kind != "jobs" {
-                bail!("unsupported_capability: an operation cannot be implicitly restarted");
-            }
-            let body = if reuse_completed_upload {
-                json!({"reuseCompletedUpload":true})
-            } else {
-                json!({})
-            };
-            let action = if reuse_completed_upload {
-                "retry-completed-upload"
-            } else {
-                "retry"
-            };
-            r.post(&r.path(&format!("jobs/{}/{action}", encode(&id)))?, body)
-                .await
-        }
-    }
-}
-pub async fn wait_resource(r: &Remote, mut value: Value, kind: &str, wait: u64) -> Result<Value> {
-    let max_wait = if kind == "jobs" { 3600 } else { 900 };
-    if wait > max_wait {
-        bail!("wait must be at most{max_wait}seconds");
-    }
-    if wait == 0 {
-        return Ok(value);
-    }
-    let deadline = std::time::Instant::now() + Duration::from_secs(wait);
-    while matches!(
-        value["state"].as_str(),
-        Some("queued" | "running" | "preparing" | "uploading" | "submitting")
-    ) {
-        if std::time::Instant::now() >= deadline {
-            value["clientWaitExpired"] = json!(true);
-            return Ok(value);
-        }
-        tokio::select! {_=tokio::signal::ctrl_c()=>{set_exit(130);value["clientInterrupted"]=json!(true);return Ok(value);},_=tokio::time::sleep(Duration::from_millis(250))=>{}}
-        let id = value["id"].as_str().context("resource identity missing")?;
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        let request_path = r.path(&format!("{kind}/{}", encode(id)))?;
-        let next = tokio::select! {_=tokio::signal::ctrl_c()=>{set_exit(130);value["clientInterrupted"]=json!(true);return Ok(value);},next=tokio::time::timeout(remaining,r.get(&request_path))=>next};
-        match next {
-            Ok(result) => value = result?,
-            Err(_) => {
-                value["clientWaitExpired"] = json!(true);
-                return Ok(value);
-            }
-        }
-    }
-    Ok(value)
-}
-pub(super) fn write_replace(path: &Path, value: &Value) -> Result<()> {
+pub use crate::wait::wait_resource;
+pub(crate) fn write_replace(path: &Path, value: &Value) -> Result<()> {
     let parent = path.parent().context("invalid receipt path")?;
     let mut output = wechat_platform::private_tempfile_in(parent, ".wx-receipt-")?;
     output.write_all(&serde_json::to_vec(value)?)?;
@@ -425,7 +419,7 @@ pub(super) fn write_replace(path: &Path, value: &Value) -> Result<()> {
     wechat_platform::sync_dir(parent)?;
     Ok(())
 }
-fn receipt(
+pub(crate) fn receipt(
     config: &settings::File,
     r: &Remote,
     target: &str,
@@ -539,7 +533,7 @@ pub async fn recall(
     )?;
     eprintln!("Recall receipt: {}", path.display());
     let op = if let Some(id) = saved["operationId"].as_str() {
-        r.get(&r.path(&format!("operations/{}", encode(id)))?)
+        r.get(&r.path(&format!("account-operations/{}", encode(id)))?)
             .await?
     } else {
         saved["state"] = json!("submitting");
@@ -617,7 +611,7 @@ pub(crate) async fn forward(
     )?;
     eprintln!("Forward receipt: {}", path.display());
     let op = if let Some(id) = saved["operationId"].as_str() {
-        r.get(&r.path(&format!("operations/{}", encode(id)))?)
+        r.get(&r.path(&format!("account-operations/{}", encode(id)))?)
             .await?
     } else {
         saved["state"] = json!("submitting");
@@ -951,7 +945,7 @@ pub async fn send_with_replay_status(
                     path.display()
                 )
             })?,
-            "sends",
+            crate::wait::Polled::Send,
         )
     } else {
         let source_id = if let Some(id) = receipt["sourceId"].as_str() {
@@ -991,7 +985,7 @@ pub async fn send_with_replay_status(
                     path.display()
                 )
             })?,
-            "jobs",
+            crate::wait::Polled::MediaJob,
         )
     };
     receipt["resourceId"] = result["id"].clone();
@@ -1012,136 +1006,15 @@ fn send_kind_source_limit(kind: &str) -> Result<usize> {
     };
     Ok(kind.max_source_bytes())
 }
-#[allow(clippy::too_many_arguments)] // One command's identity, quality, output and wait policy.
-pub async fn media(
-    r: &Remote,
-    thread: &str,
-    message: &str,
-    quality: &str,
-    output: Option<PathBuf>,
-    cached_only: bool,
-    detach: bool,
-    wait: u64,
-) -> Result<Value> {
-    let record = r
-        .get(&r.path(&format!("messages/{}", encode(message)))?)
-        .await?;
-    if record["threadId"] != thread {
-        bail!("message does not belong to selected thread");
-    }
-    let quality = if quality == "full" {
-        "original"
-    } else {
-        quality
-    };
-    let list = r
-        .get(&r.path(&format!("messages/{}/media", encode(message)))?)
-        .await?;
-    let items = list["items"].as_array().context("invalid media catalog")?;
-    let mut candidates = items
-        .iter()
-        .filter(|a| {
-            a["state"] == "available" && (quality == "best" || a["actualVariant"] == quality)
-        })
-        .collect::<Vec<_>>();
-    candidates.sort_by_key(|a| match a["actualVariant"].as_str() {
-        Some("original") => 0,
-        Some("standard" | "normal") => 1,
-        Some("thumbnail") => 2,
-        _ => 3,
-    });
-    let found = candidates.first().copied().cloned();
-    let asset = if let Some(asset) = found {
-        asset
-    } else if cached_only {
-        return Ok(json!({"state":"not_cached","quality":quality,"messageId":message}));
-    } else {
-        let job = r
-            .post(
-                &r.path(&format!("messages/{}/media-transfers", encode(message)))?,
-                json!({"messageId":message,"quality":quality}),
-            )
-            .await?;
-        let job = wait_resource(r, job, "jobs", if detach { 0 } else { wait }).await?;
-        if !matches!(
-            job["state"].as_str(),
-            Some("succeeded" | "available" | "completed")
-        ) {
-            return Ok(job);
-        }
-        let id = job["assetId"]
-            .as_str()
-            .context("completed transfer asset missing")?;
-        r.get(&r.path(&format!("media/{}", encode(id)))?).await?
-    };
-    if let Some(path) = output {
-        if asset["state"] != "available" {
-            return Ok(asset);
-        }
-        let id = asset["id"].as_str().context("media identity missing")?;
-        let response = r
-            .response_with_timeout(
-                reqwest::Method::GET,
-                &r.path(&format!("media/{}/content", encode(id)))?,
-                None,
-                None,
-                Duration::from_secs(3600),
-            )
-            .await?;
-        super::private_media_output(
-            &path,
-            response,
-            media_output_limit(asset["kind"].as_str()),
-            asset["byteLength"].as_u64(),
-            asset["sha256"].as_str(),
-        )
-        .await?;
-        let mut asset = asset;
-        asset["output"] = json!(path);
-        return Ok(asset);
-    }
-    Ok(asset)
-}
-
-/// Saved files and videos use the daemon's 512 MiB download ceiling; the
-/// output writer streams to disk and still checks size and SHA-256.
-fn media_output_limit(kind: Option<&str>) -> usize {
-    match kind {
-        Some("file" | "video") => wechat_core::MAX_SOURCE_BYTES,
-        _ => 128 * 1024 * 1024,
-    }
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn media_output_limits_follow_download_ceilings_not_send_limits() {
-        assert_eq!(
-            media_output_limit(Some("file")),
-            wechat_core::MAX_SOURCE_BYTES
-        );
-        // Matches wechat-protocol's incoming MAX_VIDEO_DOWNLOAD_BYTES.
-        assert_eq!(media_output_limit(Some("video")), 536_870_912);
-        for kind in [Some("image"), Some("voice"), Some("sticker"), None] {
-            assert_eq!(media_output_limit(kind), 128 * 1024 * 1024);
-        }
-    }
-
-    #[test]
-    fn chat_pin_commands_keep_mutation_options_and_require_a_target() {
-        for command in ["pin", "unpin"] {
-            let cli = Cli::try_parse_from([
-                "wx",
-                "chats",
-                command,
-                "peer/exact",
-                "--idempotency-key",
-                "same-key",
-                "--detach",
-            ])
-            .unwrap();
+    fn chat_pin_takes_no_idempotency_key() {
+        for name in ["pin", "unpin"] {
+            let cli = Cli::try_parse_from(["wx", "chats", name, "peer/exact", "--detach"]).unwrap();
             let Command::Chats { command } = cli.command else {
                 panic!("chat command expected");
             };
@@ -1150,8 +1023,11 @@ mod tests {
                 panic!("pin command expected");
             };
             assert_eq!(id, "peer/exact");
-            assert_eq!(options.idempotency_key.as_deref(), Some("same-key"));
             assert!(options.detach);
+            assert!(
+                Cli::try_parse_from(["wx", "chats", name, "peer", "--idempotency-key", "k"])
+                    .is_err()
+            );
             assert!(Cli::try_parse_from(["wx", "chats", "pin"]).is_err());
             assert!(Cli::try_parse_from([
                 "wx", "chats", "unpin", "peer", "--detach", "--wait", "1"
@@ -1161,42 +1037,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn chat_pin_uses_saved_mutation_receipts_and_does_not_resubmit_a_replay() {
+    async fn chat_pin_sends_each_request_without_a_key() {
         use axum::{extract::Path, http::HeaderMap, routing::put, Json, Router};
         use std::sync::Mutex;
-        let directory = tempfile::tempdir().unwrap();
         let calls = Arc::new(Mutex::new(Vec::new()));
         let seen = calls.clone();
-        let receipt_directory = directory.path().join("receipts");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             axum::serve(
                 listener,
-                Router::new()
-                    .route(
-                        "/v1/accounts/synthetic/threads/{thread}/pin",
-                        put(move |Path(thread): Path<String>, headers: HeaderMap, Json(body): Json<Value>| {
-                            let seen = seen.clone();
-                            let receipt_directory = receipt_directory.clone();
-                            async move {
-                                let key = headers["idempotency-key"].to_str().unwrap();
-                                let receipts: Vec<Value> = std::fs::read_dir(receipt_directory)
-                                    .unwrap()
-                                    .map(|entry| serde_json::from_slice(&std::fs::read(entry.unwrap().path()).unwrap()).unwrap())
-                                    .collect();
-                                assert!(receipts.iter().any(|receipt| receipt["idempotencyKey"] == key && receipt["state"] == "submitting"));
-                                seen.lock().unwrap().push((thread.clone(), key.to_owned(), body));
-                                Json(json!({"id":key,"accountId":"synthetic","kind":"group_mutation","state":"queued","result":{"action":"pin","targetId":thread}}))
-                            }
-                        }),
-                    )
-                    .route(
-                        "/v1/accounts/synthetic/operations/{id}",
-                        axum::routing::get(|Path(id): Path<String>| async move {
-                            Json(json!({"id":id,"accountId":"synthetic","kind":"group_mutation","state":"succeeded"}))
-                        }),
-                    ),
+                Router::new().route(
+                    "/v1/accounts/synthetic/threads/{thread}/pin",
+                    put(move |Path(thread): Path<String>, headers: HeaderMap, Json(body): Json<Value>| {
+                        let seen = seen.clone();
+                        async move {
+                            assert!(!headers.contains_key("idempotency-key"));
+                            let mut calls = seen.lock().unwrap();
+                            calls.push((thread.clone(), body));
+                            let id = format!("op-{}", calls.len());
+                            Json(json!({"id":id,"accountId":"synthetic","kind":"group_mutation","state":"queued","result":{"action":"pin","targetId":thread}}))
+                        }
+                    }),
+                ),
             )
             .await
             .unwrap();
@@ -1207,155 +1070,33 @@ mod tests {
             "synthetic-token",
             Some("synthetic".into()),
         );
-        let config = settings::File {
-            path: directory.path().join("client.toml"),
-            settings: Default::default(),
-        };
-        let options = |key: &str| MutationOptions {
-            idempotency_key: Some(key.into()),
+        let options = || SettingOptions {
             detach: true,
             wait: 0,
         };
-        let first = pin_thread(&remote, &config, "peer/exact", true, options("pin-key"))
+        // Repeating a pin is harmless: each run is its own request.
+        let first = pin_thread(&remote, "peer/exact", true, options())
             .await
             .unwrap();
-        assert_eq!(first["state"], "queued");
-        let replay = pin_thread(&remote, &config, "peer/exact", true, options("pin-key"))
+        let again = pin_thread(&remote, "peer/exact", true, options())
             .await
             .unwrap();
-        assert_eq!(replay["state"], "succeeded");
-        assert!(
-            pin_thread(&remote, &config, "peer/exact", false, options("pin-key"))
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("idempotency_conflict")
+        assert_eq!(
+            (first["id"].as_str(), again["id"].as_str()),
+            (Some("op-1"), Some("op-2"))
         );
-        pin_thread(
-            &remote,
-            &config,
-            "room@chatroom",
-            false,
-            options("unpin-key"),
-        )
-        .await
-        .unwrap();
+        pin_thread(&remote, "room@chatroom", false, options())
+            .await
+            .unwrap();
         assert_eq!(
             *calls.lock().unwrap(),
             vec![
-                (
-                    "peer/exact".into(),
-                    "pin-key".into(),
-                    json!({"pinned":true})
-                ),
-                (
-                    "room@chatroom".into(),
-                    "unpin-key".into(),
-                    json!({"pinned":false})
-                ),
+                ("peer/exact".to_owned(), json!({"pinned":true})),
+                ("peer/exact".to_owned(), json!({"pinned":true})),
+                ("room@chatroom".to_owned(), json!({"pinned":false})),
             ]
         );
         server.abort();
-    }
-
-    #[test]
-    fn mention_flags_require_text_and_keep_all_separate() {
-        let base = ["wx", "messages", "send", "room@chatroom"];
-        for valid in [
-            vec!["--text", "Hello", "--mention", "a", "--mention", "b"],
-            vec!["--text", "Hello", "--mention-all"],
-            vec![
-                "--text",
-                "Hello",
-                "--mention",
-                "a",
-                "--quote-message-id",
-                "m",
-                "--quote-server-id",
-                "1",
-            ],
-            vec![
-                "--text",
-                "Hello",
-                "--mention-all",
-                "--quote-message-id",
-                "m",
-                "--quote-server-id",
-                "1",
-            ],
-        ] {
-            assert!(Cli::try_parse_from(base.into_iter().chain(valid)).is_ok());
-        }
-        for invalid in [
-            vec!["--mention", "a"],
-            vec!["--image", "image.png", "--mention", "a"],
-            vec!["--text", "Hello", "--mention", "a", "--mention-all"],
-            vec![
-                "--text",
-                "Hello",
-                "--mention",
-                "a",
-                "--quote-message-id",
-                "m",
-            ],
-        ] {
-            assert!(Cli::try_parse_from(base.into_iter().chain(invalid)).is_err());
-        }
-    }
-    #[test]
-    fn contact_card_flags_are_mutually_exclusive_with_other_payloads() {
-        assert!(
-            Cli::try_parse_from(["wx", "messages", "send", "peer", "--contact-card", "self",])
-                .is_ok()
-        );
-        for flags in [
-            vec!["--contact-card", "self", "--text", "hi"],
-            vec!["--contact-card", "self", "--mention-all"],
-        ] {
-            assert!(Cli::try_parse_from(
-                ["wx", "messages", "send", "peer"].into_iter().chain(flags)
-            )
-            .is_err());
-        }
-    }
-
-    #[test]
-    fn quote_flags_require_both_ids_and_a_text_payload() {
-        let base = ["wx", "messages", "send", "peer", "--text", "Reply"];
-        let valid = [
-            "--quote-message-id",
-            "opaque/source",
-            "--quote-server-id",
-            "18446744073709551615",
-        ];
-        assert!(Cli::try_parse_from(base.into_iter().chain(valid)).is_ok());
-        for flags in [
-            vec!["--text", "Reply", "--quote-message-id", "source"],
-            vec!["--text", "Reply", "--quote-server-id", "42"],
-            vec![
-                "--image",
-                "synthetic.png",
-                "--quote-message-id",
-                "source",
-                "--quote-server-id",
-                "42",
-            ],
-            vec![
-                "--share",
-                "https://example.invalid",
-                "--title",
-                "Title",
-                "--quote-message-id",
-                "source",
-                "--quote-server-id",
-                "42",
-            ],
-        ] {
-            assert!(Cli::try_parse_from(
-                ["wx", "messages", "send", "peer"].into_iter().chain(flags)
-            )
-            .is_err());
-        }
     }
 
     #[tokio::test]

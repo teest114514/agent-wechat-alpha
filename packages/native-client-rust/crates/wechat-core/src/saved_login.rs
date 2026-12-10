@@ -2,6 +2,7 @@
 //! Publication uses an encrypted, replayable journal under the caller's account
 //! gate; the official client must remain stopped until the generation completes.
 use super::*;
+use wechat_error::codes;
 #[derive(Serialize, Deserialize)]
 struct SavedLoginJournal {
     username: String,
@@ -76,7 +77,7 @@ pub(super) fn read_saved_file(
 }
 fn require_saved_login_store(binding: &IdentityBinding) -> Result<()> {
     if binding.relative != "xwechat_files/all_users/config/global_config" {
-        bail!("saved_login_store_unsupported");
+        bail!(codes::SAVED_LOGIN_STORE_UNSUPPORTED);
     }
     Ok(())
 }
@@ -84,11 +85,13 @@ fn pending_publication(result: Result<Value>) -> Result<Value> {
     match result {
         Err(error)
             if matches!(
-                error.to_string().as_str(),
-                "authorization_generation_changed"
-                    | "saved_login_generation_changed"
-                    | "saved_login_acceptance_unproven"
-                    | "auth_required"
+                wechat_error::ErrorCode::of(&error),
+                Some(
+                    codes::AUTHORIZATION_GENERATION_CHANGED
+                        | codes::SAVED_LOGIN_GENERATION_CHANGED
+                        | codes::SAVED_LOGIN_ACCEPTANCE_UNPROVEN
+                        | codes::AUTH_REQUIRED
+                )
             ) =>
         {
             Ok(json!({"state":"pending","reason":"authorization_generation_changed"}))
@@ -109,7 +112,7 @@ fn pending_publication(result: Result<Value>) -> Result<Value> {
         {
             Ok(json!({"state":"pending","reason":"saved_login_profile_changed"}))
         }
-        Err(error) if error.to_string() == "saved_login_store_unsupported" => {
+        Err(error) if codes::SAVED_LOGIN_STORE_UNSUPPORTED.is(&error) => {
             Ok(json!({"state":"pending","reason":"saved_login_store_unsupported"}))
         }
         result => result,
@@ -125,12 +128,12 @@ impl Core {
         if self.store.runtime(account, "logged-out")?.is_some()
             || self.store.runtime(account, "logout-epoch")?.as_deref() != epoch
         {
-            bail!("authorization_generation_changed");
+            bail!(codes::AUTHORIZATION_GENERATION_CHANGED);
         }
         let cipher = self
             .store
             .runtime(account, "account-state")?
-            .context("auth_required")?;
+            .context(codes::AUTH_REQUIRED)?;
         let accepted = format!("{:x}", Sha256::digest(&cipher));
         if self
             .store
@@ -138,13 +141,13 @@ impl Core {
             .as_deref()
             != Some(accepted.as_bytes())
         {
-            bail!("saved_login_acceptance_unproven");
+            bail!(codes::SAVED_LOGIN_ACCEPTANCE_UNPROVEN);
         }
         let state: AccountState =
             serde_json::from_slice(&self.vault.open_record(account, "account-state", &cipher)?)?;
         state.validate()?;
         if credential_generation(&state, epoch)? != generation {
-            bail!("saved_login_generation_changed");
+            bail!(codes::SAVED_LOGIN_GENERATION_CHANGED);
         }
         self.check_state_profile(account, &state)?;
         // Password validation can be slow on a newly opened profile. Recheck
@@ -154,7 +157,7 @@ impl Core {
             .store
             .saved_login_authorization_current(account, &cipher, epoch)?
         {
-            bail!("authorization_generation_changed");
+            bail!(codes::AUTHORIZATION_GENERATION_CHANGED);
         }
         Ok(cipher)
     }
@@ -195,12 +198,12 @@ impl Core {
         sealed: &[u8],
     ) -> Result<Value> {
         let Some(binding) = self.identity_binding(account)? else {
-            bail!("profile_identity_unavailable");
+            bail!(codes::PROFILE_IDENTITY_UNAVAILABLE);
         };
         require_saved_login_store(&binding)?;
         let identity = self.read_bound_identity(account, &binding)?;
         if identity.username != journal.username || identity.uin != journal.uin {
-            bail!("account_identity_mismatch");
+            bail!(codes::ACCOUNT_IDENTITY_MISMATCH);
         }
         self.saved_login_guard(account, &journal.generation, journal.epoch.as_deref())?;
         let home = self.store.account(account)?.profile_path;
@@ -263,7 +266,7 @@ impl Core {
             journal
                 .routing
                 .as_ref()
-                .context("saved_login_routing_plan_missing")?,
+                .context(codes::SAVED_LOGIN_ROUTING_PLAN_MISSING)?,
             &options,
             || {
                 self.saved_login_guard(account, &journal.generation, journal.epoch.as_deref())
@@ -275,15 +278,17 @@ impl Core {
         let state: AccountState =
             serde_json::from_slice(&self.vault.open_record(account, "account-state", &cipher)?)?;
         if !self.saved_login_matches(account, &state, &binding.format_key)? {
-            bail!("saved_login_readback_mismatch");
+            bail!(codes::SAVED_LOGIN_READBACK_MISMATCH);
         }
-        self.store.finish_saved_login_publication(
+        if self.store.finish_saved_login_publication(
             account,
             Some(sealed),
             &cipher,
             journal.epoch.as_deref(),
             &journal.generation,
-        )?;
+        )? {
+            self.count_sync(crate::SyncWork::CredentialsProjected);
+        }
         Ok(
             json!({"state":"complete","databaseUpdated":key_info.database_changed,"legacyUpdated":key_info.legacy_changed}),
         )
@@ -311,7 +316,7 @@ impl Core {
             || identity.uin != accepted.uin
             || identity.request_device_id()? != accepted.device.device_id
         {
-            bail!("account_identity_mismatch");
+            bail!(codes::ACCOUNT_IDENTITY_MISMATCH);
         }
         let old = self.store.runtime(account, "saved-login-publication")?;
         if let Some(sealed) = old.as_ref() {
@@ -341,16 +346,18 @@ impl Core {
                     "saved-login-projection-needed",
                     b"profile_generation_changed",
                 )?;
-                bail!("saved_login_profile_changed");
+                bail!(codes::SAVED_LOGIN_PROFILE_CHANGED);
             }
             if self.saved_login_matches(account, accepted, &binding.format_key)? {
-                self.store.finish_saved_login_publication(
+                if self.store.finish_saved_login_publication(
                     account,
                     None,
                     &cipher,
                     epoch.as_deref(),
                     &generation,
-                )?;
+                )? {
+                    self.count_sync(crate::SyncWork::CredentialsProjected);
+                }
                 return Ok(json!({"state":"complete","unchanged":true}));
             }
         }
@@ -413,12 +420,12 @@ impl Core {
             return Ok(json!({"state":"unchanged"}));
         }
         if self.store.runtime(account, "logged-out")?.is_some() {
-            bail!("authorization_generation_changed");
+            bail!(codes::AUTHORIZATION_GENERATION_CHANGED);
         }
         let cipher = self
             .store
             .runtime(account, "account-state")?
-            .context("auth_required")?;
+            .context(codes::AUTH_REQUIRED)?;
         let hash = format!("{:x}", Sha256::digest(&cipher));
         if self
             .store
@@ -426,7 +433,7 @@ impl Core {
             .as_deref()
             != Some(hash.as_bytes())
         {
-            bail!("saved_login_acceptance_unproven");
+            bail!(codes::SAVED_LOGIN_ACCEPTANCE_UNPROVEN);
         }
         let state: AccountState =
             serde_json::from_slice(&self.vault.open_record(account, "account-state", &cipher)?)?;
@@ -444,7 +451,7 @@ impl Core {
                 return self.publish_saved_login_journal(account, &journal, &sealed);
             }
             if !needed {
-                bail!("saved_login_generation_changed");
+                bail!(codes::SAVED_LOGIN_GENERATION_CHANGED);
             }
             // Only the durable exact accepted-state proof above can authorize
             // replacing a stale intent; a generic restored state cannot do so.
@@ -529,13 +536,11 @@ mod tests {
             std::fs::read(home.join(".xwechat/net/host/hostredirect.ini")).unwrap(),
         ]
     }
-    fn events(core: &Core) -> usize {
-        core.store
-            .events("one", 0, 100)
-            .unwrap()
-            .iter()
-            .filter(|e| e.kind == "credentials.projected")
-            .count()
+    fn projected_count(core: &Core) -> u64 {
+        core.sync_counts()
+            .get(&crate::SyncWork::CredentialsProjected)
+            .copied()
+            .unwrap_or(0)
     }
     fn journal(core: &Core, state: &AccountState) -> (SavedLoginJournal, Vec<u8>) {
         let home = core.store.account("one").unwrap().profile_path;
@@ -641,7 +646,7 @@ mod tests {
             &core.write_options("one", "synthetic-policy").unwrap(),
         )
         .unwrap();
-        let initial_events = events(&core);
+        let initial_projected = projected_count(&core);
         // Durable accepted tag recovers a crash before any journal was staged.
         accepted.auto_auth_key = token(3);
         accepted.cookie.clear();
@@ -655,7 +660,7 @@ mod tests {
             core.recover_saved_login("one").unwrap()["state"],
             "complete"
         );
-        assert_eq!(events(&core), initial_events + 1);
+        assert_eq!(projected_count(&core), initial_projected + 1);
         let saved = wechat_profile::read_profile_saved_login(&home, &[9; 16], true).unwrap();
         assert_eq!(saved.auto_login_flag, 0);
         assert_eq!(saved.logout_locked, Some(false));
@@ -734,7 +739,7 @@ mod tests {
             assert_eq!(saved.cookie.as_slice(), accepted.cookie);
             assert_eq!(saved.key_info.as_slice(), accepted.key_info);
             assert_eq!(saved.auto_login_flag, 0);
-            assert_eq!(events(&core), initial_events + phase as usize + 2);
+            assert_eq!(projected_count(&core), 1);
             assert!(store
                 .runtime("one", "saved-login-publication")
                 .unwrap()
@@ -743,9 +748,10 @@ mod tests {
                 core.recover_saved_login("one").unwrap()["state"],
                 "unchanged"
             );
+            assert_eq!(projected_count(&core), 1);
         }
         let before = snapshot(&core);
-        let count = events(&core);
+        let count = projected_count(&core);
         // A differently sealed unvalidated import must not inherit old proof.
         let imported = core
             .vault
@@ -761,13 +767,14 @@ mod tests {
             .unwrap();
         assert_eq!(core.recover_saved_login("one").unwrap()["state"], "pending");
         assert_eq!(before, snapshot(&core));
-        assert_eq!(events(&core), count);
+        assert_eq!(projected_count(&core), count);
         store.save_accepted_authorization("one", &imported).unwrap();
         assert_eq!(
             core.recover_saved_login("one").unwrap()["state"],
             "complete"
         );
-        assert_eq!(events(&core), count);
+        assert_eq!(projected_count(&core), count);
+        assert!(store.events("one", 0, 200).unwrap().is_empty());
         assert_eq!(before, snapshot(&core));
         // A crash after newer accepted-state commit but before replacing an old
         // journal must recover the new proof, without publishing the old token.

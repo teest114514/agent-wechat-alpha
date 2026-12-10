@@ -1,16 +1,9 @@
-import {
-  NATIVE_MAX_SOURCE_BYTES,
-  type MediaAsset,
-  type NativeWeChatClient,
-} from "@agent-wechat/shared";
+import { NATIVE_MAX_SOURCE_BYTES, type MediaAsset, type NativeWeChatClient } from "@agent-wechat/shared";
 import type { BrowserCache } from "./browser-cache.ts";
 import { cachedVariant } from "./media-variants.ts";
 
 type Preview = { url: string; contentType: string; byteLength: number; streaming?: true };
-export type OpenMediaPreview = (
-  asset: MediaAsset,
-  signal: AbortSignal,
-) => Promise<{ url: string; release: () => void } | undefined>;
+export type OpenMediaPreview = (asset: MediaAsset, signal: AbortSignal) => Promise<{ url: string; release: () => void } | undefined>;
 type Entry = {
   account: string;
   message: string | null;
@@ -49,13 +42,7 @@ export class MediaPreviewCache {
   private maxEntries: number;
   private persistent?: BrowserCache;
   private openStream?: OpenMediaPreview;
-  constructor(
-    client: NativeWeChatClient,
-    maxBytes = 64 * 1024 * 1024,
-    maxEntries = 128,
-    persistent?: BrowserCache,
-    openStream?: OpenMediaPreview,
-  ) {
+  constructor(client: NativeWeChatClient, maxBytes = 64 * 1024 * 1024, maxEntries = 128, persistent?: BrowserCache, openStream?: OpenMediaPreview) {
     this.client = client;
     this.maxBytes = maxBytes;
     this.maxEntries = maxEntries;
@@ -68,17 +55,17 @@ export class MediaPreviewCache {
   }
 
   peek(asset: MediaAsset, buffered = false): Preview | undefined {
-    return cachedVariant(asset)
-      ? this.entries.get(this.key(asset, buffered))?.value
-      : undefined;
+    return cachedVariant(asset) ? this.entries.get(this.key(asset, buffered))?.value : undefined;
   }
 
-  acquire(asset: MediaAsset, buffered = false): {
+  acquire(
+    asset: MediaAsset,
+    buffered = false,
+  ): {
     ready: Promise<Preview>;
     release: () => void;
   } {
-    if (this.closed || !cachedVariant(asset))
-      throw new Error("Media preview is not available");
+    if (this.closed || !cachedVariant(asset)) throw new Error("Media preview is not available");
     const key = this.key(asset, buffered);
     const persistentKey = mediaPreviewIdentity(asset);
     let entry = this.entries.get(key);
@@ -91,9 +78,7 @@ export class MediaPreviewCache {
         controller,
         ready: Promise.resolve()
           .then(async () => {
-            const stream = !buffered && this.openStream
-              ? await this.openStream(asset, controller.signal).catch(() => undefined)
-              : undefined;
+            const stream = !buffered && this.openStream ? await this.openStream(asset, controller.signal).catch(() => undefined) : undefined;
             if (this.closed || this.entries.get(key) !== loading || (stream && !loading.users)) {
               stream?.release();
               throw new DOMException("Preview was discarded", "AbortError");
@@ -102,44 +87,25 @@ export class MediaPreviewCache {
               loading.releaseSource = stream.release;
               return stream;
             }
-            const verified = !!(asset.preview
-              ? asset.preview.sha256
-              : asset.sha256);
-            const saved =
-              verified && this.persistent
-                ? await this.persistent.blob("media", asset.accountId, persistentKey)
-                : undefined;
-            if (this.closed || this.entries.get(key) !== loading)
-              throw new DOMException("Preview was discarded", "AbortError");
+            const verified = !!(asset.preview ? asset.preview.sha256 : asset.sha256);
+            const saved = verified && this.persistent ? await this.persistent.blob("media", asset.accountId, persistentKey) : undefined;
+            if (this.closed || this.entries.get(key) !== loading) throw new DOMException("Preview was discarded", "AbortError");
             if (saved) return saved.blob;
-            const content = await this.client.mediaContent(
-              asset.accountId,
-              asset.id,
-              {
-                representation: asset.preview ? "preview" : "original",
-                maxBytes: NATIVE_MAX_SOURCE_BYTES,
-                signal: controller.signal,
-              },
-            );
-            if (this.closed || this.entries.get(key) !== loading)
-              throw new DOMException("Preview was discarded", "AbortError");
+            const content = await this.client.mediaContent(asset.accountId, asset.id, {
+              representation: asset.preview ? "preview" : "original",
+              maxBytes: NATIVE_MAX_SOURCE_BYTES,
+              signal: controller.signal,
+            });
+            if (this.closed || this.entries.get(key) !== loading) throw new DOMException("Preview was discarded", "AbortError");
             const blob = new Blob([new Uint8Array(content.bytes).buffer], {
               type: content.contentType,
             });
             // Signed/temporary content URLs are deliberately not persisted.
-            if (verified)
-              this.persistent?.saveBlob(
-                "media",
-                asset.accountId,
-                persistentKey,
-                { blob, checkedAt: Date.now() },
-                asset.messageId ?? undefined,
-              );
+            if (verified) this.persistent?.saveBlob("media", asset.accountId, persistentKey, { blob, checkedAt: Date.now() }, asset.messageId ?? undefined);
             return blob;
           })
           .then((source) => {
-            if (this.closed || this.entries.get(key) !== loading)
-              throw new DOMException("Preview was discarded", "AbortError");
+            if (this.closed || this.entries.get(key) !== loading) throw new DOMException("Preview was discarded", "AbortError");
             if (source instanceof Blob) {
               loading.value = {
                 url: URL.createObjectURL(source),
@@ -178,8 +144,7 @@ export class MediaPreviewCache {
         if (released) return;
         released = true;
         held.users--;
-        if (held.releaseSource && held.users === 0 && this.entries.get(key) === held)
-          this.discard(key, held);
+        if (held.releaseSource && held.users === 0 && this.entries.get(key) === held) this.discard(key, held);
         this.trim();
       },
     };
@@ -187,13 +152,10 @@ export class MediaPreviewCache {
 
   invalidateMessage(account: string, message: string): void {
     this.persistent?.invalidateMessage(account, message);
-    for (const [key, entry] of this.entries)
-      if (entry.account === account && entry.message === message)
-        this.discard(key, entry);
+    for (const [key, entry] of this.entries) if (entry.account === account && entry.message === message) this.discard(key, entry);
   }
   clear(account?: string): void {
-    for (const [key, entry] of this.entries)
-      if (!account || entry.account === account) this.discard(key, entry);
+    for (const [key, entry] of this.entries) if (!account || entry.account === account) this.discard(key, entry);
   }
   close(): void {
     this.closed = true;
@@ -210,8 +172,7 @@ export class MediaPreviewCache {
   }
   private trim(): void {
     for (const [key, entry] of this.entries) {
-      if (this.bytes <= this.maxBytes && this.entries.size <= this.maxEntries)
-        break;
+      if (this.bytes <= this.maxBytes && this.entries.size <= this.maxEntries) break;
       if (!entry.users) this.discard(key, entry);
     }
   }

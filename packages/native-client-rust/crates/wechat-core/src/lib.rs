@@ -1,46 +1,110 @@
 //! Account coordination, durable intents and profile application barriers.
+mod account_lock;
 mod account_network;
+pub mod app_subtypes;
+mod article_markdown;
 mod async_bridge;
 mod business_contacts;
+mod call_records;
 pub mod call_types;
 
 pub mod calls;
+mod catalog_search;
 mod contact_cards;
+mod contact_profile;
 pub use contact_cards::ContactCardSendRequest;
+pub use contact_profile::{ContactRegion, ContactSource, ContactSourceKind};
 mod contact_sort;
+pub mod downloads;
+pub use downloads::{
+    DownloadBundleReason, DownloadBundleState, DownloadError, DownloadFallbackReason,
+    DownloadItemKind, DownloadItemReason, DownloadItemState, DownloadOriginalUpgrade,
+    DownloadPackaging, DownloadQuality, DownloadVariant, MessageDownload, MessageDownloadContent,
+    MessageDownloadItem, MessageDownloadPreview, MessageDownloadRequest, MessageDownloadSummary,
+};
+mod chat_history;
+pub use chat_history::{ChatHistory, ChatHistoryItem, ChatHistoryItemKind, ChatHistoryUnavailable};
+mod event_payloads;
+pub use event_payloads::*;
 mod format;
+mod forward_handle;
+pub use forward_handle::ForwardAccount;
 mod forwarded;
+mod group_handle;
+mod group_note_send;
+pub use group_note_send::GroupNoteSendRequest;
+mod group_notes;
+pub use group_handle::{group_change_is_repeatable, GroupAccount};
+mod loop_counts;
+mod qr_image;
+pub use loop_counts::{ControlProjection, LoopGuard, LoopKind, LoopSnapshot, SyncWork};
+pub use qr_image::{qr_png, GroupQrImage};
 mod links;
 pub use links::{LinkCard, ShareSendRequest};
+mod music_cards;
+pub use music_cards::{LinkMusic, MusicSendRequest, SUBTYPE_MUSIC_VIDEO};
 mod locations;
 pub use locations::{LocationCard, LocationCoordinateSystem};
 mod media;
+mod media_handle;
+pub use media_handle::MediaAccount;
+mod message_enrichment;
 mod message_summary;
+mod message_summary_text;
 pub use message_summary::{
-    CallMedia, CallOutcome, ChannelsLiveStatus, ContactCardKind, MessageSummary, RedPacketScene,
-    RedPacketStatus, SplitBillInvolvement, TransferStatus,
+    CallMedia, CallOutcome, ChannelsLiveStatus, ContactCardKind, GroupNoteEntry, MessageSummary,
+    RedPacketScene, RedPacketStatus, SplitBillInvolvement, TransferStatus,
 };
 mod mention_send;
+mod moments;
+mod moments_album;
+mod moments_comments;
+pub use moments_comments::MomentCommentInput;
+mod moments_media;
+mod moments_notices;
+pub use moments_notices::MomentNoticeQuery;
+mod moments_reactions;
+mod moments_sync;
+pub use moments::MomentQuery;
+mod moments_post_card_types;
+mod moments_post_types;
+mod moments_types;
+pub use moments_post_card_types::*;
+pub use moments_post_types::*;
+pub use moments_types::*;
+pub mod moments_upstream;
+mod moments_view;
 pub use mention_send::{TextMentionPosition, TextMentions};
+/// Official per-file size limit for Favorites notes (200 MiB).
+pub use wechat_protocol::favorites::NOTE_FILE_SIZE_LIMIT as FAVORITE_NOTE_FILE_SIZE_LIMIT;
+/// What to do with a received transfer, for [`Core::act_on_transfer`].
+pub use wechat_protocol::payments::TransferAction;
+mod transfer_result;
+pub use transfer_result::{TransferActionOutcome, TransferActionResult, TransferRefusal};
 pub mod media_types;
 #[cfg(test)]
 mod native_compat_tests;
 mod pagination;
+mod pats;
+pub use pats::PatSendRequest;
 mod payments;
 mod peer_classification;
 #[cfg(test)]
 mod peer_classification_tests;
 pub use peer_classification::{
-    PeerApplication, PeerBusinessKind, PeerCategory, PeerClassification, PeerNamespace, PeerOpenIm,
-    PeerWording,
+    ContactGender, PeerApplication, PeerBusinessKind, PeerCategory, PeerClassification,
+    PeerNamespace, PeerOpenIm, PeerOpenImAction, PeerOpenImCustomInfo, PeerWording,
 };
 mod profile;
+mod profile_databases;
 mod quote_send;
 mod quotes;
 mod read_view;
 pub use read_view::ReadTimings;
+mod contact_handle;
 mod long_link;
 mod readonly_summaries;
+pub use contact_handle::ContactAccount;
 mod sticker_control;
 mod sticker_handle;
 mod sticker_metadata_cache;
@@ -50,15 +114,19 @@ mod stickers;
 pub use quote_send::QuoteSendReference;
 pub use sticker_types::*;
 mod chatlog_features;
+mod message_sessions;
 mod recall_evidence;
 mod recalls;
 pub use chatlog_features::{
-    decode_sticker_bytes, StickerFetchRequest, WcdbRemoteCdnCandidate, WcdbRemoteMediaRequest,
-    WcdbRemoteMediaResult,
+    decode_sticker_bytes, RawProfileMessageRow, StickerFetchRequest, WcdbRemoteCdnCandidate,
+    WcdbRemoteMediaRequest, WcdbRemoteMediaResult,
 };
 mod push_summary;
 pub use push_summary::{evaluate_keyword_push_match, split_rule_items};
 mod thread_summaries;
+mod transfer_list;
+pub use transfer_list::TransferDirection;
+mod upload_notices;
 pub use media_types::*;
 mod runtime;
 pub mod upstream;

@@ -9,16 +9,19 @@
 //!
 //! | Family | Kept whole while | Then kept as | Removed |
 //! | --- | --- | --- | --- |
-//! | Sync batches (`apply_intents`) | pending or blocked; a message batch among the newest 256, which recall evidence and the voice fallback read | batch ID, for duplicate detection | 30 days after arrival |
+//! | Sync batches (`apply_intents`), Moments sync replies included | pending or blocked; a message batch among the newest 256, which recall evidence and the voice fallback read | batch ID, for duplicate detection | 30 days after arrival |
 //! | Text sends (`outbox`) | unfinished; accepted but not yet written to the profile; for a day | state, server ID and key | 90 days; key retired |
 //! | Media sends | unfinished or awaiting profile writeback; for a day, and until their upload is released | public job record | 90 days; key retired |
 //! | Message forwards (`message_forwards`) | unfinished or awaiting profile writeback; for a day | operation record and key | 90 days; key retired |
+//! | Moments comments (`moment_comments`) | unfinished; for a day | operation record, client ID and key | 7 days after creation whatever their state, unlike the other jobs (owner decision 2026-12-08); a stuck queued or submitting job is ended first; ID retired, key not, so a reused key starts a new comment |
+//! | Moments posts (`moment_posts`) | unfinished; for a day | operation record, client ID and key | 90 days; key retired |
 //! | Downloads | always; they hold no payload | - | kept: the key comes from the attachment, so retiring it would block downloading it again |
 //! | Sticker jobs (pack, saved, send, acquisition) | unfinished or retryable; accepted but not yet written to the profile; for a day; a finished acquisition among the newest [`REUSED_ACQUISITIONS`] of its pack | public job record | kept |
 //! | Group and contact changes, recalls | unfinished, awaiting a profile write or contact sync; for a day | operation record and key | 365 days; key retired |
 //! | Sync, metadata and media writeback operations | unfinished | - | 30 days after finishing; ID retired |
 //! | Calls | active | session and action IDs | kept: calls are rare and IDs guard against reuse |
 //! | Duplicate guards and phase markers in `runtime` (see [`aged_runtime`]) | 30 days, and while their owning batch, metadata receipt, group or contact change is unfinished | - | after 30 days |
+//! | Temporary note conflict-copy dedup notes (`favorite-note-conflict:` in `runtime`, at most 64 per account; holds only operational IDs and timestamps, never note text) | 1 hour after the copy is confirmed with a server ID, or up to 24 hours from creation while pending | - | immediately if the copy row disappears or is permanently refused, on expiry sweep (start-up, note edit start, Favorites sync end), or by retention once expired / at 24 hours |
 //! | Raw replies, applied control bytes, login idempotency keys, superseded login journals and call diagnostics in `runtime` | 7 days (applied controls stay forever when skipped or referenced by recall evidence; login keys stay while their login is active) | - | after 7 days |
 //! | Metadata receipts and hydration checkpoints in `runtime` | while their request is pending | - | once it finishes |
 //! | Login QR images in `runtime` | while their login operation is active | - | once it finishes |
@@ -51,8 +54,14 @@
 //! a recent receipt look old.
 use super::*;
 use rusqlite::Transaction;
-use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
+use steps::{
+    compact, expire_reviews, mark_day, remove_expired_previews, remove_finished,
+    remove_idle_assets, retire_receipts,
+};
+
+#[path = "retention_steps.rs"]
+mod steps;
 
 /// Message batches whose payloads are kept for recall evidence and the voice
 /// fallback. Both readers look at no more than these.
@@ -97,6 +106,9 @@ pub(crate) const MEDIA_ID: &str = "media-job";
 pub(crate) const GROUP_KEY: &str = "group-key";
 pub(crate) const CONTACT_KEY: &str = "contact-key";
 pub(crate) const FORWARD_KEY: &str = "forward-key";
+pub(crate) const MOMENT_POST_KEY: &str = "moment-post-key";
+/// Moments comment jobs are removed this long after they were created.
+const MOMENT_COMMENT_DAYS: i64 = 7;
 pub(crate) const RECALL_KEY: &str = "recall-key";
 pub(crate) const OPERATION_ID: &str = "operation";
 /// Removed never-downloaded attachment rows.
@@ -143,91 +155,6 @@ impl RetentionStep {
     }
 }
 
-/// Row count and stored bytes of one table or runtime family.
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct StorageCount {
-    /// Table name or runtime key family prefix.
-    pub name: String,
-    /// Number of stored rows in this table or family.
-    pub rows: i64,
-    /// Stored payload bytes across those rows.
-    pub bytes: i64,
-}
-/// Size of an account sidecar and the unresolved work that keeps records whole.
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct StorageUsage {
-    /// Total allocated size of `control.sqlite` in bytes.
-    pub file_bytes: i64,
-    /// Unused freelist bytes inside `control.sqlite`.
-    pub free_bytes: i64,
-    /// Per-table row and byte counts, largest first.
-    pub tables: Vec<StorageCount>,
-    /// The largest runtime key families, by stored bytes.
-    pub runtime_families: Vec<StorageCount>,
-    /// Records retention keeps whole until they finish or expire.
-    pub unresolved: BTreeMap<String, i64>,
-    /// Status and system controls (AddMsg types 51 and 10002) recorded by an
-    /// earlier version as keeping sync batches blocked, by form. Such
-    /// controls are now skipped (see `skipped_controls`), so this only lists
-    /// batches no retry has reached yet. Batches waiting on local work, such
-    /// as a group refresh, aren't listed.
-    pub blocked_controls: Vec<BlockedControlCount>,
-    /// Commands this build couldn't apply and skipped as handled, by form.
-    /// The labels are kept for good, like the commands' raw bytes, so a later
-    /// version can find and apply them.
-    pub skipped_controls: Vec<SkippedControlCount>,
-    /// Number of retired idempotency key and operation ID digests kept to prevent replay.
-    pub retired_keys: i64,
-}
-/// Commands of one form that keep sync batches blocked. Labels only: never a
-/// peer's identity or the control's contents.
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct BlockedControlCount {
-    /// AddMsg type, such as 51 (status) or 10002 (system).
-    pub message_type: Option<i64>,
-    /// Status operation IDs, as a JSON array.
-    pub operation_ids: Option<String>,
-    /// System message kind, such as `dynacfg`.
-    pub system_kind: Option<String>,
-    /// `group`, `excluded`, `classified` or `ordinary`.
-    pub peer_kind: Option<String>,
-    /// Why the command is blocked.
-    pub reason: Option<String>,
-    /// Number of blocked commands matching this form.
-    pub commands: i64,
-    /// Number of distinct sync batches blocked by this form.
-    pub batches: i64,
-}
-
-/// Commands of one form that were skipped as handled because this build
-/// can't apply them. Labels only: never a peer's identity or the command's
-/// contents.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct SkippedControlCount {
-    /// Sync command ID, such as 5 (AddMsg) or 44.
-    pub command_id: Option<i64>,
-    /// AddMsg type, such as 51 (status) or 10002 (system).
-    pub message_type: Option<i64>,
-    /// What kind of command it was, such as `status_notification`.
-    pub classification: Option<String>,
-    /// Status operation IDs, as a JSON array.
-    pub operation_ids: Option<String>,
-    /// System message kind, such as `dynacfg`.
-    pub system_kind: Option<String>,
-    /// `group`, `excluded`, `classified` or `ordinary`.
-    pub peer_kind: Option<String>,
-    /// Why this build can't apply it.
-    pub reason: Option<String>,
-    /// Number of skipped commands matching this form.
-    pub commands: i64,
-    /// Number of distinct sync batches containing this skipped form.
-    pub batches: i64,
-}
-
 /// The first 16 bytes of SHA-256 over the family and value.
 pub fn key_digest(family: &str, value: &str) -> Vec<u8> {
     let mut hash = Sha256::new();
@@ -246,7 +173,7 @@ pub(crate) fn is_retired(db: &Connection, family: &str, value: &str) -> Result<b
 /// Refuse a request that reuses a retired idempotency key.
 pub(crate) fn ensure_key_live(db: &Connection, family: &str, value: &str) -> Result<()> {
     if is_retired(db, family, value)? {
-        bail!("idempotency_key_expired");
+        bail!(codes::IDEMPOTENCY_KEY_EXPIRED);
     }
     Ok(())
 }
@@ -264,7 +191,7 @@ pub(crate) fn expired_if_missing<T>(
                 Some(rusqlite::Error::QueryReturnedNoRows)
             ) && is_retired(db, family, id)? =>
         {
-            bail!("operation_expired")
+            bail!(codes::OPERATION_EXPIRED)
         }
         other => other,
     }
@@ -288,14 +215,10 @@ fn day_key(now: i64, days: i64) -> String {
     format!("{MARK_PREFIX}{}", at(now, days).format("%Y-%m-%d"))
 }
 fn operation_event(tx: &Connection, id: &str, kind: &str, state: &str, now: &str) -> Result<()> {
-    tx.execute(
-        "INSERT INTO events(kind,data_json,created_at)VALUES('operation.updated',?1,?2)",
-        params![
-            serde_json::to_string(&json!({"id":id,"kind":kind,"state":state}))?,
-            now
-        ],
-    )?;
-    crate::trim_events(tx)?;
+    if crate::OperationKind::name_announces(kind, state) {
+        crate::insert_event(tx, &OperationUpdatedEvent::new(id, kind, state), now)?;
+        crate::trim_events(tx)?;
+    }
     Ok(())
 }
 fn ids(tx: &Connection, sql: &str, args: impl rusqlite::Params) -> Result<Vec<String>> {
@@ -306,332 +229,6 @@ fn ids(tx: &Connection, sql: &str, args: impl rusqlite::Params) -> Result<Vec<St
 fn take(budget: &mut i64, n: usize) -> usize {
     *budget -= n as i64;
     n
-}
-
-/// Record today's marker unless a marker for today or a later date exists.
-/// Markers older than [`MARK_DAYS`] are removed; the newest always remains.
-fn mark_day(tx: &Connection, now: i64) -> Result<()> {
-    let today = day_key(now, 0);
-    tx.execute(
-        "INSERT INTO runtime(rowid,key,value) SELECT (SELECT COALESCE(MAX(rowid),0)+1 FROM runtime),?1,x'31' WHERE NOT EXISTS(SELECT 1 FROM runtime WHERE key>=?1 AND key<?2)",
-        params![today, MARK_END],
-    )?;
-    tx.execute(
-        "DELETE FROM runtime WHERE key>=?1 AND key<?2",
-        params![MARK_PREFIX, day_key(now, MARK_DAYS)],
-    )?;
-    Ok(())
-}
-
-/// Drop the sealed request and reply of uncertain records past the review
-/// window or beyond the newest [`REVIEW_LIMIT`] in their family.
-fn expire_reviews(tx: &Transaction, account: &str, now: i64, budget: &mut i64) -> Result<usize> {
-    let before = cutoff(now, REVIEW_DAYS);
-    let stamp = at(now, 0).to_rfc3339();
-    let mut expired = 0;
-    for id in ids(
-        tx,
-        "SELECT id FROM (SELECT id,created_at,ROW_NUMBER() OVER (ORDER BY created_at DESC,id DESC) AS n FROM outbox WHERE state='needs_review' AND length(payload)>0) WHERE created_at<=?1 OR n>?2 ORDER BY created_at,id LIMIT ?3",
-        params![before, REVIEW_LIMIT, (*budget).max(0)],
-    )? {
-        // A send held at logout was never submitted; keep that known outcome.
-        tx.execute(
-            "UPDATE outbox SET payload=x'',error_code=CASE WHEN error_code='logout_before_submission' THEN error_code ELSE 'review_expired' END WHERE id=?1",
-            [&id],
-        )?;
-        crate::outbox::event(tx, &crate::operations::read_send(tx, account, &id)?)?;
-        expired += take(budget, 1);
-    }
-    for id in ids(
-        tx,
-        "SELECT id FROM (SELECT id,updated_at,ROW_NUMBER() OVER (ORDER BY updated_at DESC,id DESC) AS n FROM media_jobs WHERE state='needs_review' AND coalesce(error_code,'')!='review_expired') WHERE updated_at<=?1 OR n>?2 ORDER BY updated_at,id LIMIT ?3",
-        params![before, REVIEW_LIMIT, (*budget).max(0)],
-    )? {
-        // A send keeps its plan until its uploads are released: the plan is
-        // the only record of every upload it used.
-        tx.execute(
-            "UPDATE media_jobs SET payload=CASE WHEN kind='send' THEN payload ELSE x'' END,error_code='review_expired',retryable=0,updated_at=?2 WHERE id=?1",
-            params![id, stamp],
-        )?;
-        crate::media::job_event(tx, account, &crate::media::read_job(tx, &id)?)?;
-        expired += take(budget, 1);
-    }
-    for (table, blobs) in [
-        (
-            "group_mutations",
-            "encrypted_request=x'',encrypted_receipts=x''",
-        ),
-        (
-            "contact_mutations",
-            "encrypted_request=x'',encrypted_receipts=x''",
-        ),
-        (
-            "message_forwards",
-            "encrypted_request=x'',encrypted_receipts=x''",
-        ),
-        ("outgoing_recalls", "encrypted_request=x''"),
-    ] {
-        let rows = {
-            let mut query = tx.prepare(&format!(
-                "SELECT id,kind FROM (SELECT o.id AS id,o.kind AS kind,o.updated_at AS ts,ROW_NUMBER() OVER (ORDER BY o.updated_at DESC,o.id DESC) AS n FROM {table} t JOIN operations o ON o.id=t.operation_id WHERE t.phase='needs_review' AND length(t.encrypted_request)>0) WHERE ts<=?1 OR n>?2 ORDER BY ts,id LIMIT ?3"
-            ))?;
-            let rows = query.query_map(params![before, REVIEW_LIMIT, (*budget).max(0)], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        for (id, kind) in rows {
-            tx.execute(
-                &format!("UPDATE {table} SET {blobs} WHERE operation_id=?1"),
-                [&id],
-            )?;
-            tx.execute(
-                "UPDATE operations SET state='expired',result_json=json_set(result_json,'$.code','review_expired','$.reviewExpired',json('true')),updated_at=?2 WHERE id=?1",
-                params![id, stamp],
-            )?;
-            operation_event(tx, &id, &kind, "expired", &stamp)?;
-            expired += take(budget, 1);
-        }
-    }
-    // Startup recovery already ends every unfinished call; this covers a
-    // process that stays up. One unresolved call at most can exist.
-    expired += take(
-        budget,
-        tx.execute(
-            "UPDATE call_sessions SET state='ended',local_end_reason='review_expired',updated_at=?1 WHERE state='needs_review' AND updated_at<=?2",
-            params![now, now.saturating_sub(REVIEW_DAYS * DAY)],
-        )?,
-    );
-    Ok(expired)
-}
-
-/// Reduce finished records to their receipts once nothing reads their sealed
-/// bytes any more.
-fn compact(tx: &Transaction, now: i64, budget: &mut i64) -> Result<usize> {
-    let before = cutoff(now, WHOLE_DAYS);
-    let mut compacted = 0;
-    // Recall evidence and the voice fallback read only the newest message
-    // batches. Projection has already written inline voice to the profile.
-    compacted += take(
-        budget,
-        tx.execute(
-            "UPDATE apply_intents SET payload=x'' WHERE id IN (SELECT id FROM apply_intents WHERE state='projected' AND length(payload)>0 AND (stream!='message' OR id NOT IN (SELECT id FROM apply_intents WHERE stream='message' ORDER BY created_at DESC,id DESC LIMIT ?1)) ORDER BY created_at,id LIMIT ?2)",
-            params![RECENT_MESSAGE_BATCHES, (*budget).max(0)],
-        )?,
-    );
-    // An accepted text send keeps its text until the profile has it.
-    compacted += take(
-        budget,
-        tx.execute(
-            "UPDATE outbox SET payload=x'' WHERE id IN (SELECT id FROM outbox WHERE length(payload)>0 AND created_at<=?1 AND (state IN ('failed','cancelled') OR (state='accepted' AND EXISTS(SELECT 1 FROM runtime WHERE key='send-projected:'||outbox.id))) LIMIT ?2)",
-            params![before, (*budget).max(0)],
-        )?,
-    );
-    // The same finished tests that release uploads, once a send's upload is
-    // gone: the plan is the only record of every upload it used, and uploads
-    // are released before this runs.
-    compacted += take(
-        budget,
-        tx.execute(
-            "UPDATE media_jobs SET payload=x'' WHERE id IN (SELECT id FROM media_jobs WHERE length(payload)>0 AND retryable=0 AND updated_at<=?1 AND (
-                (kind='send' AND (state IN ('failed','cancelled') OR (state='needs_review' AND coalesce(error_code,'')='review_expired') OR (state='accepted' AND coalesce(json_extract(data_json,'$.result.profileProjection'),'') IN ('complete','not_applicable') AND coalesce(json_extract(data_json,'$.result.officialMediaWriteback'),'') IN ('complete','not_applicable'))) AND NOT EXISTS(SELECT 1 FROM media_sources s WHERE s.id=json_extract(media_jobs.data_json,'$.sourceId')))
-            ) LIMIT ?2)",
-            params![before, (*budget).max(0)],
-        )?,
-    );
-    // A finished sticker job's plan is read again only by local writeback
-    // repair, while it was accepted but not yet written to the profile, and,
-    // for an acquisition, by a later pack add that reuses one of the newest
-    // owned archives of that pack. A finished acquisition of a pack that was
-    // not added needs no writeback, and a failed one without an owned archive
-    // cannot be repaired: repair never starts a transfer. The row's update
-    // time is kept: it orders the newest acquisitions.
-    compacted += take(
-        budget,
-        tx.execute(
-            &format!("UPDATE media_jobs SET payload=x'' WHERE id IN (SELECT id FROM media_jobs WHERE length(payload)>0 AND retryable=0 AND updated_at<=?1
-                AND kind IN ('sticker_pack','sticker_saved','sticker_send','sticker_acquire')
-                AND state IN ('available','failed','cancelled','expired','unsupported')
-                AND NOT (coalesce(json_extract(data_json,'$.serverAcceptance'),'')='accepted' AND coalesce(json_extract(data_json,'$.profileWriteback'),'')!='complete'
-                    AND NOT (kind='sticker_acquire' AND state='available' AND json_extract(data_json,'$.profileWriteback')='not_applicable')
-                    AND NOT (kind='sticker_acquire' AND state!='available' AND NOT EXISTS(SELECT 1 FROM media_assets a WHERE a.id=media_jobs.id||'_archive' AND json_extract(a.metadata_json,'$.state')='available')))
-                AND NOT (kind='sticker_acquire' AND state='available' AND id IN ({}))
-            LIMIT ?2)", reused_acquisition_ids()),
-            params![before, (*budget).max(0)],
-        )?,
-    );
-    for (table, blobs, phases, keep_projections) in [
-        (
-            "group_mutations",
-            "encrypted_request=x'',encrypted_receipts=x''",
-            "'succeeded','failed','cancelled'",
-            "'pending','awaiting_contact_sync'",
-        ),
-        (
-            "contact_mutations",
-            "encrypted_request=x'',encrypted_receipts=x''",
-            "'succeeded','failed','cancelled'",
-            "'pending','awaiting_contact_sync'",
-        ),
-        (
-            "message_forwards",
-            "encrypted_request=x'',encrypted_receipts=x''",
-            "'succeeded','failed','cancelled'",
-            "'pending','partial','awaiting_contact_sync'",
-        ),
-        (
-            "outgoing_recalls",
-            "encrypted_request=x''",
-            "'succeeded','failed'",
-            "'pending','awaiting_contact_sync'",
-        ),
-    ] {
-        compacted += take(
-            budget,
-            tx.execute(
-                &format!("UPDATE {table} SET {blobs} WHERE operation_id IN (SELECT t.operation_id FROM {table} t JOIN operations o ON o.id=t.operation_id WHERE length(t.encrypted_request)>0 AND t.phase IN ({phases}) AND o.updated_at<=?1 AND coalesce(json_extract(o.result_json,'$.profileProjection'),'') NOT IN ({keep_projections}) LIMIT ?2)"),
-                params![before, (*budget).max(0)],
-            )?,
-        );
-    }
-    // Ended calls keep their action IDs and outcomes, never their bytes.
-    compacted += take(
-        budget,
-        tx.execute(
-            "UPDATE call_actions SET encrypted_request=NULL,encrypted_reply=NULL WHERE rowid IN (SELECT a.rowid FROM call_actions a JOIN call_sessions s ON s.call_id=a.call_id WHERE s.state='ended' AND s.updated_at<=?1 AND (a.encrypted_request IS NOT NULL OR a.encrypted_reply IS NOT NULL) LIMIT ?2)",
-            params![now.saturating_sub(WHOLE_DAYS * DAY), (*budget).max(0)],
-        )?,
-    );
-    Ok(compacted)
-}
-
-/// Remove compacted receipts past their window, retiring their keys and IDs.
-fn retire_receipts(tx: &Transaction, now: i64, budget: &mut i64) -> Result<usize> {
-    let mut retired = 0;
-    // A batch ID only detects an exact repeat of a batch, which the server
-    // sends only after an older cursor. The received cursor is saved with the
-    // batch and only moves forward.
-    retired += take(
-        budget,
-        tx.execute(
-            "DELETE FROM apply_intents WHERE id IN (SELECT id FROM apply_intents WHERE state='projected' AND length(payload)=0 AND created_at<=?1 LIMIT ?2)",
-            params![cutoff(now, RECEIPT_DAYS), (*budget).max(0)],
-        )?,
-    );
-    let sends = {
-        let mut query = tx.prepare(
-            "SELECT id,idempotency_key FROM outbox WHERE length(payload)=0 AND created_at<=?1 LIMIT ?2",
-        )?;
-        let rows = query.query_map(
-            params![cutoff(now, SEND_RECEIPT_DAYS), (*budget).max(0)],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-        )?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()?
-    };
-    for (id, key) in sends {
-        retire(tx, SEND_KEY, &key, now)?;
-        retire(tx, SEND_ID, &id, now)?;
-        tx.execute(
-            "DELETE FROM runtime WHERE key IN ('send-projected:'||?1,'send-projection:'||?1)",
-            [&id],
-        )?;
-        tx.execute("DELETE FROM outbox WHERE id=?1", [&id])?;
-        retired += take(budget, 1);
-    }
-    let jobs = {
-        let mut query = tx.prepare(
-            "SELECT id,idempotency_key FROM media_jobs WHERE kind='send' AND length(payload)=0 AND retryable=0 AND state IN ('accepted','failed','cancelled','needs_review') AND updated_at<=?1 LIMIT ?2",
-        )?;
-        let rows = query.query_map(
-            params![cutoff(now, SEND_RECEIPT_DAYS), (*budget).max(0)],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-        )?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()?
-    };
-    for (id, key) in jobs {
-        retire(tx, MEDIA_KEY, &key, now)?;
-        if let Some(send) = key.strip_prefix("send:") {
-            retire(tx, SEND_KEY, send, now)?;
-        }
-        retire(tx, MEDIA_ID, &id, now)?;
-        tx.execute(
-            "DELETE FROM runtime WHERE key IN ('media-projection:'||?1,'sticker-send:'||?1) OR substr(key,1,length('media-projection:'||?1||':'))='media-projection:'||?1||':'",
-            [&id],
-        )?;
-        tx.execute("DELETE FROM media_jobs WHERE id=?1", [&id])?;
-        retired += take(budget, 1);
-    }
-    let old_forwards = cutoff(now, SEND_RECEIPT_DAYS);
-    let forwards = {
-        let mut query = tx.prepare(
-            "SELECT f.operation_id,f.key_hash FROM message_forwards f JOIN operations o ON o.id=f.operation_id WHERE length(f.encrypted_request)=0 AND o.updated_at<=?1 LIMIT ?2",
-        )?;
-        let rows = query.query_map(params![old_forwards, (*budget).max(0)], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()?
-    };
-    for (id, key) in forwards {
-        retire(tx, FORWARD_KEY, &key, now)?;
-        retire(tx, OPERATION_ID, &id, now)?;
-        tx.execute(
-            "DELETE FROM runtime WHERE key >= 'forward-projection:'||?1||':' AND key < 'forward-projection:'||?1||';'",
-            [&id],
-        )?;
-        tx.execute("DELETE FROM message_forwards WHERE operation_id=?1", [&id])?;
-        tx.execute("DELETE FROM operations WHERE id=?1", [&id])?;
-        retired += take(budget, 1);
-    }
-    let old = cutoff(now, MUTATION_RECEIPT_DAYS);
-    for (table, family) in [
-        ("group_mutations", GROUP_KEY),
-        ("contact_mutations", CONTACT_KEY),
-    ] {
-        let rows = {
-            let mut query = tx.prepare(&format!(
-                "SELECT t.operation_id,t.key_hash FROM {table} t JOIN operations o ON o.id=t.operation_id WHERE length(t.encrypted_request)=0 AND o.updated_at<=?1 LIMIT ?2"
-            ))?;
-            let rows = query.query_map(params![old, (*budget).max(0)], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        for (id, key) in rows {
-            retire(tx, family, &key, now)?;
-            retire(tx, OPERATION_ID, &id, now)?;
-            tx.execute(&format!("DELETE FROM {table} WHERE operation_id=?1"), [&id])?;
-            tx.execute("DELETE FROM operations WHERE id=?1", [&id])?;
-            retired += take(budget, 1);
-        }
-    }
-    for id in ids(
-        tx,
-        "SELECT r.operation_id FROM outgoing_recalls r JOIN operations o ON o.id=r.operation_id WHERE length(r.encrypted_request)=0 AND o.updated_at<=?1 LIMIT ?2",
-        params![old, (*budget).max(0)],
-    )? {
-        for key in ids(
-            tx,
-            "SELECT key_hash FROM recall_keys WHERE operation_id=?1",
-            [&id],
-        )? {
-            retire(tx, RECALL_KEY, &key, now)?;
-        }
-        retire(tx, OPERATION_ID, &id, now)?;
-        tx.execute("DELETE FROM recall_keys WHERE operation_id=?1", [&id])?;
-        tx.execute("DELETE FROM outgoing_recalls WHERE operation_id=?1", [&id])?;
-        tx.execute("DELETE FROM operations WHERE id=?1", [&id])?;
-        retired += take(budget, 1);
-    }
-    for id in ids(
-        tx,
-        &format!("SELECT id FROM operations WHERE kind IN ({KEYLESS_OPERATIONS}) AND state IN ({FINAL_OPERATION_STATES}) AND updated_at<=?1 LIMIT ?2"),
-        params![cutoff(now, RECEIPT_DAYS), (*budget).max(0)],
-    )? {
-        retire(tx, OPERATION_ID, &id, now)?;
-        tx.execute("DELETE FROM operations WHERE id=?1", [&id])?;
-        retired += take(budget, 1);
-    }
-    Ok(retired)
 }
 
 /// How a runtime key is treated by retention.
@@ -646,6 +243,9 @@ pub enum RuntimeRetention {
     RemoveFinishedMetadata,
     /// Removed once its login operation has finished; nothing reads it then.
     RemoveFinishedLogin,
+    /// Removed once its JSON `expiresAt` timestamp has passed, or at most 24
+    /// hours after `createdAt` (temporary note conflict-copy dedup notes).
+    RemoveExpiredNoteConflict,
     /// Removed once older than this many days, retiring its key so the same
     /// read notification is never submitted twice.
     Retire(&'static str, i64),
@@ -662,86 +262,6 @@ pub fn aged_runtime(key: &str) -> RuntimeRetention {
         | crate::runtime_keys::RuntimeLookup::Malformed(kind) => kind.retention,
         crate::runtime_keys::RuntimeLookup::Unknown => RuntimeRetention::Keep,
     }
-}
-
-/// Remove message attachment rows that were never downloaded: no bytes here
-/// or in the profile, no job or queued automatic download naming them,
-/// unchanged for [`IDLE_ASSET_DAYS`]. Voice rows stay: their plan can hold the
-/// only owned copy of a note's audio, from a sync batch that has since aged
-/// out.
-/// Their IDs are retired, so reading one returns `operation_expired` until
-/// listing the message's media recreates it.
-fn remove_idle_assets(tx: &Transaction, now: i64, budget: &mut i64) -> Result<usize> {
-    let mut removed = 0;
-    for id in ids(
-        tx,
-        "SELECT id FROM media_assets a WHERE message_id IS NOT NULL AND kind!='voice' AND payload IS NULL AND payload_file IS NULL AND profile_key IS NULL AND json_extract(metadata_json,'$.state') IN ('pending','expired') AND updated_at<=?1 AND NOT EXISTS(SELECT 1 FROM media_jobs j WHERE json_extract(j.data_json,'$.assetId')=a.id) AND NOT EXISTS(SELECT 1 FROM runtime r WHERE r.key IN ('received-media:'||a.id,'received-voice:'||a.id)) LIMIT ?2",
-        params![cutoff(now, IDLE_ASSET_DAYS), (*budget).max(0)],
-    )? {
-        retire(tx, MEDIA_ASSET_ID, &id, now)?;
-        tx.execute("DELETE FROM media_assets WHERE id=?1", [&id])?;
-        removed += take(budget, 1);
-    }
-    Ok(removed)
-}
-
-/// Remove sticker catalog previews whose preparation window has ended. The
-/// catalog mints a preview ID per pack, image and day, so it never lists an
-/// earlier day's ID again, and reading, downloading or fetching the content of
-/// an expired preview already fails. A preview waits while a queued or running
-/// download names it, or while it still holds bytes:
-/// [`Store::expire_sticker_preparation_assets`] releases those first.
-/// Their IDs aren't retired: nothing can reuse them, so a retired key would
-/// only add a row for good. Reading one returns `not_found`.
-fn remove_expired_previews(tx: &Transaction, now: i64, budget: &mut i64) -> Result<usize> {
-    let mut removed = 0;
-    for id in ids(
-        tx,
-        // `_` is a LIKE wildcard; '`' is the byte after '_', ending the range.
-        "SELECT id FROM media_assets a WHERE id>='sticker_preview_' AND id<'sticker_preview`' AND message_id IS NULL AND payload IS NULL AND payload_file IS NULL AND profile_key IS NULL AND json_extract(metadata_json,'$.preparationExpiresAt')<=?1 AND NOT EXISTS(SELECT 1 FROM media_jobs j WHERE j.state IN ('queued','running') AND json_extract(j.data_json,'$.assetId')=a.id) LIMIT ?2",
-        params![now, (*budget).max(0)],
-    )? {
-        tx.execute("DELETE FROM media_assets WHERE id=?1", [&id])?;
-        removed += take(budget, 1);
-    }
-    Ok(removed)
-}
-
-/// Remove metadata receipts and hydration checkpoints whose request finished,
-/// QR images whose login finished, and expired pagination views. None is read
-/// again.
-fn remove_finished(tx: &Transaction, now: i64, budget: &mut i64) -> Result<usize> {
-    let mut removed = take(
-        budget,
-        tx.execute(
-            "DELETE FROM runtime WHERE rowid IN (SELECT r.rowid FROM runtime r WHERE r.key>='metadata-receipt:' AND r.key<'metadata-receipt;' AND NOT EXISTS(SELECT 1 FROM runtime p WHERE p.key='metadata-pending:'||substr(r.key,18)) LIMIT ?1)",
-            [(*budget).max(0)],
-        )?,
-    );
-    removed += take(
-        budget,
-        tx.execute(
-            "DELETE FROM runtime WHERE rowid IN (SELECT r.rowid FROM runtime r WHERE r.key>='metadata-hydrated:' AND r.key<'metadata-hydrated;' AND NOT EXISTS(SELECT 1 FROM runtime p WHERE p.key='metadata-pending:'||substr(r.key,19)) LIMIT ?1)",
-            [(*budget).max(0)],
-        )?,
-    );
-    removed += take(
-        budget,
-        tx.execute(
-            &format!(
-                "DELETE FROM runtime WHERE rowid IN (SELECT r.rowid FROM runtime r WHERE r.key>='qr:' AND r.key<'qr;' AND NOT EXISTS(SELECT 1 FROM operations o WHERE o.id=substr(r.key,4) AND o.kind='login' AND o.state NOT IN ({FINAL_OPERATION_STATES})) LIMIT ?1)"
-            ),
-            [(*budget).max(0)],
-        )?,
-    );
-    removed += take(
-        budget,
-        tx.execute(
-            "DELETE FROM pagination_views WHERE id IN (SELECT id FROM pagination_views WHERE expires_at<=?1 LIMIT ?2)",
-            params![now, (*budget).max(0)],
-        )?,
-    );
-    Ok(removed)
 }
 
 /// Active work and permanent evidence that keep aged runtime keys in place.
@@ -977,7 +497,8 @@ fn age_runtime(tx: &Transaction, now: i64, after: i64) -> Result<(usize, i64, bo
         let remove = match aged_runtime(&key) {
             RuntimeRetention::Keep
             | RuntimeRetention::RemoveFinishedMetadata
-            | RuntimeRetention::RemoveFinishedLogin => false,
+            | RuntimeRetention::RemoveFinishedLogin
+            | RuntimeRetention::RemoveExpiredNoteConflict => false,
             RuntimeRetention::Remove(days) => {
                 old_enough(rowid, days) && !owners.keeps(tx, rowid, &key)?
             }
@@ -1191,6 +712,8 @@ impl Store {
                 count("group_mutations", "SELECT count(*),coalesce(sum(length(encrypted_request)+length(encrypted_receipts)),0) FROM group_mutations")?,
                 count("contact_mutations", "SELECT count(*),coalesce(sum(length(encrypted_request)+length(encrypted_receipts)),0) FROM contact_mutations")?,
                 count("message_forwards", "SELECT count(*),coalesce(sum(length(encrypted_request)+length(encrypted_receipts)),0) FROM message_forwards")?,
+                count("moment_comments", "SELECT count(*),coalesce(sum(length(encrypted_request)+length(client_id)),0) FROM moment_comments")?,
+                count("moment_posts", "SELECT count(*),coalesce(sum(length(encrypted_request)+length(client_id)),0) FROM moment_posts")?,
                 count("outgoing_recalls", "SELECT count(*),coalesce(sum(length(encrypted_request)),0) FROM outgoing_recalls")?,
                 count("message_recalls", "SELECT count(*),0 FROM message_recalls")?,
                 count("call_actions", "SELECT count(*),coalesce(sum(coalesce(length(encrypted_request),0)+coalesce(length(encrypted_reply),0)),0) FROM call_actions")?,
@@ -1224,7 +747,9 @@ impl Store {
                 ("contactMutationsAwaitingSync", "SELECT count(*) FROM contact_mutations c JOIN operations o ON o.id=c.operation_id WHERE json_extract(o.result_json,'$.profileProjection')='awaiting_contact_sync'"),
                 ("messageForwardsNeedReview", "SELECT count(*) FROM message_forwards WHERE phase='needs_review' AND length(encrypted_request)>0"),
                 ("messageForwardsAwaitingProfile", "SELECT count(*) FROM message_forwards f JOIN operations o ON o.id=f.operation_id WHERE json_extract(o.result_json,'$.profileProjection') IN ('pending','partial')"),
+                ("momentCommentsNeedReview", "SELECT count(*) FROM moment_comments WHERE phase='needs_review' AND length(encrypted_request)>0"),
                 ("recallsNeedReview", "SELECT count(*) FROM outgoing_recalls WHERE phase='needs_review' AND length(encrypted_request)>0"),
+                ("momentPostsNeedReview", "SELECT count(*) FROM moment_posts WHERE phase='needs_review' AND length(encrypted_request)>0"),
                 ("callsUnresolved", "SELECT count(*) FROM call_sessions WHERE state!='ended'"),
             ] {
                 unresolved.insert(name.to_owned(), db.query_row(sql, [], |r| r.get(0))?);
@@ -1295,17 +820,22 @@ impl Store {
 }
 
 #[cfg(test)]
+#[path = "retention_comment_tests.rs"]
+mod comment_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
-    fn fixture() -> (tempfile::TempDir, Store) {
+    pub(super) fn fixture() -> (tempfile::TempDir, Store) {
         let temp = tempfile::tempdir().unwrap();
         let store = Store::open(&temp.path().join("data")).unwrap();
         store.create_account("a").unwrap();
         (temp, store)
     }
     /// Run steps until none has work left, as maintenance does.
-    fn settle(store: &Store, now: i64) -> RetentionStep {
+    pub(super) fn settle(store: &Store, now: i64) -> RetentionStep {
         let mut total = RetentionStep::default();
         let mut after = 0;
         for _ in 0..1000 {
@@ -1318,10 +848,16 @@ mod tests {
         }
         panic!("retention did not settle");
     }
-    fn sql<T>(store: &Store, f: impl FnOnce(&mut Connection) -> Result<T>) -> T {
+    pub(super) fn sql<T>(store: &Store, f: impl FnOnce(&mut Connection) -> Result<T>) -> T {
         store.control("a", f).unwrap()
     }
-    fn payload_length(store: &Store, table: &str, column: &str, key: &str, id: &str) -> i64 {
+    pub(super) fn payload_length(
+        store: &Store,
+        table: &str,
+        column: &str,
+        key: &str,
+        id: &str,
+    ) -> i64 {
         sql(store, |db| {
             Ok(db.query_row(
                 &format!("SELECT length({column}) FROM {table} WHERE {key}=?1"),
@@ -1330,13 +866,13 @@ mod tests {
             )?)
         })
     }
-    fn error<T>(result: Result<T>) -> String {
+    pub(super) fn error<T>(result: Result<T>) -> String {
         match result {
             Ok(_) => panic!("expected an error"),
             Err(error) => error.to_string(),
         }
     }
-    fn operation(id: &str, kind: &str) -> Operation {
+    pub(super) fn operation(id: &str, kind: &str) -> Operation {
         let now = chrono::Utc::now().to_rfc3339();
         Operation {
             id: id.into(),
@@ -1494,7 +1030,7 @@ mod tests {
         assert_eq!(store.pending_sync("a").unwrap()[0].1, b"sealed batch");
         // A compacted batch still detects an exact repeat.
         assert!(!store
-            .stage_sync_if_new("a", "batch-0000", b"sealed batch", b"cursor")
+            .stage_sync_if_new("a", "batch-0000", b"sealed batch", b"cursor", "live")
             .unwrap());
         // After the receipt window only the compacted IDs go.
         settle(&store, now + 31 * DAY);
@@ -2873,7 +2409,7 @@ mod tests {
             store.put_runtime("a", "kept", b"value").unwrap();
             store
                 .control("a", |db| {
-                    db.execute_batch("DROP TABLE retired_keys;DROP TABLE message_forwards;PRAGMA user_version=14;")?;
+                    db.execute_batch("DROP TABLE retired_keys;DROP TABLE message_forwards;DROP TABLE moment_comments;DROP TABLE moment_posts;PRAGMA user_version=14;")?;
                     Ok(())
                 })
                 .unwrap();
@@ -3201,6 +2737,12 @@ mod tests {
             .put_runtime("a", "metadata-hydrated:meta-orphan", b"progress")
             .unwrap();
         store
+            .put_runtime("a", "metadata-unreadable:meta-open", b"passes")
+            .unwrap();
+        store
+            .put_runtime("a", "metadata-unreadable:meta-orphan", b"passes")
+            .unwrap();
+        store
             .put_runtime("a", &superseded_journal, b"sealed-old")
             .unwrap();
         store.put_runtime("a", &wal_skip_hashed, b"1").unwrap();
@@ -3217,6 +2759,14 @@ mod tests {
             .is_some());
         assert!(store
             .runtime("a", "metadata-hydrated:meta-orphan")
+            .unwrap()
+            .is_none());
+        assert!(store
+            .runtime("a", "metadata-unreadable:meta-open")
+            .unwrap()
+            .is_some());
+        assert!(store
+            .runtime("a", "metadata-unreadable:meta-orphan")
             .unwrap()
             .is_none());
 
@@ -3368,6 +2918,10 @@ mod tests {
             ),
             ("retention-day:2026-01-01".into(), Keep),
             ("forward-projection:fwd-op-1:0".into(), Keep),
+            (
+                format!("favorite-note-conflict:7:{}", "a".repeat(32)),
+                RemoveExpiredNoteConflict,
+            ),
         ] {
             assert_eq!(aged_runtime(&key), expected, "{key}");
         }

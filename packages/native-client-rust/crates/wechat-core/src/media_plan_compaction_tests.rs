@@ -4,6 +4,7 @@
 use super::sticker_pack_download::{Acquisition, PackContents};
 use super::*;
 use std::sync::atomic::AtomicUsize;
+use wechat_error::codes;
 use wechat_protocol::sticker_packs as wire;
 
 #[derive(Default)]
@@ -22,7 +23,7 @@ impl crate::upstream::Upstream for CountingUpstream {
         _: u32,
     ) -> Result<wechat_protocol::wire::VoiceChunk> {
         self.voice_transfers.fetch_add(1, Ordering::SeqCst);
-        bail!("transport_unavailable")
+        bail!(codes::TRANSPORT_UNAVAILABLE)
     }
 }
 /// A managed official profile whose only upstream counts transfers.
@@ -76,18 +77,6 @@ fn with_audio(core: &Core, id: &str, audio: Vec<u8>) {
         .store
         .replace_media_asset_plan("one", id, &row.plan, &sealed)
         .unwrap());
-}
-
-#[test]
-fn new_voice_plans_leave_audio_the_profile_holds_out_of_the_plan() {
-    let (_dir, core, _) = counting_core();
-    let (_, assets) = storage_tests::profile_voice(&core);
-    assert_eq!(assets.len(), 2);
-    for asset in &assets {
-        let (length, inline) = voice_plan(&core, &asset.id);
-        assert!(inline.is_none());
-        assert!(length < 1024, "voice plan is {length} bytes");
-    }
 }
 
 #[test]

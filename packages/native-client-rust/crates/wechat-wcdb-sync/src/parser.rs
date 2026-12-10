@@ -1251,7 +1251,7 @@ fn extract_tag_inner_balanced<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
     let open_end = elem.find('>')?;
     let close_tag = format!("</{tag}>");
     let content_end = elem.rfind(&close_tag)?;
-    if open_end + 1 <= content_end {
+    if open_end < content_end {
         Some(&elem[open_end + 1..content_end])
     } else {
         None

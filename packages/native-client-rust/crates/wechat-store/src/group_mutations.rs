@@ -1,6 +1,7 @@
 //! Per-step admission and sealed receipts for one-attempt account mutations.
 use super::*;
 use rusqlite::OptionalExtension;
+use wechat_error::codes;
 
 pub struct StoredGroupMutation {
     pub operation: Operation,
@@ -13,7 +14,7 @@ fn read(db: &Connection, account: &str, id: &str) -> Result<StoredGroupMutation>
     let (kind,state,result,created,updated,phase,step,request,receipts):(String,String,String,String,String,String,i64,Vec<u8>,Vec<u8>)=db.query_row(
         "SELECT o.kind,o.state,o.result_json,o.created_at,o.updated_at,g.phase,g.step,g.encrypted_request,g.encrypted_receipts FROM operations o JOIN group_mutations g ON o.id=g.operation_id WHERE o.id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?)))?;
     if kind != "group_mutation" {
-        bail!("group_operation_identity_conflict");
+        bail!(codes::GROUP_OPERATION_IDENTITY_CONFLICT);
     }
     Ok(StoredGroupMutation {
         operation: Operation {
@@ -33,21 +34,13 @@ fn read(db: &Connection, account: &str, id: &str) -> Result<StoredGroupMutation>
 }
 fn write(tx: &rusqlite::Transaction<'_>, op: &Operation) -> Result<()> {
     tx.execute("UPDATE operations SET state=?2,result_json=?3,updated_at=?4 WHERE id=?1 AND kind='group_mutation'",params![op.id,op.state,serde_json::to_string(&op.result)?,op.updated_at])?;
-    tx.execute(
-        "INSERT INTO events(kind,data_json,created_at)VALUES('operation.updated',?1,?2)",
-        params![
-            serde_json::to_string(
-                &serde_json::json!({"id":op.id,"kind":op.kind,"state":op.state})
-            )?,
-            op.updated_at
-        ],
-    )?;
+    crate::insert_event(tx, &OperationUpdatedEvent::of(op), &op.updated_at)?;
     crate::trim_events(tx)?;
     Ok(())
 }
 fn key_hash(key: &str) -> Result<String> {
     if key.is_empty() || key.len() > 200 || key.chars().any(char::is_control) {
-        bail!("invalid_group_idempotency_key");
+        bail!(codes::INVALID_GROUP_IDEMPOTENCY_KEY);
     }
     Ok(format!("{:x}", Sha256::digest(key.as_bytes())))
 }
@@ -86,7 +79,7 @@ impl Store {
                 return Ok(None);
             };
             if hash.is_some_and(|hash| hash != saved) {
-                bail!("idempotency_conflict");
+                bail!(codes::IDEMPOTENCY_CONFLICT);
             }
             Ok(Some(read(db, account, &id)?))
         })
@@ -106,7 +99,7 @@ impl Store {
             || request.is_empty()
             || receipts.is_empty()
         {
-            bail!("invalid_group_operation");
+            bail!(codes::INVALID_GROUP_OPERATION);
         }
         self.control(&op.account_id, |db| {
             let tx = db.transaction()?;
@@ -119,7 +112,7 @@ impl Store {
                 .optional()?;
             if let Some((id, saved)) = prior {
                 if saved != hash {
-                    bail!("idempotency_conflict");
+                    bail!(codes::IDEMPOTENCY_CONFLICT);
                 }
                 return Ok((read(&tx, &op.account_id, &id)?.operation, false));
             }
@@ -175,7 +168,7 @@ impl Store {
                     != Some(generation.as_bytes())
                 || value("logout-epoch")?.as_deref() != epoch
             {
-                bail!("authorization_generation_changed");
+                bail!(codes::AUTHORIZATION_GENERATION_CHANGED);
             }
             let mut op = record.operation;
             op.state = "running".into();
@@ -200,7 +193,7 @@ impl Store {
     ) -> Result<()> {
         self.control(account,|db|{
             let n=db.execute("UPDATE group_mutations SET phase='received',encrypted_receipts=?3 WHERE operation_id=?1 AND phase='submitting' AND step=?2",params![id,step,receipts])?;
-            if n!=1 {bail!("group_step_conflict");}Ok(())
+            if n!=1 {bail!(codes::GROUP_STEP_CONFLICT);}Ok(())
         })
     }
     pub fn advance_group_mutation(&self, op: &Operation, phase: &str, step: usize) -> Result<()> {
@@ -209,7 +202,9 @@ impl Store {
             let prior = read(&tx, &op.account_id, &op.id)?;
             let allowed = match prior.phase.as_str() {
                 "queued" => matches!(phase, "failed" | "cancelled" | "needs_review"),
-                "submitting" => phase == "needs_review",
+                // A settings change whose reply was lost is safe to repeat,
+                // so the core ends it as failed rather than for review.
+                "submitting" => matches!(phase, "needs_review" | "failed"),
                 "received" => matches!(phase, "queued" | "projecting" | "failed" | "needs_review"),
                 "projecting" => matches!(
                     phase,
@@ -226,7 +221,7 @@ impl Store {
                 || step < prior.step
                 || step > prior.step + 1
             {
-                bail!("invalid_group_transition");
+                bail!(codes::INVALID_GROUP_TRANSITION);
             }
             tx.execute(
                 "UPDATE group_mutations SET phase=?2,step=?3 WHERE operation_id=?1",
@@ -240,7 +235,7 @@ impl Store {
     pub fn cancel_group_mutation(&self, account: &str, id: &str) -> Result<Operation> {
         let mut record = self.group_mutation(account, id)?;
         if record.phase != "queued" || record.step != 0 {
-            bail!("operation_cannot_cancel");
+            bail!(codes::OPERATION_CANNOT_CANCEL);
         }
         record.operation.state = "cancelled".into();
         record.operation.updated_at = chrono::Utc::now().to_rfc3339();

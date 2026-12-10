@@ -105,20 +105,6 @@ pub(crate) fn response(bytes: &[u8]) -> Result<MessageRecallReply> {
     })
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-impl NativeClient {
-    /// Submit once without credential renewal, login fallback or automatic retry.
-    #[doc(hidden)]
-    pub(crate) fn recall_message_snapshot(
-        &self,
-        state: &mut AccountState,
-        recall: &MessageRecall,
-    ) -> Result<MessageRecallReply> {
-        let body = request(state, recall)?;
-        response(&self.authenticated_rpc(state, CGI, PATH, &body)?)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -151,24 +137,6 @@ mod tests {
             u32::MAX,
             1_800_000_000,
         )
-    }
-    #[test]
-    fn native_client_identity_uses_exact_peer_time_and_unsigned_local_id() {
-        assert_eq!(
-            MessageRecall::for_source(
-                "synthetic_room@chatroom".into(),
-                "20".into(),
-                u32::MAX,
-                u32::MAX
-            )
-            .client_message_id,
-            "synthetic_room@chatroom_4294967295_4294967295"
-        );
-        assert_eq!(
-            MessageRecall::for_source("peer_with_underscore".into(), "20".into(), 1, 100)
-                .client_message_id,
-            "peer_with_underscore_100_1"
-        );
     }
     #[test]
     fn native_recall_uses_source_fields_and_full_server_identity() {

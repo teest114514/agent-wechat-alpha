@@ -7,12 +7,13 @@ use anyhow::{bail, Context, Result};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha512;
+#[cfg(target_os = "macos")]
+use std::process::Command;
 use std::{
     collections::BTreeMap,
     fs,
     io::Read,
     path::{Path, PathBuf},
-    process::Command,
 };
 use zeroize::Zeroizing;
 
@@ -777,12 +778,12 @@ fn collect_dbs_matching_single_key(
         let path = entry.path();
         if path.is_dir() {
             collect_dbs_matching_single_key(root, &path, key_hex, out)?;
-        } else if path.extension().and_then(|e| e.to_str()) == Some("db") {
-            if verify_wcdb_first_page(&path, key_hex).unwrap_or(false) {
-                if let Ok(rel) = path.strip_prefix(root) {
-                    if let Some(rel_str) = rel.to_str() {
-                        out.insert(normalize_db_key(rel_str), key_hex.clone());
-                    }
+        } else if path.extension().and_then(|e| e.to_str()) == Some("db")
+            && verify_wcdb_first_page(&path, key_hex).unwrap_or(false)
+        {
+            if let Ok(rel) = path.strip_prefix(root) {
+                if let Some(rel_str) = rel.to_str() {
+                    out.insert(normalize_db_key(rel_str), key_hex.clone());
                 }
             }
         }

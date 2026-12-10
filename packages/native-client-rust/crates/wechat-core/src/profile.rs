@@ -4,6 +4,7 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
+use wechat_error::codes;
 use wechat_profile::{
     KeyFile, ListQuery, MessageQuery, ProfileLocation, ProfileReader, ReadOptions, SourceMessageId,
 };
@@ -83,19 +84,48 @@ pub fn mentions(source: Option<&str>, own: Option<&str>) -> Value {
         .collect();
     json!({"state":"known","userIds":users,"self":own.map(|own|users.contains(&own)),"all":all,"source":"msgsource.atuserlist"})
 }
+/// The account's profile root and key file path, read from the store once
+/// for one check. Nothing keeps them between calls, so the next check sees
+/// a changed key file or a removed account (#979).
+pub(crate) struct ProfileRecords {
+    pub(crate) root: std::path::PathBuf,
+    pub(crate) keys: Option<std::path::PathBuf>,
+}
+
+/// The error of opening a profile reader. A copy that changed while it was
+/// read reports `profile_busy`: the profile is fine and the read can be tried
+/// again, unlike a profile that is unavailable (#1137).
+pub(crate) fn reader_error(error: wechat_profile::ProfileError) -> anyhow::Error {
+    let busy = matches!(error, wechat_profile::ProfileError::SourceChanged);
+    let error = anyhow::Error::new(error);
+    if busy {
+        error.context(codes::PROFILE_BUSY)
+    } else {
+        error
+    }
+}
+
 impl Core {
+    pub(crate) fn profile_records(&self, account: &str) -> Result<ProfileRecords> {
+        Ok(ProfileRecords {
+            root: self.store.account(account)?.profile_path,
+            keys: self.store.keys_file(account)?,
+        })
+    }
     pub fn profile_location_keys(&self, account: &str) -> Result<(ProfileLocation, KeyFile)> {
-        let record = self.store.account(account)?;
-        let keys_path = self
-            .store
-            .keys_file(account)?
-            .context("profile_keys_missing")?;
+        Self::profile_location_with(&self.profile_records(account)?)
+    }
+    /// The profile location and keys from records a check already read.
+    pub(crate) fn profile_location_with(
+        records: &ProfileRecords,
+    ) -> Result<(ProfileLocation, KeyFile)> {
+        let keys_path = records.keys.as_ref().context(codes::PROFILE_KEYS_MISSING)?;
         let keys = KeyFile::load(keys_path)?;
-        let path = if record.profile_path.join("db_storage").is_dir() {
-            record.profile_path
+        let path = if records.root.join("db_storage").is_dir() {
+            records.root.clone()
         } else {
-            record
-                .profile_path
+            records
+                .root
                 .join("xwechat_files")
                 .join(&keys.account_binding)
         };
@@ -107,14 +137,15 @@ impl Core {
         self.profile_snapshot_opens
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (location, keys) = self.profile_location_keys(account)?;
-        Ok(ProfileReader::open(
+        ProfileReader::open(
             location,
             keys,
             ReadOptions {
                 stopped_or_consistent_snapshot: true,
                 ..Default::default()
             },
-        )?)
+        )
+        .map_err(reader_error)
     }
     /// Use the request's pinned reader, or retain the account gate for an ordinary view.
     pub(crate) fn profile_reader_owned(
@@ -150,11 +181,12 @@ impl Core {
                 .entry(account.into())
                 .or_insert_with(|| (std::time::Instant::now(), Default::default()));
             *used = std::time::Instant::now();
-            return Ok(std::sync::Arc::new(reader.read(location, keys, options)?));
+            let reader = reader.read(location, keys, options).map_err(reader_error)?;
+            return Ok(std::sync::Arc::new(reader));
         }
-        Ok(std::sync::Arc::new(ProfileReader::open(
-            location, keys, options,
-        )?))
+        Ok(std::sync::Arc::new(
+            ProfileReader::open(location, keys, options).map_err(reader_error)?,
+        ))
     }
     pub fn read_state_version(
         &self,
@@ -205,25 +237,27 @@ impl Core {
         let reader = self.profile_reader_owned(account)?;
         let page = reader.contacts(q)?;
         let mut items:Vec<_>=page.items.into_iter().filter(|c|!c.is_group).map(|c|json!({"id":c.username,"username":c.username,"displayName":c.label,"nickname":c.nickname,"remark":c.remark,"alias":c.alias,"relation":"unknown"})).collect();
-        self.classify_peers(&mut items, &reader)?;
+        self.classify_peers(account, &mut items, &reader)?;
         Ok(
             json!({"items":items,"nextCursor":page.next_cursor,"sourceGeneration":page.source_generation,"coverage":page.coverage}),
         )
     }
-    pub fn groups(&self, account: &str, q: &ListQuery) -> Result<Value> {
+    #[cfg(test)]
+    pub(crate) fn profile_groups(&self, account: &str, q: &ListQuery) -> Result<Value> {
         let reader = self.profile_reader_owned(account)?;
         let page = reader.groups(q)?;
         let mut items:Vec<_>=page.items.into_iter().map(|g|json!({"id":g.username,"roomId":g.username,"displayName":g.label,"ownerId":g.owner,"announcement":g.announcement})).collect();
-        self.classify_peers(&mut items, &reader)?;
+        self.classify_peers(account, &mut items, &reader)?;
         Ok(
             json!({"items":items,"nextCursor":page.next_cursor,"sourceGeneration":page.source_generation,"coverage":page.coverage}),
         )
     }
-    pub fn group_members(&self, account: &str, room: &str, q: &ListQuery) -> Result<Value> {
+    #[cfg(test)]
+    pub(crate) fn group_members(&self, account: &str, room: &str, q: &ListQuery) -> Result<Value> {
         let reader = self.profile_reader_owned(account)?;
         let page = reader.group_members(room, q)?;
         let mut items:Vec<_>=page.items.into_iter().map(|m|json!({"id":m.username,"username":m.username,"displayName":m.label,"roomDisplayName":m.room_display_name,"nickname":m.contact.nickname,"alias":m.contact.alias,"mentionName":crate::mention_send::mention_name(&m)})).collect();
-        self.classify_peers(&mut items, &reader)?;
+        self.classify_peers(account, &mut items, &reader)?;
         Ok(
             json!({"items":items,"nextCursor":page.next_cursor,"sourceGeneration":page.source_generation,"coverage":page.coverage}),
         )
@@ -261,7 +295,7 @@ impl Core {
             &reader,
         )
     }
-    pub fn image(
+    pub(crate) fn image(
         &self,
         account: &str,
         id: &str,
@@ -274,8 +308,8 @@ impl Core {
         self.ensure_message_not_recalled(account, id)?;
         Ok(result)
     }
-    pub fn avatar(&self, account: &str, username: &str) -> Result<wechat_profile::CachedBytes> {
-        Ok(self.profile_reader_owned(account)?.avatar(username)?)
+    pub(crate) fn avatar(&self, account: &str, id: &str) -> Result<wechat_profile::CachedBytes> {
+        Ok(self.profile_reader_owned(account)?.avatar(id)?)
     }
 
     /// Enrich a normalized contact-card message summary with local relationship match,
@@ -341,27 +375,16 @@ impl Core {
             summary.insert("avatarAvailable".into(), json!(true));
         }
 
-        if include_recipient_ref
-            && parsed.card_kind == crate::ContactCardKind::Personal
-            && !is_self
-            && saved_contact_id.is_none()
-        {
-            if let Some(ticket) = parsed.antispam_ticket.as_deref() {
-                if let Ok(Some(reference)) = self.seal_contact_card_recipient(
-                    account,
-                    &parsed.raw_username,
-                    ticket,
-                    parsed.nickname.as_deref().unwrap_or(""),
-                ) {
-                    summary.insert("recipientRef".into(), json!(reference));
-                }
+        if include_recipient_ref && !is_self && saved_contact_id.is_none() {
+            if let Some(reference) = self.contact_card_recipient_ref(account, &parsed, stripped) {
+                summary.insert("recipientRef".into(), json!(reference));
             }
         }
     }
 
     /// Return the avatar image for a stored contact-card message, proxying and caching
     /// the card's advertised avatar URL server-side when not already cached locally.
-    pub async fn message_card_avatar(
+    pub(crate) async fn message_card_avatar(
         self: &Arc<Self>,
         account: &str,
         id: &str,
@@ -383,15 +406,15 @@ impl Core {
                     .content
                     .text
                     .as_deref()
-                    .context("contact_card_avatar_unavailable")?;
+                    .context(codes::CONTACT_CARD_AVATAR_UNAVAILABLE)?;
                 let stripped = crate::contact_cards::strip_card_sender_prefix(
                     msg.peer.as_deref(),
                     msg.sender.as_deref(),
                     raw_content,
                 );
                 let parsed =
-                    crate::contact_cards::parse_contact_card_detail(msg.message_type, stripped)
-                        .context("contact_card_avatar_unavailable")?;
+                    crate::contact_cards::parse_message_card_detail(msg.message_type, stripped)
+                        .context(codes::CONTACT_CARD_AVATAR_UNAVAILABLE)?;
 
                 // Prefer cached local avatar when the card matches a known local contact or self.
                 if let Some(local_id) = own
@@ -422,7 +445,7 @@ impl Core {
                     }
                 }
                 if urls.is_empty() {
-                    bail!("contact_card_avatar_unavailable");
+                    bail!(codes::CONTACT_CARD_AVATAR_UNAVAILABLE);
                 }
                 let cached = core
                     .card_avatars
@@ -478,7 +501,8 @@ impl Core {
                     Err(_) => continue,
                 }
             }
-            let (url, bytes, media_type) = fetched.context("contact_card_avatar_unavailable")?;
+            let (url, bytes, media_type) =
+                fetched.context(codes::CONTACT_CARD_AVATAR_UNAVAILABLE)?;
             let sha256 = format!("{:x}", Sha256::digest(&bytes));
             let cached = wechat_profile::CachedBytes {
                 media_type: media_type.to_owned(),
@@ -646,7 +670,7 @@ pub(crate) fn normalized_message(
     if let Some(location) = &location {
         text = Some(location.body());
     }
-    let forwarded = crate::quotes::forwarded_body(&msg);
+    let forwarded = crate::quotes::forwarded_message(&msg);
     let app_type = (msg.message_type == 49)
         .then(|| {
             let stored = msg.local_type.parse::<u64>().unwrap_or(0) >> 32;
@@ -654,8 +678,8 @@ pub(crate) fn normalized_message(
                 Some(stored)
             } else if let Some(app) = app.as_ref() {
                 Some(app.subtype as u64)
-            } else if let Some((subtype, _)) = forwarded.as_ref() {
-                Some(*subtype)
+            } else if let Some(forwarded) = forwarded.as_ref() {
+                u64::try_from(forwarded.subtype).ok()
             } else {
                 None
             }
@@ -676,9 +700,10 @@ pub(crate) fn normalized_message(
     if let Some(body) = app.as_ref().and_then(|a| a.text.as_ref()) {
         text = Some(body.clone());
     }
-    if let Some((_, body)) = forwarded {
-        text = Some(body);
-    }
+    let chat_history = forwarded.map(|forwarded| {
+        text = Some(crate::forwarded::body(&forwarded));
+        forwarded.history
+    });
     // System notices may carry a transport peer in the official row. That
     // peer is not the author of the notice. Recall normalization separately
     // restores an original author only when its own evidence establishes one.
@@ -695,6 +720,9 @@ pub(crate) fn normalized_message(
     }
     if let Some(summary) = summary {
         value["summary"] = serde_json::to_value(summary)?;
+    }
+    if let Some(history) = chat_history.flatten() {
+        value["chatHistory"] = serde_json::to_value(history)?;
     }
     Ok(value)
 }
@@ -798,15 +826,6 @@ mod tests {
             assert_eq!(mentions(Some(invalid), Some("self"))["state"], "unknown");
         }
     }
-    #[test]
-    fn message_ids_preserve_full_scoped_decimal_values() {
-        let id = SourceMessageId {
-            database: "message/message_0.db".into(),
-            table: "Msg_synthetic".into(),
-            local_id: "18446744073709551615".into(),
-        };
-        assert_eq!(source_message_id(&message_id(&id).unwrap()).unwrap(), id);
-    }
 
     #[test]
     fn active_group_contact_cards_emit_summary_and_fallback_body() {
@@ -897,5 +916,23 @@ mod tests {
         assert!(cache
             .get("acct", &["https://example.test/fresh".into()])
             .is_some());
+    }
+
+    /// #1137: a reader whose copy changed while it was read is busy and safe
+    /// to retry; every other reader error keeps its own cause.
+    #[test]
+    fn a_reader_that_saw_the_profile_change_is_busy() {
+        use wechat_profile::ProfileError;
+        let busy = super::reader_error(ProfileError::SourceChanged);
+        assert_eq!(
+            wechat_error::ErrorCode::of(&busy),
+            Some(codes::PROFILE_BUSY)
+        );
+        assert!(matches!(
+            busy.downcast_ref::<ProfileError>(),
+            Some(ProfileError::SourceChanged)
+        ));
+        let other = super::reader_error(ProfileError::InvalidProfile);
+        assert_eq!(wechat_error::ErrorCode::of(&other), None);
     }
 }

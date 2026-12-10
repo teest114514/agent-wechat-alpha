@@ -1,131 +1,61 @@
-import {
-  FriendRequests,
-  contactSelectionKey,
-  useContactRequests,
-  type ContactCardTarget,
-  type RequestSelection,
-} from "./contact-requests.tsx";
+import { FriendRequests, contactSelectionKey, useContactRequests, type ContactCardTarget, type RequestSelection } from "./contact-requests.tsx";
 import { ContactDetailDialog } from "./contact-detail-dialog.tsx";
 import { OmniSearch } from "./omni-search.tsx";
 import "./contact-requests.css";
-import { ConversationRow } from "./conversation-row.tsx";
-import { ConversationFilterBar } from "./conversation-filter-bar.tsx";
+import { ChatsRail, ChatsSidebar } from "./chat-sidebar.tsx";
 import { conversationUnreadCounts, savedConversationCategories } from "./conversation-filters.ts";
-import { richText, t, useLanguage } from "./i18n.ts";
-import {
-  SupportPrompt,
-  SupportSettingsLinks,
-  useSupportIssueUrl,
-  useSupportPrompt,
-} from "./support-prompt.tsx";
-import {
-  desktop,
-  desktopCallActions,
-  desktopConnect,
-  desktopHubStatus,
-  desktopInvoke,
-  desktopNotifications,
-  installDesktopLinks,
-  type DesktopSession,
-  type LocalHubStatus,
-} from "./desktop.ts";
-import { DesktopWelcome, DesktopPreferences } from "./desktop-ui.tsx";
-import { LocalCacheSettings } from "./local-cache-settings.tsx";
+import { t, useLanguage } from "./i18n.ts";
+import { SupportPrompt, useSupportIssueUrl, useSupportPrompt } from "./support-prompt.tsx";
+import { desktop, desktopConnect, desktopHubStatus, desktopInvoke, installDesktopLinks, type DesktopSession, type LocalHubStatus } from "./desktop.ts";
+import { useDesktopActions } from "./desktop-actions.ts";
+import { DesktopWelcome } from "./desktop-ui.tsx";
 import { createRoot } from "react-dom/client";
-import {
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  useSyncExternalStore,
-  type CSSProperties,
-  type PointerEvent as ReactPointerEvent,
-} from "react";
-import {
-  NativeApiError,
-  type MessageForwardMode,
-  type NativeMessage,
-} from "@agent-wechat/shared";
-import {
-  bootstrap,
-  control,
-  type Connection,
-} from "./connection.ts";
-import {
-  accountDisplayName,
-  readableError,
-  type Account,
-} from "./session.ts";
-import { Button, ErrorNotice, Icon, LanguageSelect, Logo, Welcome } from "./ui.tsx";
-import { PendingAttachments } from "./media.tsx";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from "react";
+import { NativeApiError, type NativeMessage } from "@agent-wechat/shared";
+import { bootstrap, type Connection } from "./connection.ts";
+import { SimulatorTools } from "./simulator-tools.tsx";
+import { readableError, type Account } from "./session.ts";
 import { messageDate as date, messageTime as time } from "./message-time.ts";
-import { AttachmentPicker, AttachmentTray } from "./attachment-picker.tsx";
-import { StickerPicker, StickerDraftPreview, waitStickerJob, type StickerDraft } from "./stickers.tsx";
-import {
-  ContactCardPicker,
-  ContactCardDraftPreview,
-  ShareContactCardDialog,
-  waitContactCardSend,
-} from "./contact-cards.tsx";
-import {
-  shouldResetContactCardSendKey,
-  type ContactCardDraft,
-  type ShareCardAttempt,
-  type ShareCardTarget,
-} from "./contact-card-helpers.ts";
+import { ErrorNotice, Welcome } from "./ui.tsx";
+import { useContactCardDrafts, useStickerDrafts } from "./composer-drafts.ts";
+import { ShareContactCardDialog } from "./contact-cards.tsx";
+import type { ShareCardAttempt, ShareCardTarget } from "./contact-card-helpers.ts";
 import { sendAttachmentBatch } from "./attachment-drafts.ts";
-import { ComposerHelp } from "./composer-help.tsx";
-import { ConversationAvatar, HubAvatar } from "./avatars.tsx";
 import { conversationName } from "./thread-preview.ts";
-import { AccountSettings, ProfileDialog } from "./account-settings.tsx";
+import { AccountChooser } from "./account-chooser.tsx";
+import { SettingsDialog } from "./settings-dialog.tsx";
+import { AccountMenu } from "./account-menu.tsx";
 import { NewChat } from "./new-chat.tsx";
 import { PhotoViewer } from "./photo-viewer.tsx";
 import { router, useHash, useRoute } from "./router.ts";
-import {
-  formatRoute,
-  isChatsRoute,
-  isViewRoute,
-  parseRoute,
-  type ChatsRoute,
-  type Route,
-  type ViewRoute,
-} from "./routes.ts";
+import { formatRoute, isChatsRoute, isViewRoute, parseRoute, type ChatsRoute, type Route, type ViewRoute } from "./routes.ts";
 import { conversationAvailable } from "./route-targets.ts";
 import { RouteMessage } from "./route-message.tsx";
 import { ReplyContext } from "./reply-context.ts";
 import { canReply } from "./reply.ts";
 import { ForwardContext } from "./forward-context.ts";
-import { canForwardMessage, type ForwardAttempt } from "./forward-helpers.ts";
-import { ForwardMessagesDialog, ForwardSelectionBar } from "./forward-messages.tsx";
+import { DownloadMessagesDialog } from "./download-messages.tsx";
+import { ForwardMessagesDialog } from "./forward-messages.tsx";
+import { useMessageSelection } from "./message-selection.ts";
 import { ConversationNavigation } from "./conversation-navigation.tsx";
-import {
-  ConversationScroll,
-  ConversationItem,
-} from "./conversation-scroll.tsx";
 import "./style.css";
 import "./onboarding.css";
 import "./client.css";
 import "./calls/calls.css";
-import {
-  CallHeaderActions,
-  CallInlineBanners,
-  CallStage,
-  CallWorkspaceChrome,
-} from "./calls/call-stage.tsx";
-import {
-  clampSplitChatWidth,
-  readSavedSplitWidth,
-  saveSplitWidth,
-} from "./calls/call-layout.ts";
+import { ChatHeader } from "./chat-header.tsx";
+import { ChatBanners } from "./chat-banners.tsx";
+import { CallStage } from "./calls/call-stage.tsx";
+import { CallInlineBanners, CallWorkspaceChrome } from "./calls/call-workspace.tsx";
+import { clampSplitChatWidth, readSavedSplitWidth } from "./calls/call-layout.ts";
+import { CallSplitResizer } from "./calls/call-split-resizer.tsx";
 import type { CallControllerState } from "./calls/call-controller.ts";
 const NOOP_SUBSCRIBE = () => () => {};
 const NULL_CALL_SNAPSHOT = (): CallControllerState | null => null;
-import { MentionEditor } from "./mention-editor.tsx";
-import { allMentionProblem, canMentionAll, removeAllMentions, validMentionTokens, type MentionToken } from "./mentions.ts";
+import { canMentionAll, validMentionTokens, type MentionToken } from "./mentions.ts";
 import * as alpha from "./alpha/index.ts";
 import { ConnectionForm, Login } from "./login.tsx";
-import { Message, MessageDate, Pending, ReplyPreview, SearchResults } from "./chat-message.tsx";
+import { ChatComposer } from "./chat-composer.tsx";
+import { ConversationMessages } from "./conversation-messages.tsx";
 import { Details } from "./conversation-details.tsx";
 const EMPTY_MENTIONS: MentionToken[] = [];
 
@@ -166,7 +96,7 @@ function homeRoute(connection: Connection, accounts: Account[]): Exclude<Route, 
     : { name: "accounts", server };
 }
 function App() {
-  useEffect(() => desktop ? installDesktopLinks() : undefined, []);
+  useEffect(() => (desktop ? installDesktopLinks() : undefined), []);
   const [connection, setConnection] = useState<Connection | null>(null);
   const [starting, setStarting] = useState(true);
   // Choosing a hub is a view of the address, so Back returns from it.
@@ -177,7 +107,7 @@ function App() {
   const reportStartupReady = alpha.useStartupReady(starting, error, connection, changingHub);
   useEffect(() => {
     let cancelled = false;
-    void (desktop ? desktopInvoke<DesktopSession | null>("desktop_bootstrap").then((session) => session ? desktopConnect(session) : null) : bootstrap())
+    void (desktop ? desktopInvoke<DesktopSession | null>("desktop_bootstrap").then((session) => (session ? desktopConnect(session) : null)) : bootstrap())
       .then((value) => {
         if (cancelled) {
           value?.close();
@@ -207,10 +137,7 @@ function App() {
     [connection],
   );
   useEffect(() => {
-    document.body.classList.toggle(
-      "onboarding-active",
-      !connection || changingHub,
-    );
+    document.body.classList.toggle("onboarding-active", !connection || changingHub);
   }, [connection, changingHub]);
   const [connectionEpoch, setConnectionEpoch] = useState(0);
   function connected(value: Connection) {
@@ -242,11 +169,7 @@ function App() {
         error={error}
         onConnect={connected}
         initialEndpoint={connection?.endpoint}
-        onBack={
-          connection
-            ? () => router.back(homeRoute(connection, connection.session.snapshot().accounts))
-            : undefined
-        }
+        onBack={connection ? () => router.back(homeRoute(connection, connection.session.snapshot().accounts)) : undefined}
       />
     );
   return (
@@ -322,86 +245,16 @@ function Client({
     if (text) setNotice({ text, hash: formatRoute(to) });
     router.replace(to);
   }
-  const account =
-    intent.name !== "accounts" ? state.accounts.find((item) => item.id === intent.account) : undefined;
+  const account = intent.name !== "accounts" ? state.accounts.find((item) => item.id === intent.account) : undefined;
   const screen: "accounts" | "login" | "chats" | "opening" =
-    intent.name === "accounts"
-      ? "accounts"
-      : !account
-      ? "opening"
-      : !account.authenticated || signingIn === account.id
-      ? "login"
-      : "chats";
+    intent.name === "accounts" ? "accounts" : !account ? "opening" : !account.authenticated || signingIn === account.id ? "login" : "chats";
   alpha.useClientStartupReady(screen, state.account, account?.id, onStartupReady);
   useEffect(() => {
     if (own) return;
     const home = homeRoute(connection, state.accounts);
     fallBack(requested && requested.name !== "servers" ? t("main.linkForDifferentHub") : null, home);
   }, [own, address]);
-  useEffect(() => {
-    if (!desktop) return;
-    const stopMessages = desktopNotifications(connection, (route) => router.push(route));
-    let cancelPendingAnswer: (() => void) | null = null;
-    const stopCalls = desktopCallActions(connection, (action) => {
-      cancelPendingAnswer?.();
-      cancelPendingAnswer = null;
-      router.push({
-        name: "chat",
-        server: connection.serverId,
-        account: action.accountId,
-        thread: action.peerId,
-      });
-      const isAuthenticated = connection.session
-        .snapshot()
-        .accounts.some((item) => item.id === action.accountId && item.authenticated);
-      if (!isAuthenticated) return;
-      const controller = connection.calls(action.accountId);
-      controller.start();
-      if (action.action === "answer") {
-        const answerOptions = { cameraEnabled: action.callType === "video" };
-        const tryAnswer = (): boolean => {
-          const snap = controller.snapshot();
-          if (
-            snap.currentCall ||
-            snap.status === "disabled" ||
-            snap.status === "unavailable"
-          ) {
-            return true;
-          }
-          if (
-            snap.status === "ready" &&
-            !snap.actionPending &&
-            snap.currentOffer?.callId === action.callId
-          ) {
-            void controller.answerOffer(answerOptions);
-            return true;
-          }
-          return false;
-        };
-        if (!tryAnswer()) {
-          const unsub = controller.subscribe(() => {
-            if (tryAnswer()) {
-              cancelPendingAnswer?.();
-              cancelPendingAnswer = null;
-            }
-          });
-          const timer = setTimeout(() => {
-            cancelPendingAnswer?.();
-            cancelPendingAnswer = null;
-          }, 6000);
-          cancelPendingAnswer = () => {
-            clearTimeout(timer);
-            unsub();
-          };
-        }
-      }
-    });
-    return () => {
-      cancelPendingAnswer?.();
-      stopMessages();
-      stopCalls();
-    };
-  }, [connection]);
+  useDesktopActions(connection);
   // The list can be older than the link: check the hub before calling an account unknown.
   const unknownAccount = intent.name !== "accounts" && !account ? intent.account : null;
   useEffect(() => {
@@ -429,8 +282,7 @@ function Client({
   }, [screen, account?.id]);
   // The sign-in address of an account that is signed in leads to its chats.
   useEffect(() => {
-    if (intent.name === "login" && screen === "chats")
-      router.replace({ name: "chats", server: serverId, account: intent.account });
+    if (intent.name === "login" && screen === "chats") router.replace({ name: "chats", server: serverId, account: intent.account });
   }, [hash, screen]);
   const wanted = screen === "chats" && account ? account.id : null;
   const activation = useRef<{ connection: Connection; account: string } | null>(null);
@@ -443,11 +295,7 @@ function Client({
       if (connection.cache.lastAccount() !== wanted) connection.cache.rememberAccount(wanted);
       return;
     }
-    if (
-      activation.current?.connection === connection &&
-      activation.current.account === wanted
-    )
-      return;
+    if (activation.current?.connection === connection && activation.current.account === wanted) return;
     activation.current = { connection, account: wanted };
     void session.activate(wanted, "thread" in intent ? intent.thread : undefined).catch((e) => {
       setError(readableError(e));
@@ -468,18 +316,9 @@ function Client({
     setBusy(true);
     setError("");
     try {
-      const id = simulator
-        ? `account-${crypto.randomUUID().slice(0, 8)}`
-        : undefined;
+      const id = simulator ? `account-${crypto.randomUUID().slice(0, 8)}` : undefined;
       let number = 1;
-      while (
-        state.accounts.some(
-          (item) =>
-            item.alias === `account-${number}` ||
-            item.id === `account-${number}`,
-        )
-      )
-        number++;
+      while (state.accounts.some((item) => item.alias === `account-${number}` || item.id === `account-${number}`)) number++;
       const result = await session.client.createAccount({
         id,
         alias: `account-${number}`,
@@ -510,10 +349,11 @@ function Client({
   if (screen === "login" && account)
     return (
       <Welcome simulator={simulator}>
-        {state.signInRequired === account.id && (
-          <ErrorNotice>{t("main.wechatSignedOutSignAgain")}</ErrorNotice>
-        )}
-        <alpha.LoginEntry Login={Login} profile={account} signInRequired={state.signInRequired}
+        {state.signInRequired === account.id && <ErrorNotice>{t("main.wechatSignedOutSignAgain")}</ErrorNotice>}
+        <alpha.LoginEntry
+          Login={Login}
+          profile={account}
+          signInRequired={state.signInRequired}
           key={account.id}
           connection={connection}
           // Only the sign-in page itself starts a sign-in: the person opened it
@@ -527,8 +367,7 @@ function Client({
           }}
           signedIn={async () => {
             const accounts = await session.accounts();
-            if (!accounts.some((item) => item.id === account.id && item.authenticated === true))
-              throw new NativeApiError(409, "auth_required");
+            if (!accounts.some((item) => item.id === account.id && item.authenticated === true)) throw new NativeApiError(409, "auth_required");
             setSigningIn(null);
           }}
         />
@@ -538,109 +377,21 @@ function Client({
     const shown = notice?.hash === hash ? notice.text : "";
     return (
       <Welcome simulator={simulator}>
-        <div className="welcome-heading">
-          <h1>
-            {state.accounts.length
-              ? t("main.chooseAccount")
-              : t("main.signWechat")}
-          </h1>
-          {!state.accounts.length && (
-            <p>
-              {simulator
-                ? t("main.createSyntheticAccountTryConnected")
-                : t("main.addWechatAccountGetStarted")}
-            </p>
-          )}
-        </div>
-        {state.signInRequired && (
-          <ErrorNotice>
-            {t("main.wechatSignedOutSignAgain")}
-          </ErrorNotice>
-        )}
-        {localHubBanner && (
-          <ErrorNotice>
-            {localHubBanner}{" "}
-            <button
-              type="button"
-              className="text-button"
-              onClick={() => disconnect(true)}
-            >
-              {t("main.troubleshoot")}
-            </button>
-          </ErrorNotice>
-        )}
-        {shown && <ErrorNotice>{shown}</ErrorNotice>}
-        <div className="login-accounts">
-          {state.accounts.map((a) => alpha.renderAccountChoice(connection, a, (
-            <div className="profile-row">
-              <button
-                className="login-account"
-                disabled={busy}
-                onClick={() => void open(a)}
-              >
-                <HubAvatar
-                  connection={connection}
-                  account={a.id}
-                  username={a.ownUsername}
-                  name={accountDisplayName(a)}
-                />
-                <span>
-                  <strong>{accountDisplayName(a)}</strong>
-                  <small>
-                    {a.authenticated
-                      ? t("main.openChats")
-                      : t("main.signWechat")}
-                  </small>
-                </span>
-                <Icon name="chevron" />
-              </button>
-              <button
-                className="profile-manage"
-                aria-label={t("main.manage", { value: accountDisplayName(a) })}
-                title={t("main.manageProfile")}
-                disabled={busy}
-                onClick={() => setManaged(a.id)}
-              >
-                <Icon name="settings" />
-              </button>
-            </div>
-          )))}
-        </div>
-        {managed && state.accounts.some((a) => a.id === managed) && (
-          <ProfileDialog
-            connection={connection}
-            account={state.accounts.find((a) => a.id === managed)!}
-            close={() => setManaged(null)}
-            signedOut={() => {
-              session.deactivate(managed);
-              setManaged(null);
-            }}
-            removed={() => {
-              session.deactivate(managed);
-              void connection.clearCache(managed);
-              setManaged(null);
-            }}
-            signedIn={() => {
-              const a = state.accounts.find((a) => a.id === managed);
-              setManaged(null);
-              if (a) void open(a);
-            }}
-          />
-        )}
-        {error && <ErrorNotice>{error}</ErrorNotice>}
-        <button
-          className="continue-button"
-          disabled={busy}
-          onClick={() => void add()}
-        >
-          {busy
-            ? t("main.opening")
-            : t("main.addWechatAccount")}{" "}
-          <Icon name="plus" />
-        </button>
-        <button className="quiet-button" onClick={() => disconnect(false)}>
-          {t("main.connectDifferentAgentWechatHub")}
-        </button>
+        <AccountChooser
+          connection={connection}
+          session={session}
+          state={state}
+          simulator={simulator}
+          busy={busy}
+          error={error}
+          shown={shown}
+          localHubBanner={localHubBanner}
+          managed={managed}
+          setManaged={setManaged}
+          open={open}
+          add={add}
+          disconnect={disconnect}
+        />
       </Welcome>
     );
   }
@@ -704,9 +455,9 @@ function Chats({
   const [focusTroubleshoot, setFocusTroubleshoot] = useState(false);
   const savedView = state.account ? connection.cache.view(state.account) : {};
   const [query] = useState("");
-  const [omniScope,setOmniScope]=useState<string|null>(null);
-  const [requestSelection,setRequestSelection]=useState<RequestSelection|null>(null);
-  const requests=useContactRequests(connection,state.account!);
+  const [omniScope, setOmniScope] = useState<string | null>(null);
+  const [requestSelection, setRequestSelection] = useState<RequestSelection | null>(null);
+  const requests = useContactRequests(connection, state.account!);
   const callController = state.account ? connection.calls(state.account) : null;
   const callState = useSyncExternalStore(
     callController ? callController.subscribe : NOOP_SUBSCRIBE,
@@ -745,11 +496,15 @@ function Chats({
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
   }, []);
-  useEffect(()=>{setOmniScope(null);setRequestSelection(null);setGroupCallPicker(null);setCallInviteOpen(false);setCallSplitChat(false);},[state.account,connection]);
+  useEffect(() => {
+    setOmniScope(null);
+    setRequestSelection(null);
+    setGroupCallPicker(null);
+    setCallInviteOpen(false);
+    setCallSplitChat(false);
+  }, [state.account, connection]);
   const ownedCall = callState?.currentCall?.ownedByThisClient ? callState.currentCall : null;
-  const callStageOpen =
-    !!ownedCall &&
-    (callState?.presentationMode === "theater" || callState?.presentationMode === "fullscreen");
+  const callStageOpen = !!ownedCall && (callState?.presentationMode === "theater" || callState?.presentationMode === "fullscreen");
   const callTargetThreadId = ownedCall?.groupId ?? callState?.activePeerId ?? null;
   useEffect(() => {
     if (!callStageOpen) setCallSplitChat(false);
@@ -762,9 +517,7 @@ function Chats({
     window.addEventListener("resize", onResize);
     return () => window.removeEventListener("resize", onResize);
   }, [callSplitChat]);
-  const [categories, setCategories] = useState(() =>
-    savedConversationCategories(state.account ? connection.cache.view(state.account) : {}),
-  );
+  const [categories, setCategories] = useState(() => savedConversationCategories(state.account ? connection.cache.view(state.account) : {}));
   const [accountMenu, setAccountMenu] = useState(false);
   const alphaPanels = alpha.usePanels(setAccountMenu);
   const wcdb = alpha.useWcdbThreadOverlay(connection, state, { date, time });
@@ -808,12 +561,7 @@ function Chats({
     const narrow = window.matchMedia("(max-width: 720px)");
     const report = () => {
       const focusedThread =
-        section === "chats" &&
-        (!narrow.matches || mobile) &&
-        !settings &&
-        !newChat &&
-        !accountMenu &&
-        (!callStageOpen || callSplitActive)
+        section === "chats" && (!narrow.matches || mobile) && !settings && !newChat && !accountMenu && (!callStageOpen || callSplitActive)
           ? state.selected
           : null;
       void desktopInvoke("notifications_context", {
@@ -826,11 +574,13 @@ function Chats({
     };
     report();
     narrow.addEventListener("change", report);
-    return () => { narrow.removeEventListener("change", report); void desktopInvoke("notifications_context", { focus: null }); };
+    return () => {
+      narrow.removeEventListener("change", report);
+      void desktopInvoke("notifications_context", { focus: null });
+    };
   }, [connection, state.account, state.selected, section, mobile, settings, newChat, accountMenu, callStageOpen, callSplitActive]);
   useEffect(() => {
-    if (state.account)
-      connection.cache.saveView(state.account, { section, categories });
+    if (state.account) connection.cache.saveView(state.account, { section, categories });
   }, [connection, state.account, section, categories]);
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const draftsNow = useRef(drafts);
@@ -838,14 +588,10 @@ function Chats({
   const [mentionDrafts, setMentionDrafts] = useState<Record<string, MentionToken[]>>({});
   const [mentionProblems, setMentionProblems] = useState<Record<string, boolean>>({});
   const [mentionOpen, setMentionOpen] = useState(0);
-  const [replyDrafts, setReplyDrafts] = useState<Record<string, NativeMessage>>(
-    {},
-  );
+  const [replyDrafts, setReplyDrafts] = useState<Record<string, NativeMessage>>({});
   const [draftReady, setDraftReady] = useState("");
   const [quoteRestoring, setQuoteRestoring] = useState(false);
-  const pendingQuote = useRef<
-    { messageId: string; serverId: string } | undefined
-  >(undefined);
+  const pendingQuote = useRef<{ messageId: string; serverId: string } | undefined>(undefined);
 
   const messageInput = useRef<HTMLTextAreaElement>(null);
   const composerInput = useRef<HTMLDivElement>(null);
@@ -861,165 +607,43 @@ function Chats({
     setFind(false);
   }, [state.account, state.selected]);
   const account = state.accounts.find((a) => a.id === state.account);
-  const name = useCallback((id: string) => {
-    const thread = state.threads.find((item) => item.id === id);
-    return conversationName(
-      id,
-      state.contacts.find((item) => item.id === id)?.displayName || thread?.displayName,
-      thread?.avatarMembers,
-      account?.ownUsername,
-    );
-  }, [state.threads, state.contacts, account?.ownUsername]);
+  const name = useCallback(
+    (id: string) => {
+      const thread = state.threads.find((item) => item.id === id);
+      return conversationName(
+        id,
+        state.contacts.find((item) => item.id === id)?.displayName || thread?.displayName,
+        thread?.avatarMembers,
+        account?.ownUsername,
+      );
+    },
+    [state.threads, state.contacts, account?.ownUsername],
+  );
   const selectedName = state.selected ? name(state.selected) : "";
   const draftKey = `${state.account}:${state.selected}`,
     draft = drafts[draftKey] ?? "";
   useSyncExternalStore(connection.attachmentDrafts.subscribe, connection.attachmentDrafts.snapshot);
   const attachments = connection.attachmentDrafts.get(state.account ?? "", state.selected ?? "");
-  const [stickerDrafts, setStickerDrafts] = useState<Record<string, StickerDraft>>({});
-  const stickerDraftsNow = useRef(stickerDrafts);
+  const { stickerDrafts, stickerDraftsNow, putSticker, sendStagedSticker } = useStickerDrafts(session);
   const stickerDraft = stickerDrafts[draftKey];
-  function putSticker(target: string, draft?: StickerDraft) {
-    const next = { ...stickerDraftsNow.current };
-    if (draft) next[target] = draft; else delete next[target];
-    stickerDraftsNow.current = next; setStickerDrafts(next);
-  }
-  async function sendStagedSticker(account: string, target: string, conversation: string, draft: StickerDraft) {
-    if (stickerDraftsNow.current[target]?.key !== draft.key || stickerDraftsNow.current[target]?.busy) return;
-    putSticker(target, { ...draft, busy: true, error: undefined });
-    try {
-      const job = draft.jobId ? await session.client.job(account, draft.jobId) : await session.client.sendSticker(account, { kind: "sticker", threadId: conversation, source: draft.source }, draft.key);
-      if (stickerDraftsNow.current[target]?.key === draft.key) putSticker(target, { ...draft, busy: true, jobId: job.id });
-      await waitStickerJob(session.client, account, job);
-      if (stickerDraftsNow.current[target]?.key === draft.key) putSticker(target);
-    } catch (error) {
-      const current = stickerDraftsNow.current[target];
-      if (current?.key === draft.key) putSticker(target, { ...current, busy: false, error: readableError(error) });
-    }
-  }
-  const [contactCardDrafts, setContactCardDrafts] = useState<Record<string, ContactCardDraft>>({});
-  const contactCardDraftsNow = useRef(contactCardDrafts);
+  const { contactCardDrafts, contactCardDraftsNow, putContactCard, sendStagedContactCard } = useContactCardDrafts(session, state.account, connection);
   const contactCardDraft = contactCardDrafts[draftKey];
-  const cardSendAbort = useRef<AbortController | null>(null);
-  useEffect(() => {
-    const controller = new AbortController();
-    cardSendAbort.current = controller;
-    return () => {
-      controller.abort();
-    };
-  }, [state.account, connection]);
-  function putContactCard(target: string, draft?: ContactCardDraft) {
-    const next = { ...contactCardDraftsNow.current };
-    if (draft) next[target] = draft; else delete next[target];
-    contactCardDraftsNow.current = next; setContactCardDrafts(next);
-  }
-  async function sendStagedContactCard(account: string, target: string, conversation: string, draft: ContactCardDraft) {
-    if (contactCardDraftsNow.current[target]?.key !== draft.key || contactCardDraftsNow.current[target]?.busy) return;
-    const signal = cardSendAbort.current?.signal;
-    putContactCard(target, { ...draft, busy: true, error: undefined });
-    let hadSendId = !!draft.sendId;
-    try {
-      const intent = draft.sendId
-        ? await session.client.send(account, draft.sendId, signal)
-        : await session.client.sendContactCard(
-            account,
-            { kind: "contact_card", threadId: conversation, contactId: draft.contactId },
-            draft.key,
-            signal,
-          );
-      hadSendId = true;
-      if (contactCardDraftsNow.current[target]?.key === draft.key) {
-        putContactCard(target, { ...draft, busy: true, sendId: intent.id });
-      }
-      const accepted = await waitContactCardSend(session.client, account, intent, signal);
-      if (signal?.aborted) return;
-      if (contactCardDraftsNow.current[target]?.key === draft.key) putContactCard(target);
-      void session.reconcileContactCardSend(account, conversation, accepted)
-        .then(() => session.refreshConversations(account))
-        .catch(() => {});
-    } catch (error) {
-      const current = contactCardDraftsNow.current[target];
-      if (current?.key === draft.key) {
-        if (signal?.aborted) {
-          putContactCard(target, { ...current, busy: false });
-        } else if (shouldResetContactCardSendKey(error, hadSendId)) {
-          putContactCard(target, {
-            ...current,
-            key: crypto.randomUUID(),
-            sendId: undefined,
-            busy: false,
-            error: readableError(error),
-          });
-        } else {
-          putContactCard(target, { ...current, busy: false, error: readableError(error) });
-        }
-      }
-    }
-  }
   const [shareCardTarget, setShareCardTarget] = useState<ShareCardTarget | null>(null);
   const shareCardAttempts = useRef(new Map<string, ShareCardAttempt>());
-  const [forwardSelection, setForwardSelection] = useState<{
-    threadId: string;
-    ids: string[];
-  } | null>(null);
-  const [forwardDialog, setForwardDialog] = useState<{
-    sourceThreadId: string;
-    messages: NativeMessage[];
-    initialMode: MessageForwardMode;
-  } | null>(null);
-  const forwardAttempts = useRef(new Map<string, ForwardAttempt>());
   useEffect(() => {
     setShareCardTarget(null);
     shareCardAttempts.current.clear();
-    setForwardSelection(null);
-    setForwardDialog(null);
-    forwardAttempts.current.clear();
   }, [state.account, connection]);
-  useEffect(() => {
-    setForwardSelection((current) =>
-      current && current.threadId === state.selected ? current : null,
-    );
-  }, [state.selected]);
-  const selectingForThread =
-    !!forwardSelection && forwardSelection.threadId === state.selected;
-  const selectedForwardIds = useMemo(
-    () => new Set(selectingForThread ? forwardSelection.ids : []),
-    [selectingForThread, forwardSelection],
-  );
-  const selectedForwardMessages = useMemo(
-    () =>
-      selectingForThread
-        ? state.messages.filter(
-            (m) => selectedForwardIds.has(m.id) && canForwardMessage(m),
-          )
-        : [],
-    [selectingForThread, state.messages, selectedForwardIds],
-  );
-  function toggleForwardSelect(message: NativeMessage) {
-    if (!canForwardMessage(message)) return;
-    setForwardSelection((current) => {
-      if (!current || current.threadId !== message.threadId) {
-        return { threadId: message.threadId, ids: [message.id] };
-      }
-      if (current.ids.includes(message.id)) {
-        return {
-          ...current,
-          ids: current.ids.filter((id) => id !== message.id),
-        };
-      }
-      if (current.ids.length >= 100) return current;
-      return { ...current, ids: [...current.ids, message.id] };
-    });
-  }
   const [attachmentSendError, setAttachmentSendError] = useState<{ target: string; message: string } | null>(null);
   const draftMentions = mentionDrafts[draftKey] ?? EMPTY_MENTIONS;
   const allowAllMention = canMentionAll(state.selectedGroup, state.selected);
-  const allMentionBlocked = draftMentions.some(token => token.userId === null) && !allowAllMention;
+  const allMentionBlocked = draftMentions.some((token) => token.userId === null) && !allowAllMention;
   const inlineCapable = state.capabilities.inlineTextMentions === true && !!state.selected?.endsWith("@chatroom");
   const inlineEditor = inlineCapable || draftMentions.length > 0;
   function changeDraft(text: string, tokens: MentionToken[] = []) {
     draftsNow.current = { ...draftsNow.current, [draftKey]: text };
-    setDrafts(values => ({ ...values, [draftKey]: text }));
-    setMentionDrafts(values => ({ ...values, [draftKey]: tokens }));
+    setDrafts((values) => ({ ...values, [draftKey]: text }));
+    setMentionDrafts((values) => ({ ...values, [draftKey]: tokens }));
   }
   useEffect(() => {
     if (!state.account || !state.selected) return;
@@ -1033,8 +657,8 @@ function Chats({
     let cancelled = false;
     setDraftReady("");
     const validMentions = saved?.mentionTokens === undefined || (typeof saved.text === "string" && validMentionTokens(saved.text, saved.mentionTokens));
-    setMentionDrafts(values => ({ ...values, [draftKey]: validMentions ? saved ? saved.mentionTokens ?? [] : values[draftKey] ?? [] : [] }));
-    setMentionProblems(values => ({ ...values, [draftKey]: !validMentions }));
+    setMentionDrafts((values) => ({ ...values, [draftKey]: validMentions ? (saved ? (saved.mentionTokens ?? []) : (values[draftKey] ?? [])) : [] }));
+    setMentionProblems((values) => ({ ...values, [draftKey]: !validMentions }));
     setReplyDrafts((values) => {
       const next = { ...values };
       delete next[draftKey];
@@ -1044,21 +668,14 @@ function Chats({
     setQuoteRestoring(!!saved?.quote);
     setDrafts((values) => ({
       ...values,
-      [draftKey]:
-        typeof saved?.text === "string" ? saved.text : values[draftKey] ?? "",
+      [draftKey]: typeof saved?.text === "string" ? saved.text : (values[draftKey] ?? ""),
     }));
     setDraftReady(draftKey);
     if (saved?.quote) {
       const quote = saved.quote;
       let resolved = false;
-      const existing = state.messages.find(
-        (message) => message.id === quote.messageId,
-      );
-      void (
-        existing
-          ? Promise.resolve(existing)
-          : session.client.message(account, quote.messageId)
-      )
+      const existing = state.messages.find((message) => message.id === quote.messageId);
+      void (existing ? Promise.resolve(existing) : session.client.message(account, quote.messageId))
         .then((message) => {
           if (
             !cancelled &&
@@ -1085,41 +702,31 @@ function Chats({
     };
   }, [state.account, state.selected, connection]);
   const savedReply = replyDrafts[draftKey];
-  const reply =
-    savedReply &&
-    (state.messages.find((message) => message.id === savedReply.id) ??
-      savedReply);
-  const replyInvalid =
-    !!reply &&
-    (!canReply(reply) ||
-      reply.serverId !== savedReply?.serverId ||
-      state.capabilities.quotedTextSend !== true);
+  const reply = savedReply && (state.messages.find((message) => message.id === savedReply.id) ?? savedReply);
+  const replyInvalid = !!reply && (!canReply(reply) || reply.serverId !== savedReply?.serverId || state.capabilities.quotedTextSend !== true);
   useEffect(() => {
     if (draftReady !== draftKey || !state.account || !state.selected) return;
     if (mentionProblems[draftKey]) return;
-    const quote = savedReply?.serverId
-      ? { messageId: savedReply.id, serverId: savedReply.serverId }
-      : pendingQuote.current;
+    const quote = savedReply?.serverId ? { messageId: savedReply.id, serverId: savedReply.serverId } : pendingQuote.current;
     connection.cache.writeState(
       state.account,
       state.selected,
       draft || quote ? { text: draft, ...(quote && { quote }), ...(draftMentions.length > 0 && { mentionTokens: draftMentions }) } : null,
       "drafts",
     );
-  }, [
-    connection,
-    draftReady,
-    draftKey,
-    draft,
-    savedReply,
-    quoteRestoring,
-    state.account,
-    state.selected,
-    draftMentions,
-    mentionProblems,
-  ]);
+  }, [connection, draftReady, draftKey, draft, savedReply, quoteRestoring, state.account, state.selected, draftMentions, mentionProblems]);
   const leftGroup = state.selectedGroup?.isInGroup === false;
   const active = account?.authenticated !== false && !leftGroup;
+  const forwardEnabled = active && state.capabilities.messageForward === true;
+  const downloadEnabled = state.capabilities.messageDownload === true;
+  const msgSelection = useMessageSelection({
+    connection,
+    account: state.account,
+    selectedThreadId: state.selected,
+    messages: state.messages,
+    forwardEnabled,
+    downloadEnabled,
+  });
   const supportIssueUrl = useSupportIssueUrl(connection.hubVersion);
   const supportHardInterrupt =
     !state.connected ||
@@ -1148,14 +755,6 @@ function Chats({
     suppressed: supportSuppressed,
     hardInterrupt: supportHardInterrupt,
   });
-  async function simulate(op: Record<string, unknown>) {
-    try {
-      await control({ account: state.account, ...op });
-      setSimStatus(t("main.scenarioApplied"));
-    } catch {
-      setSimStatus(t("main.scenarioControlFailed"));
-    }
-  }
   function send() {
     const text = draftsNow.current[draftKey] ?? draft;
     if (
@@ -1168,97 +767,91 @@ function Chats({
       !state.selected ||
       !active ||
       replyInvalid ||
-      pendingQuote.current
-      || mentionProblems[draftKey]
-      || allMentionBlocked
+      pendingQuote.current ||
+      mentionProblems[draftKey] ||
+      allMentionBlocked
     )
       return;
-    const stickerAccount = state.account, stickerConversation = state.selected, stagedSticker = stickerDraft, stagedCard = contactCardDraft;
+    const stickerAccount = state.account,
+      stickerConversation = state.selected,
+      stagedSticker = stickerDraft,
+      stagedCard = contactCardDraft;
     const batch = attachments.files.length ? connection.attachmentDrafts.claim(state.account, state.selected) : null;
     if (attachments.files.length && !batch) return;
     const outbox = batch ? connection.mediaOutbox(batch.account) : null;
     setAttachmentSendError(null);
     if (text.trim()) {
-      connection.cache.writeState(
-        state.account,
-        state.selected,
-        null,
-        "drafts",
-      );
+      connection.cache.writeState(state.account, state.selected, null, "drafts");
       changeDraft("");
       clearReply();
     }
-    const beforeTextSendKeys = text.trim()
-      ? new Set(session.snapshot().sends.map((item) => item.key))
-      : null;
-    const beforeMediaKeys = outbox
-      ? new Set(outbox.snapshot().map((item) => item.key))
-      : null;
-    void (text.trim() ? session.send(text, reply, draftMentions) : Promise.resolve(true)).then(async (queued) => {
-      const current = batch ? connection.attachmentDrafts.finish(batch, queued) : true;
-      if (queued) {
-        if (stagedSticker) await sendStagedSticker(stickerAccount, draftKey, stickerConversation, stagedSticker);
-        if (stagedCard) await sendStagedContactCard(stickerAccount, draftKey, stickerConversation, stagedCard);
-        if (current && batch && outbox) {
-          void session.readOnInteraction(batch.account, batch.thread);
-          await sendAttachmentBatch(outbox, batch);
+    const beforeTextSendKeys = text.trim() ? new Set(session.snapshot().sends.map((item) => item.key)) : null;
+    const beforeMediaKeys = outbox ? new Set(outbox.snapshot().map((item) => item.key)) : null;
+    void (text.trim() ? session.send(text, reply, draftMentions) : Promise.resolve(true))
+      .then(async (queued) => {
+        const current = batch ? connection.attachmentDrafts.finish(batch, queued) : true;
+        if (queued) {
+          if (stagedSticker) await sendStagedSticker(stickerAccount, draftKey, stickerConversation, stagedSticker);
+          if (stagedCard) await sendStagedContactCard(stickerAccount, draftKey, stickerConversation, stagedCard);
+          if (current && batch && outbox) {
+            void session.readOnInteraction(batch.account, batch.thread);
+            await sendAttachmentBatch(outbox, batch);
+          }
+          const textAccepted =
+            beforeTextSendKeys !== null &&
+            !session
+              .snapshot()
+              .sends.some(
+                (item) =>
+                  !beforeTextSendKeys.has(item.key) &&
+                  (item.uncertain ||
+                    !!item.error ||
+                    item.intent?.state === "failed" ||
+                    item.intent?.state === "needs_review" ||
+                    item.intent?.state === "cancelled"),
+              );
+          const mediaAccepted =
+            current &&
+            batch !== null &&
+            outbox !== null &&
+            beforeMediaKeys !== null &&
+            !outbox
+              .snapshot()
+              .some(
+                (item) =>
+                  !beforeMediaKeys.has(item.key) &&
+                  (item.uncertain ||
+                    !!item.error ||
+                    item.stage === "failed" ||
+                    item.stage === "cancelled" ||
+                    item.job?.state === "failed" ||
+                    item.job?.state === "needs_review" ||
+                    item.job?.state === "cancelled"),
+              );
+          const stickerAccepted = !!stagedSticker && !stickerDraftsNow.current[draftKey]?.error;
+          const cardAccepted = !!stagedCard && !contactCardDraftsNow.current[draftKey]?.error;
+          if (textAccepted || mediaAccepted || stickerAccepted || cardAccepted) {
+            supportPrompt.onMessageSent();
+          }
+          return;
         }
-        const textAccepted =
-          beforeTextSendKeys !== null &&
-          !session.snapshot().sends.some(
-            (item) =>
-              !beforeTextSendKeys.has(item.key) &&
-              (item.uncertain ||
-                !!item.error ||
-                item.intent?.state === "failed" ||
-                item.intent?.state === "needs_review" ||
-                item.intent?.state === "cancelled"),
-          );
-        const mediaAccepted =
-          current &&
-          batch !== null &&
-          outbox !== null &&
-          beforeMediaKeys !== null &&
-          !outbox.snapshot().some(
-            (item) =>
-              !beforeMediaKeys.has(item.key) &&
-              (item.uncertain ||
-                !!item.error ||
-                item.stage === "failed" ||
-                item.stage === "cancelled" ||
-                item.job?.state === "failed" ||
-                item.job?.state === "needs_review" ||
-                item.job?.state === "cancelled"),
-          );
-        const stickerAccepted =
-          !!stagedSticker && !stickerDraftsNow.current[draftKey]?.error;
-        const cardAccepted =
-          !!stagedCard && !contactCardDraftsNow.current[draftKey]?.error;
-        if (textAccepted || mediaAccepted || stickerAccepted || cardAccepted) {
-          supportPrompt.onMessageSent();
+        if (!current) return;
+        // Keep new input, including its recipient identities, if typing resumed.
+        if (!draftsNow.current[draftKey]) {
+          // Restore to the original conversation even if navigation changed.
+          draftsNow.current = { ...draftsNow.current, [draftKey]: text };
+          setDrafts((values) => ({ ...values, [draftKey]: text }));
+          setMentionDrafts((values) => ({ ...values, [draftKey]: draftMentions }));
+          if (reply) setReplyDrafts((replies) => (replies[draftKey] ? replies : { ...replies, [draftKey]: reply }));
         }
-        return;
-      }
-      if (!current) return;
-      // Keep new input, including its recipient identities, if typing resumed.
-      if (!draftsNow.current[draftKey]) {
-        // Restore to the original conversation even if navigation changed.
-        draftsNow.current = { ...draftsNow.current, [draftKey]: text };
-        setDrafts(values => ({ ...values, [draftKey]: text }));
-        setMentionDrafts(values => ({ ...values, [draftKey]: draftMentions }));
-        if (reply)
-          setReplyDrafts((replies) =>
-            replies[draftKey] ? replies : { ...replies, [draftKey]: reply },
-          );
-      }
-    }).catch(error => {
-      if (batch) connection.attachmentDrafts.finish(batch, false);
-      setAttachmentSendError({ target: draftKey, message: readableError(error) });
-    });
+      })
+      .catch((error) => {
+        if (batch) connection.attachmentDrafts.finish(batch, false);
+        setAttachmentSendError({ target: draftKey, message: readableError(error) });
+      });
   }
   function acknowledgeComposer() {
-    if (state.account && state.selected)
-      void session.readOnInteraction(state.account, state.selected);
+    if (state.account && state.selected) void session.readOnInteraction(state.account, state.selected);
   }
   function clearReply() {
     pendingQuote.current = undefined;
@@ -1274,10 +867,7 @@ function Chats({
   function openContactCard(contact: ContactCardTarget) {
     const saved = state.contacts.find((row) => row.id === contact.id);
     if (saved?.relation !== "friend") {
-      const request = requests.items.find(
-        (item) =>
-          item.peerId === contact.id && !item.isContact && item.actionable,
-      );
+      const request = requests.items.find((item) => item.peerId === contact.id && !item.isContact && item.actionable);
       if (request) {
         setRequestSelection({ request });
         return;
@@ -1295,21 +885,13 @@ function Chats({
       ...(groupId ? { groupId } : {}),
     });
   }
-  const selectedThread = state.selected
-    ? state.threads.find((thread) => thread.id === state.selected)
-    : undefined;
+  const selectedThread = state.selected ? state.threads.find((thread) => thread.id === state.selected) : undefined;
   const unreadCounts = useMemo(() => conversationUnreadCounts(state.threads), [state.threads]);
   const { chatListRef, threads, visibleContacts } = alpha.useSidebarLists(connection, state, section, categories, query, name);
   const firstPinned = threads.find((thread) => thread.pinned === true)?.id;
   const callPeerName = callTargetThreadId ? name(callTargetThreadId) : t("calls.activeCallFallback");
-  const callChatUnread = Boolean(
-    callTargetThreadId &&
-      (state.threads.find((item) => item.id === callTargetThreadId)?.unreadCount ?? 0) > 0,
-  );
-  const effectiveCallSplitWidth = clampSplitChatWidth(
-    callSplitWidth,
-    typeof window !== "undefined" ? window.innerWidth : 1280,
-  );
+  const callChatUnread = Boolean(callTargetThreadId && (state.threads.find((item) => item.id === callTargetThreadId)?.unreadCount ?? 0) > 0);
+  const effectiveCallSplitWidth = clampSplitChatWidth(callSplitWidth, typeof window !== "undefined" ? window.innerWidth : 1280);
   const toggleCallSplitChat = () => {
     if (!callSplitActive && callTargetThreadId) {
       if (state.selected !== callTargetThreadId || view.name === "friend-requests") {
@@ -1320,199 +902,51 @@ function Chats({
       setCallSplitChat(false);
     }
   };
-  const onSplitResizerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
-    event.currentTarget.setPointerCapture(event.pointerId);
-    setResizingCallSplit(true);
-    callSplitDragRef.current = {
-      id: event.pointerId,
-      startX: event.clientX,
-      startWidth: effectiveCallSplitWidth,
-      latestWidth: effectiveCallSplitWidth,
-    };
-  };
-  const onSplitResizerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
-    const drag = callSplitDragRef.current;
-    if (!drag || drag.id !== event.pointerId) return;
-    const next = clampSplitChatWidth(drag.startWidth + (drag.startX - event.clientX), window.innerWidth);
-    drag.latestWidth = next;
-    setCallSplitWidth(next);
-  };
-  const endSplitResize = (event: ReactPointerEvent<HTMLDivElement>) => {
-    const drag = callSplitDragRef.current;
-    if (!drag || drag.id !== event.pointerId) return;
-    callSplitDragRef.current = null;
-    setResizingCallSplit(false);
-    if (event.type === "pointerup") {
-      saveSplitWidth(drag.latestWidth);
-    }
-  };
   return (
     <div
       className={`shell ${mobile ? "mobile-chat" : ""} ${callStageOpen ? "call-stage-open" : ""} ${callSplitActive ? "call-split-open" : ""}`}
-      style={
-        callSplitActive
-          ? ({ "--call-split-width": `${effectiveCallSplitWidth}px` } as CSSProperties)
-          : undefined
-      }
+      style={callSplitActive ? ({ "--call-split-width": `${effectiveCallSplitWidth}px` } as CSSProperties) : undefined}
     >
-      <nav className="rail" aria-label={t("main.mainNavigation")}>
-        <div className="brand" title="AgentWechat">
-          <Logo />
-        </div>
-        <button
-          className={`nav-btn ${section === "chats" ? "active" : ""}`}
-          aria-label={t("main.chats")}
-          onClick={() => router.push(listRoute)}
-        >
-          <Icon name="chat" />
-        </button>
-        <button
-          className={`nav-btn ${section === "contacts" ? "active" : ""}`}
-          aria-label={t("main.contacts")}
-          onClick={() => router.push({ name: "contacts", ...here })}
-        >
-          <Icon name="people" />
-          {requests.count>0 && <span className="contact-request-badge" aria-label={t("contactsUi.needsReview",{count:requests.count})}>{requests.count}</span>}
-        </button>
-        <alpha.RailSlots panels={alphaPanels} />
-        <div className="rail-spacer" />
-        <alpha.PerformanceRailSlot panels={alphaPanels} />
-        <button
-          className="nav-btn"
-          aria-label={t("main.settings")}
-          onClick={() => router.push({ name: "settings", ...here })}
-        >
-          <Icon name="settings" />
-        </button>
-        <div className="rail-rule" />
-        <button
-          className="nav-btn account-btn"
-          aria-label={t("main.switchAccount")}
-          onClick={() => setAccountMenu(!accountMenu)}
-        >
-          <HubAvatar
-            connection={connection}
-            account={state.account!}
-            username={account?.ownUsername}
-            name={accountDisplayName(account, state.account || "?")}
-          />
-        </button>
-      </nav>
-      <aside className="sidebar">
-        <div className="side-head">
-          <div className="eyebrow">{accountDisplayName(account, "AgentWechat")}</div>
-          <div className="title-row">
-            <h1>
-              {section === "chats"
-                ? t("main.messages")
-                : t("main.contacts")}
-            </h1>
-            <Button
-              icon="plus"
-              label={section === "contacts" ? t("main.findPerson") : t("main.newConversation")}
-              onClick={() => section === "contacts" ? setOmniScope("otherPeople") : router.push({ name: "new-chat", ...here })}
-            />
-          </div>
-          <button
-            title={
-              section === "contacts"
-                ? t("main.searchContacts")
-                : t("main.searchConversations")
-            }
-            className="search search-trigger"
-            onFocus={() => setOmniScope(section === "contacts" ? "contacts" : "all")}
-            onClick={() => setOmniScope(section === "contacts" ? "contacts" : "all")}
-            aria-label={t("contactsUi.searchEverything")}
-          >
-            <Icon name="search" />
-            <span>{t("contactsUi.searchEverything")}</span>
-          </button>
-          {section === "chats" && (
-            <ConversationFilterBar
-              selected={categories}
-              counts={unreadCounts}
-              onChange={setCategories}
-            />
-          )}
-        </div>
-        {shownNotice && !routeThread && (
-          <div className="banner route-notice" role="status">
-            {shownNotice}
-            <button onClick={dismissNotice}>{t("main.dismiss")}</button>
-          </div>
-        )}
-        {section==="contacts" && <button className="friend-request-link" onClick={()=>router.push({name:"friend-requests",...here})}><span>{t("contactsUi.requests")}</span>{requests.count>0&&<span className="contact-request-badge">{requests.count}</span>}</button>}
-        <div className="chat-list" ref={chatListRef}>
-          {section === "chats"
-            ? threads.map((t, index) => {
-                const liveCall =
-                  callState?.currentCall?.ownedByThisClient &&
-                  (callState.currentCall.groupId === t.id ||
-                    callState.activePeerId === t.id)
-                    ? "active"
-                    : callState?.conferenceInvitations.some(
-                          (inv) => inv.groupId === t.id,
-                        )
-                      ? "invitation"
-                      : undefined;
-                return (
-                  <ConversationRow
-                    key={t.id}
-                    connection={connection}
-                    account={state.account!}
-                    thread={t}
-                    name={name(t.id)}
-                    selected={state.selected === t.id}
-                    select={() => select(t.id)}
-                    heading={t.id === firstPinned}
-                    divider={index > 0 && threads[index - 1].pinned === true && t.pinned !== true}
-                    liveCall={liveCall}
-                  />
-                );
-              })
-            : <alpha.ContactList contacts={visibleContacts} scrollContainerRef={chatListRef} connection={connection} account={state.account!} onSelect={select} onDetails={showContactDetails} />}
-          {!state.loading &&
-            (section === "chats" ? threads.length : visibleContacts.length) ===
-              0 && (
-              <p className="no-results">
-                {query
-                  ? t("main.noMatches")
-                  : t("main.noConversationsYet")}
-              </p>
-            )}
-        </div>
-        <div className="side-footer">
-          {localHubBanner ? (
-            <button
-              type="button"
-              className="side-footer-action"
-              onClick={() => {
-                setFocusTroubleshoot(true);
-                router.push({ name: "settings", ...here });
-              }}
-            >
-              <i className="status-dot off" />
-              {localHubStatus?.state === "starting"
-                ? t("main.localHubFooterStarting")
-                : localHubStatus?.state === "official_conflict"
-                  ? t("main.localHubFooterOfficial")
-                  : t("main.localHubFooterStopped")}
-            </button>
-          ) : (
-            <span>
-              <i className={`status-dot ${!state.connected ? "off" : ""}`} />
-              {state.connected
-                ? t("main.agentWechatHubConnected")
-                : state.reconnecting
-                ? t("main.reconnectingLiveUpdates")
-                : t("main.connectingAgentWechatHub")}
-            </span>
-          )}
-          {simulator && (
-            <span className="sim-label">{t("main.simulator")}</span>
-          )}
-        </div>
-      </aside>
+      <ChatsRail
+        connection={connection}
+        state={state}
+        account={account}
+        here={here}
+        section={section}
+        listRoute={listRoute}
+        requests={requests}
+        accountMenu={accountMenu}
+        setAccountMenu={setAccountMenu}
+        alphaPanels={alphaPanels}
+      />
+      <ChatsSidebar
+        connection={connection}
+        state={state}
+        account={account}
+        simulator={simulator}
+        here={here}
+        section={section}
+        categories={categories}
+        setCategories={setCategories}
+        unreadCounts={unreadCounts}
+        shownNotice={shownNotice}
+        dismissNotice={dismissNotice}
+        routeThread={routeThread}
+        requests={requests}
+        threads={threads}
+        visibleContacts={visibleContacts}
+        chatListRef={chatListRef}
+        firstPinned={firstPinned}
+        callState={callState}
+        name={name}
+        select={select}
+        query={query}
+        setOmniScope={setOmniScope}
+        showContactDetails={showContactDetails}
+        localHubBanner={localHubBanner}
+        localHubStatus={localHubStatus}
+        setFocusTroubleshoot={setFocusTroubleshoot}
+      />
       {callController && state.account && ownedCall && callStageOpen && (
         <CallStage
           connection={connection}
@@ -1531,33 +965,12 @@ function Chats({
         />
       )}
       {callSplitActive && (
-        <div
-          className={`call-split-resizer ${resizingCallSplit ? "is-dragging" : ""}`}
-          role="separator"
-          aria-orientation="vertical"
-          aria-label={t("calls.resizeChatPane")}
-          tabIndex={0}
-          onPointerDown={onSplitResizerDown}
-          onPointerMove={onSplitResizerMove}
-          onPointerUp={endSplitResize}
-          onPointerCancel={endSplitResize}
-          onLostPointerCapture={() => {
-            callSplitDragRef.current = null;
-            setResizingCallSplit(false);
-          }}
-          onKeyDown={(event) => {
-            if (event.key === "ArrowLeft") {
-              event.preventDefault();
-              const next = clampSplitChatWidth(effectiveCallSplitWidth + 24, window.innerWidth);
-              setCallSplitWidth(next);
-              saveSplitWidth(next);
-            } else if (event.key === "ArrowRight") {
-              event.preventDefault();
-              const next = clampSplitChatWidth(effectiveCallSplitWidth - 24, window.innerWidth);
-              setCallSplitWidth(next);
-              saveSplitWidth(next);
-            }
-          }}
+        <CallSplitResizer
+          effectiveCallSplitWidth={effectiveCallSplitWidth}
+          setCallSplitWidth={setCallSplitWidth}
+          resizingCallSplit={resizingCallSplit}
+          setResizingCallSplit={setResizingCallSplit}
+          callSplitDragRef={callSplitDragRef}
         />
       )}
       {view.name === "friend-requests" ? (
@@ -1570,711 +983,186 @@ function Chats({
         />
       ) : (
         <main className="workspace">
-        <header className="chat-header">
-          <Button
-            icon="back"
-            label={t("main.backConversations")}
-            className="back-btn"
-            onClick={() => router.up(listRoute)}
+          <ChatHeader
+            connection={connection}
+            state={state}
+            account={account}
+            here={here}
+            listRoute={listRoute}
+            chatRoute={chatRoute}
+            view={view}
+            details={details}
+            selectedName={selectedName}
+            name={name}
+            callController={callController}
+            callSplitActive={callSplitActive}
+            closeCallSplitChat={closeCallSplitChat}
+            setGroupCallPicker={setGroupCallPicker}
+            find={find}
+            setFind={setFind}
+            inChat={inChat}
+            setInChat={setInChat}
           />
-          {state.selected && state.account && (
-            <ConversationAvatar
+          {callController && state.account && (
+            <CallInlineBanners
               connection={connection}
               account={state.account}
-              username={state.selected}
-              name={selectedName}
-              members={
-                state.threads.find((thread) => thread.id === state.selected)
-                  ?.avatarMembers
-              }
+              controller={callController}
+              selectedThreadId={state.selected}
+              resolveName={name}
             />
           )}
-          <div className="chat-heading">
-            <h2>{selectedName || "AgentWechat"}</h2>
-            <p>
-              {state.selected === "filehelper"
-                ? t("main.notesYourself")
-                : state.selected
-                ? state.selected.endsWith("@chatroom")
-                  ? t("main.groupConversation")
-                  : t("main.wechatConversation")
-                : t("main.chooseConversation")}
-            </p>
-          </div>
-          <div className="header-actions">
-            {callController && !callSplitActive && (
-              <CallHeaderActions
-                controller={callController}
-                threadId={state.selected}
-                threadName={selectedName}
-                ownUsername={account?.ownUsername}
-                resolveName={name}
-                onOpenGroupPicker={(callType) =>
-                  setGroupCallPicker({
-                    groupId: state.selected!,
-                    groupName: selectedName,
-                    callType,
-                  })
-                }
-              />
-            )}
-            <Button
-              icon="search"
-              label={t("main.findConversation")}
-              onClick={() => {
-                setFind(!find);
-                setInChat("");
-              }}
-            />
-            <Button
-              icon="panel"
-              label={t("main.conversationDetails")}
-              onClick={() =>
-                details
-                  ? router.up(chatRoute(view.name === "info" ? view.thread : state.selected!))
-                  : state.selected && router.push({ name: "info", ...here, thread: state.selected })
-              }
-            />
-            {callSplitActive && (
-              <Button
-                icon="close"
-                label={t("calls.closeChat")}
-                onClick={closeCallSplitChat}
-              />
-            )}
-          </div>
-          {find && (
-            <label className="search conversation-search">
-              <input
-                aria-label={t("main.findChat")}
-                placeholder={t("main.findChat2")}
-                autoFocus
-                maxLength={64}
-                value={inChat}
-                onChange={(e) => setInChat(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Escape") {
-                    setInChat("");
-                    setFind(false);
-                  }
-                }}
-              />
-            </label>
-          )}
-        </header>
-        {callController && state.account && (
-          <CallInlineBanners
-            connection={connection}
-            account={state.account}
-            controller={callController}
-            selectedThreadId={state.selected}
-            resolveName={name}
+          <ChatBanners
+            session={session}
+            state={state}
+            account={account}
+            here={here}
+            localHubBanner={localHubBanner}
+            setFocusTroubleshoot={setFocusTroubleshoot}
+            shownNotice={shownNotice}
+            dismissNotice={dismissNotice}
+            routeThread={routeThread}
+            leftGroup={leftGroup}
+            switchAccount={switchAccount}
           />
-        )}
-        {localHubBanner ? (
-          <div className="banner" role="alert">
-            {localHubBanner}
-            <button
-              type="button"
-              onClick={() => {
-                setFocusTroubleshoot(true);
-                router.push({ name: "settings", ...here });
-              }}
-            >
-              {t("main.troubleshoot")}
-            </button>
-          </div>
-        ) : state.error ? (
-          <div className="banner" role="alert">
-            {state.error}
-            <button
-              onClick={() => {
-                session.clearError();
-                void session.refresh().catch(() => {});
-              }}
-            >
-              {t("main.refresh")}
-            </button>
-          </div>
-        ) : null}
-        {shownNotice && routeThread && (
-          <div className="banner route-notice" role="status">
-            {shownNotice}
-            <button onClick={dismissNotice}>{t("main.dismiss")}</button>
-          </div>
-        )}
-        {leftGroup && (
-          <div className="banner">
-            {t("main.noLongerGroupCachedHistory")}
-          </div>
-        )}
-        {account?.authenticated === false && (
-          <div className="banner">
-            {t("main.signWechatAgainSendMessages")}
-            <button onClick={() => switchAccount}>{t("main.sign")}</button>
-          </div>
-        )}
-        {simulator && (
-          <details className="simulator-tools">
-            <summary>{t("main.simulatorControls")}</summary>
-            <div className="sim-controls">
-              <input
-                aria-label={t("main.syntheticIncomingText")}
-                value={simBody}
-                onChange={(e) => setSimBody(e.target.value)}
-              />
-              <button
-                onClick={() =>
-                  void simulate({
-                    op: "inbound",
-                    peer: state.selected || "sim_mei",
-                    body: simBody,
-                  })
-                }
-              >
-                {t("main.receiveMessage")}
-              </button>
-              <button
-                onClick={() =>
-                  void simulate({
-                    op: "inbound",
-                    peer: state.selected || "sim_mei",
-                    body: simBody,
-                    self_sent: true,
-                  })
-                }
-              >
-                {t("main.sendPhone")}
-              </button>
-              <button
-                onClick={() =>
-                  void simulate({
-                    op: "advertise_image",
-                    peer: state.selected || "sim_mei",
-                  })
-                }
-              >
-                {t("main.unavailableImage")}
-              </button>
-              {["image", "file", "video", "voice", "sticker"].map((kind) => (
-                <button
-                  key={kind}
-                  disabled={
-                    kind !== "sticker" &&
-                    (!Array.isArray(state.capabilities.mediaKinds) ||
-                      !state.capabilities.mediaKinds.includes(kind))
-                  }
-                  onClick={() =>
-                    void simulate({
-                      op: "receive_media",
-                      peer: state.selected || "sim_mei",
-                      kind,
-                    })
-                  }
-                >
-                  {t("main.receive", { kind })}
-                </button>
-              ))}
-              <button
-                onClick={() =>
-                  void simulate({ op: "send_fault", fault: "reject" })
-                }
-              >
-                {t("main.rejectNextSend")}
-              </button>
-              <button
-                onClick={() =>
-                  void simulate({
-                    op: "send_fault",
-                    fault: "lost_acknowledgment",
-                  })
-                }
-              >
-                {t("main.loseNextAcknowledgment")}
-              </button>
-            </div>
-            <p role="status">
-              {simStatus ||
-                t("main.syntheticUpstreamOnlyNoOfficial")}
-            </p>
-          </details>
-        )}
-        <ConversationNavigation
-          key={`${state.account}:${state.selected}`}
-          session={session}
-          closeSearch={() => setInChat("")}
-          revealExternal={wcdb.revealExternal}
-        >
-          <ReplyContext.Provider
-            value={{
-              enabled: active && state.capabilities.quotedTextSend === true,
-              reply(message) {
-                if (
-                  message.accountId !== state.account ||
-                  message.threadId !== state.selected ||
-                  !canReply(message)
-                )
-                  return;
-                pendingQuote.current = undefined;
-                setQuoteRestoring(false);
-                setReplyDrafts((replies) => ({
-                  ...replies,
-                  [draftKey]: message,
-                }));
-                focusMessage();
-              },
-            }}
+          {simulator && <SimulatorTools state={state} simBody={simBody} setSimBody={setSimBody} simStatus={simStatus} setSimStatus={setSimStatus} />}
+          <ConversationNavigation
+            key={`${state.account}:${state.selected}`}
+            session={session}
+            closeSearch={() => setInChat("")}
+            revealExternal={wcdb.revealExternal}
           >
-            <ForwardContext.Provider
+            <ReplyContext.Provider
               value={{
-                enabled: active && state.capabilities.messageForward === true,
-                selecting: selectingForThread,
-                selectedIds: selectedForwardIds,
-                forwardOne(message) {
-                  if (
-                    message.accountId !== state.account ||
-                    !canForwardMessage(message)
-                  )
-                    return;
-                  setForwardDialog({
-                    sourceThreadId: message.threadId,
-                    messages: [message],
-                    initialMode: "separate",
-                  });
+                enabled: active && state.capabilities.quotedTextSend === true,
+                reply(message) {
+                  if (message.accountId !== state.account || message.threadId !== state.selected || !canReply(message)) return;
+                  pendingQuote.current = undefined;
+                  setQuoteRestoring(false);
+                  setReplyDrafts((replies) => ({
+                    ...replies,
+                    [draftKey]: message,
+                  }));
+                  focusMessage();
                 },
-                startSelect(message) {
-                  if (
-                    message.accountId !== state.account ||
-                    message.threadId !== state.selected ||
-                    !canForwardMessage(message)
-                  )
-                    return;
-                  setForwardSelection({
-                    threadId: message.threadId,
-                    ids: [message.id],
-                  });
-                },
-                toggleSelect: toggleForwardSelect,
               }}
             >
-            <PhotoViewer
-              connection={connection}
-              route={{
-                id: route.name === "media" ? route.message : null,
-                open: (message) =>
-                  state.selected &&
-                  router.push({ name: "media", ...here, thread: state.selected, message }),
-                move: (message) =>
-                  state.selected &&
-                  router.replace({ name: "media", ...here, thread: state.selected, message }),
-                close: () => state.selected && router.up(chatRoute(state.selected)),
-                showMessage: (message) =>
-                  state.selected &&
-                  router.replace({ name: "message", ...here, thread: state.selected, message }),
-                missing: () =>
-                  state.selected &&
-                  fallBack(t("main.photoOrVideoNotAvailable"), chatRoute(state.selected)),
-              }}
-            >
-              {view.name === "message" && state.account && state.selected === view.thread && (
-                <RouteMessage
-                  session={session}
-                  account={state.account}
-                  thread={view.thread}
-                  message={view.message}
-                  missing={() => fallBack(t("main.messageNotInChat"), chatRoute(view.thread))}
-                />
-              )}
-              <div className="body-row">
-                <section
-                  className="conversation"
-                  aria-label={t("main.conversation")}
+              <ForwardContext.Provider
+                value={{
+                  enabled: forwardEnabled,
+                  downloadEnabled,
+                  selecting: msgSelection.selectingForThread,
+                  selectedIds: msgSelection.selectedIds,
+                  canSelect: msgSelection.canSelect,
+                  forwardOne: msgSelection.forwardOne,
+                  startSelect: msgSelection.startSelect,
+                  toggleSelect: msgSelection.toggleSelect,
+                }}
+              >
+                <PhotoViewer
+                  connection={connection}
+                  route={{
+                    id: route.name === "media" ? route.message : null,
+                    open: (message) => state.selected && router.push({ name: "media", ...here, thread: state.selected, message }),
+                    move: (message) => state.selected && router.replace({ name: "media", ...here, thread: state.selected, message }),
+                    close: () => state.selected && router.up(chatRoute(state.selected)),
+                    showMessage: (message) => state.selected && router.replace({ name: "message", ...here, thread: state.selected, message }),
+                    missing: () => state.selected && fallBack(t("main.photoOrVideoNotAvailable"), chatRoute(state.selected)),
+                  }}
                 >
-                  <alpha.TimelineLegend overlay={wcdb} />
-                  <ConversationScroll
-                    key={`${state.account}:${state.selected}:${!!(
-                      find && inChat.trim()
-                    )}`}
-                    searching={!!(find && inChat.trim())}
-                    position={
-                      state.account && state.selected && view.name !== "message"
-                        ? {
-                            cache: connection.cache,
-                            account: state.account,
-                            thread: state.selected,
-                          }
-                        : undefined
-                    }
-                    history={wcdb.history}
-                    leading={
-                      wcdb.firstEntry ? (
-                        <MessageDate value={wcdb.firstEntry.createdAt} />
-                      ) : null
-                    }
-                  >
-                    {find &&
-                    inChat.trim() &&
-                    state.account &&
-                    state.selected ? (
-                      <SearchResults
+                  {view.name === "message" && state.account && state.selected === view.thread && (
+                    <RouteMessage
+                      session={session}
+                      account={state.account}
+                      thread={view.thread}
+                      message={view.message}
+                      missing={() => fallBack(t("main.messageNotInChat"), chatRoute(view.thread))}
+                    />
+                  )}
+                  <div className="body-row">
+                    <section className="conversation" aria-label={t("main.conversation")}>
+                      <ConversationMessages
+                        connection={connection}
+                        session={session}
+                        state={state}
+                        account={account}
+                        view={view}
+                        find={find}
+                        inChat={inChat}
+                        setInChat={setInChat}
+                        name={name}
+                        selectedThread={selectedThread}
+                        msgSelection={msgSelection}
+                        wcdb={wcdb}
+                        openMessageSenderCard={openMessageSenderCard}
+                        setRequestSelection={setRequestSelection}
+                      />
+                      <ChatComposer
+                        connection={connection}
+                        session={session}
+                        state={state}
+                        simulator={simulator}
+                        active={active}
+                        selectedName={selectedName}
+                        name={name}
+                        msgSelection={msgSelection}
+                        forwardEnabled={forwardEnabled}
+                        downloadEnabled={downloadEnabled}
+                        composerInput={composerInput}
+                        messageInput={messageInput}
+                        mentionInput={mentionInput}
+                        composing={composing}
+                        focusMessage={focusMessage}
+                        draftKey={draftKey}
+                        draft={draft}
+                        changeDraft={changeDraft}
+                        send={send}
+                        acknowledgeComposer={acknowledgeComposer}
+                        stickerDraft={stickerDraft}
+                        putSticker={putSticker}
+                        contactCardDraft={contactCardDraft}
+                        putContactCard={putContactCard}
+                        reply={reply}
+                        replyInvalid={replyInvalid}
+                        pendingQuote={pendingQuote}
+                        quoteRestoring={quoteRestoring}
+                        clearReply={clearReply}
+                        attachments={attachments}
+                        attachmentSendError={attachmentSendError}
+                        inlineEditor={inlineEditor}
+                        inlineCapable={inlineCapable}
+                        draftMentions={draftMentions}
+                        allowAllMention={allowAllMention}
+                        allMentionBlocked={allMentionBlocked}
+                        mentionOpen={mentionOpen}
+                        setMentionOpen={setMentionOpen}
+                        mentionProblems={mentionProblems}
+                        setMentionProblems={setMentionProblems}
+                      />
+                    </section>
+                    {details && state.selected && (
+                      <Details
                         key={`${state.account}:${state.selected}`}
                         connection={connection}
-                        account={state.account}
-                        thread={state.selected}
-                        query={inChat}
-                        name={name}
-                        close={() => setInChat("")}
-                      />
-                    ) : (
-                      <>
-                        <alpha.Timeline
-                          overlay={wcdb}
-                          connection={connection}
-                          accountId={state.account!}
-                          ownUsername={account?.ownUsername}
-                          name={name}
-                          MessageDate={MessageDate}
-                          renderAgent={(m, overlay) => {
-                          const canSelect = canForwardMessage(m);
-                          const isChecked = selectedForwardIds.has(m.id);
-                          const messageNode = (
-                            <Message
-                              message={m}
-                              overlay={overlay}
-                              thread={
-                                selectedThread?.id === m.threadId
-                                  ? selectedThread
-                                  : undefined
-                              }
-                              connection={connection}
-                              name={name}
-                              ownUsername={account?.ownUsername}
-                              onOpenSenderCard={
-                                selectingForThread
-                                  ? undefined
-                                  : openMessageSenderCard
-                              }
-                              onOpenContactCard={
-                                selectingForThread
-                                  ? undefined
-                                  : (messageId, summary) =>
-                                      setRequestSelection({
-                                        card: { messageId, summary },
-                                      })
-                              }
-                            />
-                          );
-                            return selectingForThread ? (
-                            <div
-                              className={`message-select-row${canSelect ? " is-selectable" : ""}${isChecked ? " is-selected" : ""}`}
-                              onClick={(event) => {
-                                if (
-                                  !canSelect ||
-                                  (event.target as HTMLElement).closest(
-                                    "button, a, input",
-                                  )
-                                )
-                                  return;
-                                toggleForwardSelect(m);
-                              }}
-                            >
-                              <button
-                                type="button"
-                                role="checkbox"
-                                aria-checked={isChecked}
-                                aria-label={t("forward.selectMessage")}
-                                disabled={!canSelect}
-                                className="message-select-check"
-                                onClick={() => toggleForwardSelect(m)}
-                              >
-                                {isChecked && <Icon name="check" />}
-                              </button>
-                              {messageNode}
-                            </div>
-                            ) : messageNode;
-                          }}
-                        />
-                        {state.sends
-                          .filter(
-                            (s) =>
-                              s.threadId === state.selected &&
-                              !s.dismissed &&
-                              s.intent?.state !== "cancelled",
-                          )
-                          .map((s) => (
-                            <ConversationItem
-                              key={s.key}
-                              messageId={`pending:${s.key}`}
-                            >
-                              <Pending
-                                send={s}
-                                check={() => session.checkSend(s.key)}
-                                cancel={() => session.cancelSend(s.key)}
-                                dismiss={() => session.dismissSend(s.key)}
-                              />
-                            </ConversationItem>
-                          ))}
-                        <ConversationItem messageId="pending-media">
-                          {state.account && (
-                            <PendingAttachments
-                              key={state.account}
-                              connection={connection}
-                              account={state.account}
-                              threadId={state.selected}
-                              messages={state.messages}
-                            />
-                          )}
-                          {!state.loading &&
-                            state.selected &&
-                            wcdb.isEmpty && (
-                              <p className="empty-chat">
-                                {t("main.startConversation")}
-                              </p>
-                            )}
-                        </ConversationItem>
-                      </>
-                    )}
-                  </ConversationScroll>
-                  <div className="composer-wrap">
-                    {selectingForThread ? (
-                      <ForwardSelectionBar
-                        selectedMessages={selectedForwardMessages}
-                        onForwardSeparate={() => {
-                          if (!state.selected || selectedForwardMessages.length === 0) return;
-                          setForwardDialog({
-                            sourceThreadId: state.selected,
-                            messages: selectedForwardMessages,
-                            initialMode: "separate",
-                          });
-                        }}
-                        onForwardCombine={() => {
-                          if (!state.selected || selectedForwardMessages.length === 0) return;
-                          setForwardDialog({
-                            sourceThreadId: state.selected,
-                            messages: selectedForwardMessages,
-                            initialMode: "combine",
-                          });
-                        }}
-                        onCancel={() => setForwardSelection(null)}
-                      />
-                    ) : (
-                    <div className="composer" ref={composerInput}>
-                      {state.account && stickerDraft && <StickerDraftPreview connection={connection} account={state.account} draft={stickerDraft} remove={() => putSticker(draftKey)} />}
-                      {state.account && contactCardDraft && (
-                        <ContactCardDraftPreview
-                          connection={connection}
-                          account={state.account}
-                          draft={contactCardDraft}
-                          remove={() => putContactCard(draftKey)}
-                        />
-                      )}
-                      {!reply && pendingQuote.current && (
-                        <div className="composer-reply">
-                          <span className="reply-source">
-                            {quoteRestoring
-                              ? t("main.loadingReply")
-                              : t("main.quotedMessageUnavailable")}
-                          </span>
-                          <Button
-                            icon="close"
-                            label={t("main.removeReply")}
-                            onClick={clearReply}
-                          />
-                        </div>
-                      )}
-                      {reply && (
-                        <ReplyPreview
-                          message={reply}
-                          name={name}
-                          invalid={replyInvalid}
-                          cancel={clearReply}
-                        />
-                      )}
-                      <AttachmentTray draft={attachments}
-                        remove={id => { connection.attachmentDrafts.remove(state.account!, state.selected!, id); focusMessage(); }}
-                        quality={original => connection.attachmentDrafts.quality(state.account!, state.selected!, original ? "original" : "normal")} />
-                      {attachmentSendError?.target === draftKey && <p className="attachment-error" role="alert">{attachmentSendError.message}</p>}
-                      {attachments.files.length > 0 && reply && !draft.trim() && <p className="field-help">{t("main.writeTextQuotedReplyFiles")}</p>}
-                      {inlineEditor && state.account && state.selected ? <MentionEditor
-                        key={draftKey} connection={connection} account={state.account} thread={state.selected} inputRef={mentionInput}
-                        value={draft} tokens={draftMentions} disabled={!active} allowMentions={inlineCapable && active}
-                        canMentionAll={allowAllMention}
-                        openRequest={mentionOpen} placeholder={t("main.message", { selectedName })} onChange={changeDraft} onSend={send} onFocus={acknowledgeComposer} onEscape={clearReply}
-                      /> : <textarea
-                        ref={messageInput}
-                        aria-label={t("main.message2")}
-                        onFocus={acknowledgeComposer}
-                        onClick={acknowledgeComposer}
-                        onCompositionStart={() => {
-                          composing.current = true;
-                        }}
-                        onCompositionEnd={() => {
-                          composing.current = false;
-                        }}
-                        onBlur={() => {
-                          composing.current = false;
-                        }}
-                        rows={2}
-                        placeholder={
-                          state.selected
-                            ? t("main.message", { selectedName })
-                            : t("main.chooseConversation")
+                        threadId={state.selected}
+                        name={selectedName}
+                        onShareCard={(target) => setShareCardTarget(target)}
+                        onOpenContact={openContactCard}
+                        onOpenGroupCallPicker={(callType) =>
+                          setGroupCallPicker({
+                            groupId: state.selected!,
+                            groupName: selectedName,
+                            callType,
+                          })
                         }
-                        value={draft}
-                        disabled={!state.selected || !active}
-                        onChange={(e) => changeDraft(e.target.value)}
-                        onKeyDown={(e) => {
-                          // WebKit can end composition before its confirming Enter.
-                          // Leave IME keys untouched so candidate selection keeps working.
-                          if (
-                            e.defaultPrevented ||
-                            composing.current ||
-                            e.nativeEvent.isComposing ||
-                            e.nativeEvent.keyCode === 229
-                          ) {
-                            return;
-                          }
-                          if (e.key === "Escape" && reply) {
-                            e.preventDefault();
-                            clearReply();
-                            return;
-                          }
-                          if (e.key === "Enter" && !e.shiftKey) {
-                            e.preventDefault();
-                            if (!e.repeat) send();
-                          }
-                        }}
-                      />}
-                      {mentionProblems[draftKey] && (
-                        <p className="mention-error" role="alert">
-                          {richText("main.mentionRestoreFailed", {
-                            action: (
-                              <button
-                                onClick={() => {
-                                  setMentionProblems((values) => ({
-                                    ...values,
-                                    [draftKey]: false,
-                                  }));
-                                  changeDraft(draft);
-                                }}
-                              >
-                                {t("main.keepOnlyText")}
-                              </button>
-                            ),
-                          })}
-                        </p>
-                      )}
-                      {allMentionBlocked && (
-                        <p className="mention-error" role="alert">
-                          {allMentionProblem(state.selectedGroup, state.selected)}{" "}
-                          <button
-                            type="button"
-                            onClick={() => {
-                              const next = removeAllMentions(draft, draftMentions);
-                              changeDraft(next.text, next.tokens);
-                            }}
-                          >
-                            {t("main.removeEveryone")}
-                          </button>{" "}
-                          <button
-                            type="button"
-                            disabled={!active || state.opening}
-                            onClick={() => {
-                              void session
-                                .refreshConversations(
-                                  state.account,
-                                  false,
-                                  state.selected ?? undefined,
-                                )
-                                .catch(() => {});
-                            }}
-                          >
-                            {t("main.refresh")}
-                          </button>
-                        </p>
-                      )}
-                      <div className="composer-bottom">
-                        <div className="composer-tools" role="group" aria-label={t("main.messageActions")}>
-                          {state.account && state.capabilities.stickers === true && (
-                            <StickerPicker
-                              key={`sticker:${JSON.stringify([state.account, state.selected])}`}
-                              connection={connection}
-                              account={state.account}
-                              enabled={active && !!state.selected && !stickerDraft?.busy}
-                              stage={(draft) => {
-                                putSticker(draftKey, draft);
-                                focusMessage();
-                              }}
-                            />
-                          )}
-                          {state.account && <AttachmentPicker key={`attachment:${JSON.stringify([state.account, state.selected])}`} connection={connection} account={state.account} threadId={state.selected}
-                            composerRef={composerInput} mediaKinds={Array.isArray(state.capabilities.mediaKinds) ? state.capabilities.mediaKinds : []}
-                            capabilities={state.capabilities}
-                            focusMessage={focusMessage}
-                            enabled={active && !attachments.submission && Array.isArray(state.capabilities.mediaKinds) && state.capabilities.mediaKinds.length > 0} />}
-                          <Button icon="mention" label={t("main.mentionSomeone")}
-                            title={!state.selected?.endsWith("@chatroom") ? t("main.mentionsAvailableGroupChats") : !inlineCapable ? t("main.updateHubUseInlineMentions") : t("main.mentionSomeone")}
-                            disabled={!inlineCapable || !active} onClick={() => setMentionOpen(value => value + 1)} />
-                          {state.account && state.capabilities.contactCardSend === true && (
-                            <ContactCardPicker
-                              key={`contact-card:${JSON.stringify([state.account, state.selected])}`}
-                              connection={connection}
-                              account={state.account}
-                              enabled={active && !!state.selected && !contactCardDraft?.busy}
-                              stage={(draft) => {
-                                putContactCard(draftKey, draft);
-                                focusMessage();
-                              }}
-                            />
-                          )}
-                        </div>
-                        {simulator && <span className="composer-hint">{t("main.messagesStaySimulator")}</span>}
-                        <ComposerHelp label={t("main.keyboardShortcuts")}><span><kbd>Enter</kbd> {t("main.send")}</span><span><kbd>Shift</kbd> + <kbd>Enter</kbd> {t("main.newLine")}</span></ComposerHelp>
-                        <button
-                          className="send-btn"
-                          disabled={
-                            !state.selected ||
-                            (!draft.trim() && !attachments.files.length && !stickerDraft && !contactCardDraft) ||
-                            !!stickerDraft?.busy ||
-                            !!contactCardDraft?.busy ||
-                            (!draft.trim() && !!reply) ||
-                            !!attachments.submission ||
-                            !active ||
-                            !!pendingQuote.current ||
-                            replyInvalid || mentionProblems[draftKey] || allMentionBlocked
-                          }
-                          onClick={send}
-                        >
-                          {t("main.send2")} <Icon name="send" />
-                        </button>
-                      </div>
-                    </div>
+                      />
                     )}
                   </div>
-                </section>
-                {details && state.selected && (
-                  <Details
-                    key={`${state.account}:${state.selected}`}
-                    connection={connection}
-                    threadId={state.selected}
-                    name={selectedName}
-                    onShareCard={(target) => setShareCardTarget(target)}
-                    onOpenContact={openContactCard}
-                    onOpenGroupCallPicker={(callType) =>
-                      setGroupCallPicker({
-                        groupId: state.selected!,
-                        groupName: selectedName,
-                        callType,
-                      })
-                    }
-                  />
-                )}
-              </div>
-            </PhotoViewer>
-            </ForwardContext.Provider>
-          </ReplyContext.Provider>
-        </ConversationNavigation>
-      </main>
+                </PhotoViewer>
+              </ForwardContext.Provider>
+            </ReplyContext.Provider>
+          </ConversationNavigation>
+        </main>
       )}
       {callController && state.account && (
         <CallWorkspaceChrome
@@ -2313,10 +1201,7 @@ function Chats({
           selection={
             "request" in requestSelection
               ? {
-                  request:
-                    requests.items.find(
-                      (item) => item.id === requestSelection.request.id,
-                    ) ?? requestSelection.request,
+                  request: requests.items.find((item) => item.id === requestSelection.request.id) ?? requestSelection.request,
                 }
               : requestSelection
           }
@@ -2345,199 +1230,73 @@ function Chats({
             const account = state.account;
             if (!account || session.snapshot().account !== account) return;
             if (session.snapshot().selected !== threadId) select(threadId);
-            void session.reconcileContactCardSend(account, threadId, accepted)
+            void session
+              .reconcileContactCardSend(account, threadId, accepted)
               .then(() => session.refreshConversations(account))
               .catch(() => {});
           }}
         />
       )}
-      {forwardDialog && state.account && (
+      {msgSelection.forwardDialog && state.account && (
         <ForwardMessagesDialog
           connection={connection}
           account={state.account}
-          sourceThreadId={forwardDialog.sourceThreadId}
-          messages={forwardDialog.messages}
-          initialMode={forwardDialog.initialMode}
-          attempts={forwardAttempts.current}
+          sourceThreadId={msgSelection.forwardDialog.sourceThreadId}
+          messages={msgSelection.forwardDialog.messages}
+          initialMode={msgSelection.forwardDialog.initialMode}
+          attempts={msgSelection.forwardAttempts.current}
           resolveName={name}
-          close={() => setForwardDialog(null)}
+          close={() => msgSelection.setForwardDialog(null)}
           forwarded={(destination) => {
-            setForwardSelection(null);
+            msgSelection.clearSelection();
             void session.refresh().catch(() => {});
             select(destination);
           }}
         />
       )}
-
-
-      {accountMenu && (
-        <div
-          className="account-menu"
-          role="dialog"
-          aria-label={t("main.switchAccount")}
-        >
-          <div className="eyebrow">{t("main.wechatAccounts")}</div>
-          {state.accounts.map((a) => (
-            <button
-              key={a.id}
-              className={`account-option ${
-                a.id === state.account ? "selected" : ""
-              }`}
-              onClick={() => {
-                setAccountMenu(false);
-                if (a.authenticated) router.push({ name: "chats", server: here.server, account: a.id });
-                else switchAccount();
-              }}
-            >
-              <HubAvatar
-                connection={connection}
-                account={a.id}
-                username={a.ownUsername}
-                name={accountDisplayName(a)}
-              />
-              <span>
-                <strong>{accountDisplayName(a)}</strong>
-                <small>
-                  {a.authenticated
-                    ? t("main.signed")
-                    : t("main.signNeeded")}
-                </small>
-              </span>
-            </button>
-          ))}
-          <button
-            className="account-option account-action"
-            disabled={addingAccount}
-            onClick={() => {
-              setAccountMenu(false);
-              addAccount();
-            }}
-          >
-            <Icon name="plus" />{" "}
-            <span>
-              {addingAccount
-                ? t("main.opening")
-                : t("main.addWechatAccount")}
-            </span>
-          </button>
-          <button
-            className="account-option account-action"
-            onClick={() => switchAccount()}
-          >
-            <Icon name="people" />{" "}
-            <span>{t("main.chooseAccount")}</span>
-          </button>
-        </div>
-      )}
-      {newChat && state.account && (
-        <NewChat
-          key={state.account}
+      {msgSelection.downloadDialog && state.account && (
+        <DownloadMessagesDialog
           connection={connection}
           account={state.account}
-          close={() => router.up(view)}
-          open={(id) => select(id, "replace")}
+          sourceThreadId={msgSelection.downloadDialog.sourceThreadId}
+          messages={msgSelection.downloadDialog.messages}
+          close={() => msgSelection.setDownloadDialog(null)}
+          completed={() => msgSelection.clearSelection()}
         />
       )}
+
+      {accountMenu && (
+        <AccountMenu
+          connection={connection}
+          state={state}
+          here={here}
+          setAccountMenu={setAccountMenu}
+          switchAccount={switchAccount}
+          addAccount={addAccount}
+          addingAccount={addingAccount}
+        />
+      )}
+      {newChat && state.account && (
+        <NewChat key={state.account} connection={connection} account={state.account} close={() => router.up(view)} open={(id) => select(id, "replace")} />
+      )}
       {settings && (
-        <div className="overlay-backdrop" onClick={() => router.up(view)}>
-          <section
-            className="modal settings-modal"
-            role="dialog"
-            aria-modal="true"
-            aria-label={t("main.settings")}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="modal-head">
-              <h2>{t("main.settings")}</h2>
-              <Button
-                icon="close"
-                label={t("main.closeSettings")}
-                onClick={() => router.up(view)}
-              />
-            </div>
-            <div className="modal-body">
-              <label className="setting">
-                {t("main.appearance")}
-                <select
-                  value={theme}
-                  onChange={(e) => setTheme(e.target.value)}
-                >
-                  <option value="system">{t("main.system")}</option>
-                  <option value="light">{t("main.light")}</option>
-                  <option value="dark">{t("main.dark")}</option>
-                </select>
-              </label>
-              <label className="setting">
-                {t("main.language")}
-                <LanguageSelect />
-              </label>
-              <div className="setting">
-                <span>
-                  agent-wechat hub<small>{connection.endpoint}</small>
-                </span>
-                {simulator
-                  ? t("main.simulator2")
-                  : isLocalActive && localHubStatus?.state === "starting"
-                    ? t("desktopUi.localHubStarting")
-                    : isLocalActive && localHubStatus?.state === "official_conflict"
-                      ? t("desktopUi.localHubPaused")
-                      : isLocalActive &&
-                          (localHubStatus?.state === "stopped" ||
-                            localHubStatus?.state === "crashed" ||
-                            localHubStatus?.state === "failed")
-                        ? t("desktopUi.localHubStopped")
-                        : state.connected
-                          ? t("main.connected")
-                          : state.reconnecting
-                            ? t("main.reconnecting")
-                            : state.error
-                              ? t("main.unreachable")
-                              : t("main.connecting")}
-              </div>
-              {desktop && (
-                <>
-                  <DesktopPreferences
-                    onConnection={onConnect}
-                    onDisconnect={() => disconnect(false)}
-                    focusTroubleshoot={focusTroubleshoot}
-                    issueUrl={supportIssueUrl}
-                  />
-                  <button className="secondary" onClick={() => disconnect(false)}>{t("main.switchHub")}</button>
-                </>
-              )}
-              {state.account && (
-                <LocalCacheSettings
-                  connection={connection}
-                  account={state.account}
-                />
-              )}
-              <div className="setting settings-accounts">
-                <span>{t("main.accounts")}</span>
-                <button className="secondary" onClick={() => switchAccount()}>
-                  {t("main.manage2")}
-                </button>
-              </div>
-              {account && (
-                <AccountSettings
-                  key={account.id}
-                  connection={connection}
-                  account={account}
-                  signedOut={() => {
-                    session.deactivate(account.id);
-                    switchAccount(true);
-                  }}
-                  removed={() => {
-                    session.deactivate(account.id);
-                    void connection.clearCache(account.id);
-                    switchAccount(true);
-                  }}
-                />
-              )}
-              <alpha.SettingsSlot account={state.account} connection={connection} />
-              <SupportSettingsLinks issueUrl={supportIssueUrl} />
-            </div>
-          </section>
-        </div>
+        <SettingsDialog
+          connection={connection}
+          session={session}
+          state={state}
+          account={account}
+          simulator={simulator}
+          view={view}
+          theme={theme}
+          setTheme={setTheme}
+          switchAccount={switchAccount}
+          onConnect={onConnect}
+          disconnect={disconnect}
+          isLocalActive={isLocalActive}
+          localHubStatus={localHubStatus}
+          focusTroubleshoot={focusTroubleshoot}
+          supportIssueUrl={supportIssueUrl}
+        />
       )}
       <alpha.Overlays panels={alphaPanels} connection={connection} state={state} select={select} refreshWcdb={wcdb.refresh} />
       {supportPrompt.visible && supportPrompt.step && (

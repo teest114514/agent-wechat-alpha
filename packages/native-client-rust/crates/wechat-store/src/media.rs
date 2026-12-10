@@ -113,25 +113,9 @@ pub(crate) fn read_asset(db: &Connection, id: &str) -> Result<MediaAssetRecord> 
         payload: None,
     })
 }
-fn media_event(tx: &Connection, kind: &str, data: &Value) -> Result<i64> {
-    let seq = insert_event(tx, kind, data)?;
+fn media_event(tx: &Connection, data: &impl EventData) -> Result<i64> {
+    let seq = crate::insert_event_now(tx, data)?;
     crate::trim_events(tx)?;
-    Ok(seq)
-}
-/// Append one event without trimming the log; returns its sequence number.
-fn insert_event(tx: &Connection, kind: &str, data: &Value) -> Result<i64> {
-    let seq: i64 = tx.query_row("SELECT COALESCE(MAX(sequence),0)+1 FROM events", [], |r| {
-        r.get(0)
-    })?;
-    tx.execute(
-        "INSERT INTO events VALUES(?1,?2,?3,?4)",
-        params![
-            seq,
-            kind,
-            serde_json::to_string(data)?,
-            chrono::Utc::now().to_rfc3339()
-        ],
-    )?;
     Ok(seq)
 }
 /// Fields of a `job.updated` event that only report transfer progress.
@@ -142,7 +126,9 @@ const PROGRESS_FIELDS: [&str; 3] = ["completedBytes", "totalBytes", "updatedAt"]
 /// chunk. Sequence numbers are never reused, state changes are never
 /// merged, and the oldest event is never deleted (that would make a cursor
 /// just before it look expired).
-fn job_updated_event(tx: &Connection, job: &str, data: &Value) -> Result<()> {
+fn job_updated_event(tx: &Connection, event: &JobUpdatedEvent) -> Result<()> {
+    let job = &event.id;
+    let data = &serde_json::to_value(event)?;
     let key = format!("job-event:{job}");
     let previous: Option<i64> = tx
         .query_row(
@@ -151,7 +137,7 @@ fn job_updated_event(tx: &Connection, job: &str, data: &Value) -> Result<()> {
             |r| r.get(0),
         )
         .optional()?;
-    let seq = insert_event(tx, "job.updated", data)?;
+    let seq = crate::insert_event_now(tx, event)?;
     if let Some(previous) = previous {
         let row: Option<(String, String)> = tx
             .query_row(
@@ -173,7 +159,7 @@ fn job_updated_event(tx: &Connection, job: &str, data: &Value) -> Result<()> {
             strip(old) == strip(data)
         };
         if let Some((kind, raw)) = row {
-            if kind == "job.updated"
+            if kind == EventKind::JobUpdated.as_str()
                 && serde_json::from_str::<Value>(&raw).is_ok_and(|old| progress_only(&old))
             {
                 tx.execute("DELETE FROM events WHERE sequence=?1", [previous])?;
@@ -239,15 +225,15 @@ pub(crate) fn job_event(tx: &Connection, account: &str, row: &MediaJobRecord) ->
             }
         }
     }
-    let data = json!({"id":row.id,"jobId":row.id,"accountId":account,"kind":row.kind,"state":row.state,"phase":row.phase,"attempts":row.attempts,"cancelRequested":row.cancel_requested,"retryable":row.retryable,"reason":row.error_code,"assetId":row.data["assetId"],"sourceId":row.data["sourceId"],"threadId":row.data["threadId"],"serverMessageId":row.data["serverMessageId"],"completedBytes":row.data["completedBytes"],"totalBytes":row.data["totalBytes"],"result":row.data["result"],"createdAt":row.created_at,"updatedAt":row.updated_at});
-    job_updated_event(tx, &row.id, &data)?;
+    let event = JobUpdatedEvent::of(account, row);
+    job_updated_event(tx, &event)?;
     if row.kind == "send"
         && matches!(
             row.state.as_str(),
             "accepted" | "failed" | "cancelled" | "needs_review" | "unsupported"
         )
     {
-        media_event(tx, "send.updated", &data)?;
+        media_event(tx, &SendUpdatedEvent::Media(event))?;
     }
     Ok(())
 }
@@ -464,7 +450,7 @@ impl Store {
     ) -> Result<Vec<String>> {
         anyhow::ensure!(
             !prefix.is_empty() && (1..=1000).contains(&limit),
-            "invalid_limit"
+            codes::INVALID_LIMIT
         );
         self.control(account, |db| {
             let mut q = db.prepare(
@@ -493,14 +479,14 @@ impl Store {
             let tx = db.transaction()?;
             if kind == "send" {
                 let inhibited:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM runtime WHERE key='logged-out')",[],|r|r.get(0))?;
-                if inhibited {bail!("auth_required");}
+                if inhibited {bail!(codes::AUTH_REQUIRED);}
                 let key = key.strip_prefix("send:").ok_or_else(||anyhow::anyhow!("invalid media idempotency namespace"))?;
                 let exists:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM outbox WHERE idempotency_key=?1)",[key],|r|r.get(0))?;
-                if exists {bail!("idempotency_conflict");}
+                if exists {bail!(codes::IDEMPOTENCY_CONFLICT);}
             }
             let existing:Option<(String,String)> = tx.query_row("SELECT id,request_hash FROM media_jobs WHERE idempotency_key=?1",[key],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
             if let Some((id,old))=existing {
-                if old!=hash { bail!("idempotency_conflict"); }
+                if old!=hash { bail!(codes::IDEMPOTENCY_CONFLICT); }
                 return Ok((read_job(&tx,&id)?,false));
             }
             crate::retention::ensure_key_live(&tx, crate::retention::MEDIA_KEY, key)?;
@@ -508,7 +494,7 @@ impl Store {
                 crate::retention::ensure_key_live(&tx, crate::retention::SEND_KEY, send)?;
             }
             let queued:u32=tx.query_row("SELECT count(*) FROM media_jobs WHERE state IN ('queued','running')",[],|r|r.get(0))?;
-            if queued>=100 { bail!("media_queue_full"); }
+            if queued>=100 { return Err(crate::MediaQueueFullError.into()); }
             let now=chrono::Utc::now().to_rfc3339();
             tx.execute("INSERT INTO media_jobs VALUES(?1,?2,?3,?4,'queued','queued',0,0,0,NULL,?5,?6,?7,?7)",params![id,key,hash,kind,serde_json::to_string(data)?,payload,now])?;
             let row=read_job(&tx,id)?;
@@ -577,7 +563,7 @@ impl Store {
             existing
                 .map(|(id, old)| {
                     if old != hash {
-                        bail!("idempotency_conflict");
+                        bail!(codes::IDEMPOTENCY_CONFLICT);
                     }
                     read_job(db, &id)
                 })
@@ -608,42 +594,34 @@ impl Store {
         account: &str,
         limit: usize,
     ) -> Result<Vec<(String, String)>> {
-        anyhow::ensure!((1..=101).contains(&limit), "invalid_limit");
+        anyhow::ensure!((1..=101).contains(&limit), codes::INVALID_LIMIT);
         self.control(account,|db|{
             let cursor:Option<Vec<u8>>=db.query_row("SELECT value FROM runtime WHERE key='media-writeback-cursor'",[],|r|r.get(0)).optional()?;
             let (family,id): (String,String)=match cursor {
                 Some(bytes)=>serde_json::from_slice(&bytes)?,
                 None=>(String::new(),String::new()),
             };
-            anyhow::ensure!(family.is_empty() || matches!(family.as_str(),"asset"|"job"),"invalid_media_repair_cursor");
-            anyhow::ensure!(id.len()<=255 && !id.chars().any(char::is_control),"invalid_media_repair_cursor");
+            anyhow::ensure!(family.is_empty() || matches!(family.as_str(),"asset"|"job"),codes::INVALID_MEDIA_REPAIR_CURSOR);
+            anyhow::ensure!(id.len()<=255 && !id.chars().any(char::is_control),codes::INVALID_MEDIA_REPAIR_CURSOR);
             let mut q=db.prepare("SELECT family,id FROM (SELECT 'asset' AS family,id FROM media_assets WHERE kind IN ('image','file','video','voice') AND json_extract(metadata_json,'$.state')='available' AND coalesce(json_extract(metadata_json,'$.officialWriteback'),'') NOT IN ('complete','not_applicable') UNION ALL SELECT 'job' AS family,id FROM media_jobs WHERE kind IN ('sticker_saved','sticker_pack','sticker_send','sticker_acquire') AND length(payload)>0 AND json_extract(data_json,'$.serverAcceptance')='accepted' AND coalesce(json_extract(data_json,'$.profileWriteback'),'')!='complete' AND NOT (kind='sticker_acquire' AND state='available' AND json_extract(data_json,'$.profileWriteback')='not_applicable') UNION ALL SELECT 'job' AS family,id FROM media_jobs j WHERE j.kind='send' AND (j.state='accepted' OR json_extract(j.data_json,'$.serverMessageId') IS NOT NULL OR EXISTS(SELECT 1 FROM json_each(j.data_json,'$.result.chunks') c WHERE json_extract(c.value,'$.state')='accepted')) AND coalesce(json_extract(j.data_json,'$.result.officialMediaWriteback'),'') NOT IN ('complete','not_applicable')) ORDER BY CASE WHEN family>?2 OR (family=?2 AND id>?3) THEN 0 ELSE 1 END,family,id LIMIT ?1")?;
             let rows=q.query_map(params![limit,family,id],|r|Ok((r.get(0)?,r.get(1)?)))?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
     }
     /// Move the bounded scan beyond an attempted item, including persistent
-    /// conflicts. A crash before this checkpoint repeats only a local replay;
-    /// the checkpoint and its audit event either both commit or both roll back.
-    pub fn record_media_writeback_scan(
-        &self,
-        account: &str,
-        family: &str,
-        id: &str,
-        repaired: bool,
-    ) -> Result<()> {
+    /// conflicts. A crash before this checkpoint repeats only a local replay.
+    pub fn record_media_writeback_scan(&self, account: &str, family: &str, id: &str) -> Result<()> {
         anyhow::ensure!(
             matches!(family, "asset" | "job")
                 && !id.is_empty()
                 && id.len() <= 255
                 && !id.chars().any(char::is_control),
-            "invalid_media_repair_cursor"
+            codes::INVALID_MEDIA_REPAIR_CURSOR
         );
         let bytes = serde_json::to_vec(&(family, id))?;
         self.control(account,|db|{
             let tx=db.transaction()?;
             tx.execute("INSERT INTO runtime(key,value)VALUES('media-writeback-cursor',?1)ON CONFLICT(key)DO UPDATE SET value=excluded.value",[bytes])?;
-            media_event(&tx,"media.writeback_examined",&json!({"accountId":account,"family":family,"id":id,"repaired":repaired}))?;
             tx.commit()?;
             Ok(())
         })
@@ -688,9 +666,9 @@ impl Store {
     pub fn retry_media_job(&self, account: &str, id: &str) -> Result<MediaJobRecord> {
         self.control(account,|db|{
             let tx=db.transaction()?;let row=read_job(&tx,id)?;
-            if !row.retryable || !matches!(row.state.as_str(),"failed"|"cancelled") || row.attempts>=3 || matches!(row.phase.as_str(),"reserving"|"uploading"|"submitting"|"rejected") {bail!("media_job_not_retryable");}
+            if !row.retryable || !matches!(row.state.as_str(),"failed"|"cancelled") || row.attempts>=3 || matches!(row.phase.as_str(),"reserving"|"uploading"|"submitting"|"rejected") {bail!(codes::MEDIA_JOB_NOT_RETRYABLE);}
             let queued:u32=tx.query_row("SELECT count(*) FROM media_jobs WHERE state IN ('queued','running')",[],|r|r.get(0))?;
-            if queued>=100 {bail!("media_queue_full");}
+            if queued>=100 {return Err(crate::MediaQueueFullError.into());}
             tx.execute("UPDATE media_jobs SET state='queued',cancel_requested=0,error_code=NULL,retryable=0,updated_at=?2 WHERE id=?1",params![id,chrono::Utc::now().to_rfc3339()])?;
             let row=read_job(&tx,id)?;job_event(&tx,account,&row)?;
             tx.commit()?;Ok(row)
@@ -714,21 +692,21 @@ impl Store {
                 || old.state!=expected.state || old.phase!=expected.phase || old.attempts!=expected.attempts
                 || old.error_code!=expected.error_code || old.payload!=expected.payload || old.data!=expected.data
                 || old.updated_at!=expected.updated_at {
-                bail!("completed_upload_retry_not_admitted");
+                bail!(codes::COMPLETED_UPLOAD_RETRY_NOT_ADMITTED);
             }
             let hash:String=tx.query_row("SELECT request_hash FROM media_jobs WHERE id=?1",[&old.id],|r|r.get(0))?;
-            if hash!=retry.request_hash {bail!("completed_upload_retry_not_admitted");}
+            if hash!=retry.request_hash {bail!(codes::COMPLETED_UPLOAD_RETRY_NOT_ADMITTED);}
             let source:(String,u64,String)=tx.query_row("SELECT name,byte_length,sha256 FROM media_sources WHERE id=?1",[&retry.source.id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
-            if source.0!=retry.source.name || source.1!=retry.source.byte_length || source.2!=retry.source.sha256 {bail!("completed_upload_retry_not_admitted");}
+            if source.0!=retry.source.name || source.1!=retry.source.byte_length || source.2!=retry.source.sha256 {bail!(codes::COMPLETED_UPLOAD_RETRY_NOT_ADMITTED);}
             let value=|key:&str|->Result<Option<Vec<u8>>>{Ok(tx.query_row("SELECT value FROM runtime WHERE key=?1",[key],|r|r.get(0)).optional()?)};
             let accepted=format!("{:x}",Sha256::digest(retry.expected_authorization));
             if value("logged-out")?.is_some() || value("logout-epoch")?.as_deref()!=retry.expected_logout_epoch
                 || value("account-state")?.as_deref()!=Some(retry.expected_authorization)
                 || value("saved-login-accepted-state-generation")?.as_deref()!=Some(accepted.as_bytes())
                 || value("desired")?.as_deref()!=Some(b"connected")
-                || value("validated-generation")?.as_deref()!=Some(retry.ownership_generation.as_bytes()) {bail!("authorization_generation_changed");}
+                || value("validated-generation")?.as_deref()!=Some(retry.ownership_generation.as_bytes()) {bail!(codes::AUTHORIZATION_GENERATION_CHANGED);}
             let queued:u32=tx.query_row("SELECT count(*) FROM media_jobs WHERE state IN ('queued','running')",[],|r|r.get(0))?;
-            if queued>=100 {bail!("media_queue_full");}
+            if queued>=100 {return Err(crate::MediaQueueFullError.into());}
             let mut data=old.data.clone();
             data["result"]["completedUploadReuse"]=json!({"requestedAt":chrono::Utc::now().to_rfc3339(),"previousReason":old.error_code});
             tx.execute("UPDATE media_jobs SET state='queued',cancel_requested=0,error_code=NULL,retryable=0,data_json=?2,payload=?3,updated_at=?4 WHERE id=?1",params![old.id,serde_json::to_string(&data)?,retry.payload,chrono::Utc::now().to_rfc3339()])?;
@@ -742,9 +720,10 @@ impl Store {
         self.control(account,|db|{
             let tx=db.transaction()?;
             let ids={let mut q=tx.prepare("SELECT id FROM media_jobs WHERE state='running'")?;let rows=q.query_map([],|r|r.get::<_,String>(0))?;rows.collect::<rusqlite::Result<Vec<_>>>()?};
-            let now=chrono::Utc::now().to_rfc3339();
-            tx.execute("UPDATE media_jobs SET state='needs_review',error_code=CASE WHEN phase='reserving' THEN 'restart_during_reservation' ELSE 'restart_after_submission' END,retryable=0,updated_at=?1 WHERE state='running' AND kind IN ('send','sticker_saved','sticker_pack','sticker_acquire','sticker_send') AND phase IN ('reserving','uploading','submitting')",[&now])?;
-            tx.execute("UPDATE media_jobs SET state=CASE WHEN cancel_requested=1 THEN 'cancelled' WHEN attempts<3 THEN 'queued' ELSE 'failed' END,retryable=CASE WHEN attempts<3 THEN 1 ELSE 0 END,error_code='worker_interrupted',updated_at=?1 WHERE state='running'",[&now])?;
+            // With no running job, the transaction only reads (#988).
+            let now=chrono::Utc::now().to_rfc3339();let running=!ids.is_empty();
+            if running {tx.execute("UPDATE media_jobs SET state='needs_review',error_code=CASE WHEN phase='reserving' THEN 'restart_during_reservation' ELSE 'restart_after_submission' END,retryable=0,updated_at=?1 WHERE state='running' AND kind IN ('send','sticker_saved','sticker_pack','sticker_acquire','sticker_send') AND phase IN ('reserving','uploading','submitting')",[&now])?;}
+            if running {tx.execute("UPDATE media_jobs SET state=CASE WHEN cancel_requested=1 THEN 'cancelled' WHEN attempts<3 THEN 'queued' ELSE 'failed' END,retryable=CASE WHEN attempts<3 THEN 1 ELSE 0 END,error_code='worker_interrupted',updated_at=?1 WHERE state='running'",[&now])?;}
             for id in &ids {job_event(&tx,account,&read_job(&tx,id)?)?;}
             tx.commit()?;Ok(ids.len())
         })
@@ -790,28 +769,27 @@ impl Store {
         })
     }
     /// Note that a listing just returned this asset, so retention's idle
-    /// clock restarts (at most one write a day per row). Returns whether the
+    /// clock restarts (at most one write a day per row, read first so a row
+    /// touched within the day takes no write lock, #988). Returns whether the
     /// row exists. A read snapshot changes nothing and reports `true`.
     pub fn touch_media_asset(&self, account: &str, id: &str) -> Result<bool> {
         if self.is_read_snapshot() {
             return Ok(true);
         }
-        let now = chrono::Utc::now();
+        let (now, day) = (chrono::Utc::now(), chrono::Duration::days(1));
         self.control(account, |db| {
-            let touched = db.execute(
-                "UPDATE media_assets SET updated_at=?2 WHERE id=?1 AND updated_at<?3",
-                params![
-                    id,
-                    now.to_rfc3339(),
-                    (now - chrono::Duration::days(1)).to_rfc3339()
-                ],
-            )?;
-            Ok(touched == 1
-                || db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM media_assets WHERE id=?1)",
-                    [id],
-                    |r| r.get(0),
-                )?)
+            let sql = "SELECT updated_at FROM media_assets WHERE id=?1";
+            let Some(updated) = db
+                .query_row(sql, [id], |r| r.get::<_, String>(0))
+                .optional()?
+            else {
+                return Ok(false);
+            };
+            if updated < (now - day).to_rfc3339() {
+                let sql = "UPDATE media_assets SET updated_at=?2 WHERE id=?1";
+                db.execute(sql, params![id, now.to_rfc3339()])?;
+            }
+            Ok(true)
         })
     }
     pub fn media_asset(&self, account: &str, id: &str) -> Result<MediaAssetRecord> {
@@ -934,11 +912,7 @@ impl Store {
             )?;
             let row = read_asset(&tx, id)?;
             if old.metadata["state"] != "available" && metadata["state"] == "available" {
-                media_event(
-                    &tx,
-                    "media.ready",
-                    &json!({"assetId":id,"jobId":metadata["jobId"],"accountId":account}),
-                )?;
+                media_event(&tx, &MediaReadyEvent::of(account, id, metadata))?;
             }
             tx.commit()?;
             if let Some(file) = file {
@@ -1009,7 +983,7 @@ impl Store {
                     |r| r.get(0),
                 )?;
                 if !cached {
-                    bail!("media_bytes_missing");
+                    bail!(codes::MEDIA_BYTES_MISSING);
                 }
             }
             let now = chrono::Utc::now().to_rfc3339();
@@ -1033,11 +1007,7 @@ impl Store {
                 }
                 let row = read_asset(&tx, id)?;
                 if old.metadata["state"] != "available" && metadata["state"] == "available" {
-                    media_event(
-                        &tx,
-                        "media.ready",
-                        &json!({"assetId":id,"jobId":metadata["jobId"],"accountId":account}),
-                    )?;
+                    media_event(&tx, &MediaReadyEvent::of(account, id, metadata))?;
                 }
                 Ok(row)
             })();
@@ -1060,7 +1030,7 @@ impl Store {
         account: &str,
         limit: usize,
     ) -> Result<Vec<(String, String)>> {
-        anyhow::ensure!((1..=1000).contains(&limit), "invalid_limit");
+        anyhow::ensure!((1..=1000).contains(&limit), codes::INVALID_LIMIT);
         self.control(account, |db| {
             let mut q = db.prepare(
                 "SELECT family,id FROM (SELECT 'asset' AS family,id FROM media_assets WHERE payload IS NOT NULL UNION ALL SELECT 'source' AS family,id FROM media_sources WHERE payload_file IS NULL) ORDER BY family,id LIMIT ?1",
@@ -1156,7 +1126,7 @@ impl Store {
             let needed =
                 u64::try_from(pages.saturating_mul(size).saturating_mul(2)).unwrap_or(u64::MAX);
             if fs2::available_space(&directory)? < needed {
-                bail!("control_compaction_needs_space");
+                bail!(codes::CONTROL_COMPACTION_NEEDS_SPACE);
             }
             db.execute_batch("PRAGMA auto_vacuum=INCREMENTAL;VACUUM;")?;
             checkpoint(db)?;
@@ -1172,7 +1142,7 @@ impl Store {
         account: &str,
         settled_seconds: i64,
     ) -> Result<Vec<(String, bool)>> {
-        anyhow::ensure!(settled_seconds >= 0, "invalid_limit");
+        anyhow::ensure!(settled_seconds >= 0, codes::INVALID_LIMIT);
         let before = (chrono::Utc::now() - chrono::Duration::seconds(settled_seconds)).to_rfc3339();
         self.control(account, |db| {
             let mut q = db.prepare(
@@ -1190,7 +1160,7 @@ impl Store {
         account: &str,
         settled_seconds: i64,
     ) -> Result<Vec<(String, bool)>> {
-        anyhow::ensure!(settled_seconds >= 0, "invalid_limit");
+        anyhow::ensure!(settled_seconds >= 0, codes::INVALID_LIMIT);
         let before = (chrono::Utc::now() - chrono::Duration::seconds(settled_seconds)).to_rfc3339();
         self.control(account, |db| {
             let mut query = db.prepare("SELECT json_extract(data_json,'$.sourceId'), (retryable=0 AND updated_at<=?1 AND (((state IN ('failed','cancelled','unsupported','expired') OR (state='available' AND (kind='sticker_prepare' OR json_extract(data_json,'$.profileWriteback')='complete'))) AND (coalesce(json_extract(data_json,'$.serverAcceptance'),'')!='accepted' OR coalesce(json_extract(data_json,'$.profileWriteback'),'')='complete')) OR (state='needs_review' AND coalesce(error_code,'')='review_expired'))) FROM media_jobs WHERE kind IN ('sticker_prepare','sticker_send') AND json_type(data_json,'$.sourceId')='text'")?;
@@ -1207,7 +1177,7 @@ impl Store {
         now: i64,
         limit: u32,
     ) -> Result<usize> {
-        anyhow::ensure!((1..=1000).contains(&limit), "invalid_limit");
+        anyhow::ensure!((1..=1000).contains(&limit), codes::INVALID_LIMIT);
         let files = self.media_directory(account)?;
         self.control(account, |db| {
             let tx = db.transaction()?;
@@ -1247,8 +1217,12 @@ mod tests {
     fn progress_updates_replace_the_previous_progress_event_without_reusing_sequences() {
         let (_dir, s) = setup();
         // An unrelated first event, so the job's events are never the oldest.
-        s.append_event_once("test", "first", "account.push", &json!({}))
-            .unwrap();
+        s.append_event_once(
+            "test",
+            "first",
+            &Diagnostic::new(EventKind::AccountPush, json!({})),
+        )
+        .unwrap();
         let (mut row, _) = s
             .create_media_job(
                 "test",
@@ -1332,10 +1306,8 @@ mod tests {
             s.control("test", |db| {
                 let tx = db.transaction()?;
                 for n in 0..count {
-                    tx.execute(
-                        "INSERT INTO events VALUES((SELECT MAX(sequence)+1 FROM events),'account.push',?1,'2026-01-01T00:00:00+00:00')",
-                        [format!("{{\"n\":{n}}}")],
-                    )?;
+                    let data = Diagnostic::new(EventKind::AccountPush, json!({"n":n}));
+                    crate::insert_event(&tx, &data, "2026-01-01T00:00:00+00:00")?;
                 }
                 tx.commit()?;
                 Ok(())
@@ -1642,36 +1614,34 @@ mod tests {
         }
         let next = |s: &Store| s.media_writeback_candidates("test", 1).unwrap()[0].clone();
         assert_eq!(next(&s), ("asset".into(), "a".into()));
-        s.record_media_writeback_scan("test", "asset", "a", false)
-            .unwrap();
+        s.record_media_writeback_scan("test", "asset", "a").unwrap();
         assert_eq!(next(&s), ("asset".into(), "b".into()));
         drop(s);
         let s = Store::open_existing(&dir.path().join("data")).unwrap();
         assert_eq!(next(&s), ("asset".into(), "b".into()));
-        s.control("test",|db|{db.execute_batch("CREATE TRIGGER refuse_repair_event BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT,'synthetic failure'); END;")?;Ok(())}).unwrap();
-        assert!(s
-            .record_media_writeback_scan("test", "asset", "b", false)
-            .is_err());
+        s.control("test", |db| {
+            db.execute_batch(
+                "CREATE TRIGGER refuse_repair_cursor \
+                 BEFORE UPDATE ON runtime \
+                 WHEN NEW.key='media-writeback-cursor' \
+                 BEGIN SELECT RAISE(ABORT,'synthetic failure'); END;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(s.record_media_writeback_scan("test", "asset", "b").is_err());
         assert_eq!(next(&s), ("asset".into(), "b".into()));
         s.control("test", |db| {
-            db.execute_batch("DROP TRIGGER refuse_repair_event")?;
+            db.execute_batch("DROP TRIGGER refuse_repair_cursor")?;
             Ok(())
         })
         .unwrap();
         for id in ["b", "c"] {
-            s.record_media_writeback_scan("test", "asset", id, false)
-                .unwrap();
+            s.record_media_writeback_scan("test", "asset", id).unwrap();
         }
         assert_eq!(next(&s), ("asset".into(), "a".into()));
         assert!(s.incomplete_media_writeback("test").unwrap());
-        assert_eq!(
-            s.events("test", 0, 100)
-                .unwrap()
-                .iter()
-                .filter(|event| event.kind == "media.writeback_examined")
-                .count(),
-            3
-        );
+        assert!(s.events("test", 0, 100).unwrap().is_empty());
     }
     #[test]
     fn job_and_media_events_rollback_together_and_retries_do_not_duplicate() {

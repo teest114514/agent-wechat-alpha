@@ -1,6 +1,8 @@
 // Seeds a fresh simulator hub through the same HTTP API the UI uses and the
 // simulator's control port. Everything a scene sees is created here, in a fixed
 // order, on a simulator clock that only moves when a scene advances it.
+import { join } from "node:path";
+import { test } from "@playwright/test";
 import { NativeWeChatClient } from "@agent-wechat/shared";
 import { ACCOUNT, SPARE } from "./accounts.mjs";
 
@@ -8,8 +10,13 @@ export { ACCOUNT, SPARE };
 
 const wait = (ms) => new Promise((done) => setTimeout(done, ms));
 
-/** Polls `read` until `done(value)` holds. Short intervals; fails instead of hanging. */
-async function until(what, read, done, timeoutMs = 15_000) {
+/**
+ * Polls `read` until `done(value)` holds. Short intervals; fails instead of hanging. The
+ * limit is generous because the hub's work queues for the CPU while other workers build
+ * their worlds at the same time: signing in derives the profile's database keys, several
+ * CPU-seconds, and each worker signs in when it starts, or restarts after a failure.
+ */
+async function until(what, read, done, timeoutMs = 60_000) {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
     const value = await read();
@@ -19,29 +26,89 @@ async function until(what, read, done, timeoutMs = 15_000) {
   }
 }
 
+/** What an account's status must show again after a restart before a restored world is ready. */
+const RESTORED_FIELDS = ["authenticated", "connection", "incomingTransport", "contactSyncReady"];
+
+/**
+ * Worlds saved once per Playwright worker and restored for each scene that needs
+ * them (see `snapshot`). `root` holds the copies; they are only valid for stacks on
+ * the same data directory, which the scenes' worker fixture keeps fixed.
+ */
+export function templateStore(root) {
+  return { root, saved: new Map() };
+}
+
 /**
  * What a scene's `setup` receives. `server` and `account` are the identifiers the
- * scene's route needs; the other members change the simulator.
+ * scene's route needs; the other members change the simulator. With `templates`,
+ * `snapshot` reuses a world another scene in the same worker already built.
  */
-export function seeder(stack) {
-  const client = new NativeWeChatClient({ baseUrl: stack.hub.endpoint, token: stack.hub.token });
+export function seeder(stack, { templates } = {}) {
+  const connect = () => new NativeWeChatClient({ baseUrl: stack.hub.endpoint, token: stack.hub.token });
+  let client = connect();
   let keys = 0;
   const key = (purpose) => `scenes-${purpose}-${++keys}`;
+  /** Each account's status fields that a restart resets until the hub has reconnected. */
+  const accountStates = async () =>
+    Object.fromEntries(
+      await Promise.all(
+        (await client.accounts()).items.map(async ({ id }) => {
+          const status = await client.account(id);
+          return [id, Object.fromEntries(RESTORED_FIELDS.map((field) => [field, status[field]]))];
+        }),
+      ),
+    );
   const sim = {
-    client,
-    server: stack.hub.serverId,
+    get client() {
+      return client;
+    },
+    /** The hub's server ID, which a restored world brings with it. */
+    get server() {
+      return stack.hub.serverId;
+    },
     account: ACCOUNT.id,
+    /**
+     * Builds a world with `seed` the first time a worker asks for `name`, then saves the
+     * hub and simulator data. Every scene that asks, the first included, gets a copy of
+     * that data on a restarted hub, once its accounts have reconnected as they were when
+     * saved, so each sees the same state whichever ran first. Without `templates` (the
+     * journeys), it just runs `seed`.
+     */
+    async snapshot(name, seed) {
+      if (!templates) return seed(sim);
+      let saved = templates.saved.get(name);
+      if (!saved) {
+        // Building a world runs several of the waits above in a row, inside this scene's
+        // test. Give the test room for them, so a slow one fails with its own message
+        // instead of the test's timeout.
+        test.info().setTimeout(test.info().timeout + 120_000);
+        const world = await seed(sim);
+        const accounts = await accountStates();
+        const dir = join(templates.root, name);
+        await stack.save(dir);
+        saved = { dir, from: stack.dataDir, world, accounts, keys, avatarInitials: [...sim.avatarInitials] };
+        templates.saved.set(name, saved);
+      }
+      if (saved.from !== stack.dataDir) throw new Error(`World ${name} was saved from ${saved.from}, not ${stack.dataDir}`);
+      await stack.restore(saved.dir);
+      client = connect();
+      keys = saved.keys;
+      sim.avatarInitials.splice(0, sim.avatarInitials.length, ...saved.avatarInitials);
+      const expected = JSON.stringify(saved.accounts);
+      await until(
+        `the restored accounts to reconnect (${expected})`,
+        () => accountStates(),
+        (states) => JSON.stringify(states) === expected,
+      );
+      return structuredClone(saved.world);
+    },
     /** Creates an account on the hub without signing it in. */
     async addAccount(account) {
       await client.createAccount(account);
     },
     /** Signs an account in the way a person does: scan the QR code, then approve on the phone. */
     async signIn(account = ACCOUNT) {
-      const operation = await client.login(
-        account.id,
-        { strategy: "auto", timeoutSeconds: 900, qrRefresh: { mode: "auto", maxRefreshes: 3 } },
-        key("login"),
-      );
+      const operation = await client.login(account.id, { strategy: "auto", timeoutSeconds: 900, qrRefresh: { mode: "auto", maxRefreshes: 3 } }, key("login"));
       await until(
         "the sign-in QR code",
         () => client.operation(account.id, operation.id),
@@ -99,6 +166,39 @@ export function seeder(stack) {
         }
       }
     },
+    /**
+     * Waits until the hub has finished the downloads it starts by itself when media arrives
+     * (assets it marks `autoDownloadAllowed`, within the account's size limit), so a scene
+     * shows the media as it is shortly after receipt instead of racing those downloads.
+     */
+    async autoDownloaded(messageIds) {
+      for (const id of messageIds)
+        await until(
+          `the automatic downloads of ${id}`,
+          async () => (await client.mediaAssets(ACCOUNT.id, id)).items,
+          (items) => !items.some((asset) => asset.autoDownloadAllowed && asset.state === "pending"),
+        );
+    },
+    /**
+     * Has the hub download the thumbnails of a forwarded chat history's images and videos, as
+     * the viewer would on opening it, so the viewer finds them cached.
+     */
+    async warmChatHistory(messageId) {
+      const message = await client.message(ACCOUNT.id, messageId);
+      for (const item of message.chatHistory?.items ?? []) {
+        if (!["image", "video"].includes(item.kind)) continue;
+        const { items } = await client.chatHistoryItemMedia(ACCOUNT.id, messageId, item.id);
+        for (const asset of items.filter((each) => each.variant === "thumbnail" && each.state === "pending")) {
+          const job = await client.transferChatHistoryItemMedia(ACCOUNT.id, item.id, { messageId, assetId: asset.id, quality: asset.variant });
+          const done = await until(
+            "the thumbnail to download",
+            () => client.job(ACCOUNT.id, job.id),
+            (current) => ["available", "accepted", "failed", "cancelled", "needs_review", "partial", "expired", "unsupported"].includes(current.state),
+          );
+          if (done.state !== "available") throw new Error(`Thumbnail download ${done.state}`);
+        }
+      }
+    },
     /** Moves the simulator clock, which stamps every message created afterwards. */
     advance: (seconds) => stack.control({ op: "advance", seconds }),
     /**
@@ -110,17 +210,21 @@ export function seeder(stack) {
      * Makes the simulator refuse the account's saved sign-ins with a synthetic
      * service `code`; `null` clears it. QR sign-ins still work.
      */
-    refuseSavedLogin: (account, code) =>
-      stack.control({ op: "saved_login_fault", account: account.id, code }),
+    refuseSavedLogin: (account, code) => stack.control({ op: "saved_login_fault", account: account.id, code }),
     /**
      * A message from a contact; `self` makes it a message from the account itself. In a
      * group, `sender` names the contact who speaks.
      */
     inbound: (peer, body, { self = false, notify = true, sender } = {}) =>
       stack.control({ op: "inbound", account: ACCOUNT.id, peer, body, self_sent: self, notify, sender }),
-    /** An image, file, video, voice note or sticker from a contact, or from `sender` in a group. */
-    media: (peer, kind, { sender } = {}) =>
-      stack.control({ op: "receive_media", account: ACCOUNT.id, peer, kind, sender }),
+    /**
+     * An image, file, video, voice note, sticker, forwarded chat history (`chat_history`), Group
+     * Note (`group_note`, then `group_note_joined` for its next copy) or Channels contact card
+     * (`channels_card`) from a contact, or from `sender` in a group. `file_upload_notice` posts the
+     * upload notice for the file fixture, and `uploaded_file` then posts that file, which replaces
+     * the chat's latest notice.
+     */
+    media: (peer, kind, { sender } = {}) => stack.control({ op: "receive_media", account: ACCOUNT.id, peer, kind, sender }),
     /** Creates a group and returns its conversation ID. */
     async createGroup(name, members) {
       const operation = await client.createGroup(ACCOUNT.id, { name, members }, key("group"));

@@ -16,17 +16,19 @@ WeChat has many kinds of message. The daemon handles each one in one of three wa
 | Voice | Audio, downloaded and prepared automatically | Transcript if configured, otherwise the audio |
 | Animated sticker | The original sticker, with its animation | Image |
 | Quote reply | Your reply's text, plus the quoted message | Reply text and a labeled quote |
-| Forwarded chat | A readable list of who said what | Same text |
+| Forwarded chat | A readable list of who said what, and each forwarded message as an item with its own ID | Same text |
 | Link card (article, music, video) | Title, description, link, source and thumbnail when available | Card text and thumbnail |
 | Static location | Coordinates, name and address when shared, and a readable description | Location text |
 | Live location notice | The sender's title for the share | A notice only. It doesn't start live tracking |
-| Contact card | Card type (person, Official Account, WeCom), display name, and organization or verification when present; send via CLI, HTTP API or desktop app | Delivered as a contact card summary; send with `wechat_send_contact_card` |
+| Contact card | Card type (person, Official Account, WeCom, Channels account), display name, and organization or verification when present; send via CLI, HTTP API or desktop app (not Channels cards) | Delivered as a contact card summary; send with `wechat_send_contact_card` |
 | Call record | Voice or video, the outcome and the duration | Read-only text. Doesn't start a turn |
 | Note | Title and excerpt | Note text |
+| Group Note (接龙) | The note's whole text, plus its title, example line and each entry with who added it | The note's text |
 | Mini Program | App name, title and description | A passive summary |
 | Channels live | Host and stream title | A passive summary |
-| Transfer | Status, amount and memo | Read-only text. Doesn't start a turn, and can't accept or reject |
+| Transfer | Status, amount and memo | Read-only text. Doesn't start a turn. You can accept or send it back from the CLI or API |
 | Red packet or split bill | Greeting or title, and status or your involvement | Read-only text. Doesn't start a turn, and can't open it |
+| Pat (拍一拍) | The sentence ("Mei patted me"), filled in with current names, and who patted whom; send via CLI, HTTP API or desktop app | In history only. Doesn't start a turn |
 | System notice | The notice text, with no author | Not a new agent turn |
 | Recalled message | "[Message recalled]" | Removed from pending work |
 | Anything else | Marked unsupported | Not sent to the agent |
@@ -39,7 +41,13 @@ When WeChat reports that a transfer or red packet expired, or a transfer's recei
 
 WeChat also sends system notices about a transfer. The payer gets one when it expires. The receiver gets a single notice that changes over time: a reminder to accept, a reminder two hours before it expires, then that it expired. The chat keeps one entry and replaces its text. The official Linux app keeps the first text instead.
 
-The daemon never asks WeChat for a status and never marks a payment expired from the clock. Until an update arrives, a transfer stays `pending` and a red packet stays `unknown`. WeChat may not send red packet updates at all.
+The daemon never marks a payment expired from the clock. It asks WeChat for a transfer's status only when you accept or send it back, before and after the action. Until an update arrives, a transfer stays `pending` and a red packet stays `unknown`. WeChat may not send red packet updates at all.
+
+Accepting or sending back a transfer moves real money. The daemon does what the official app does: it asks WeChat whether the transfer is still pending, sends the action once if it is, then asks again and saves the status in the profile. The action is never repeated automatically, and nothing about it is kept outside the profile. WeChat settles a transfer only once, so a second request can't move money twice. If the reply to the action is lost and the transfer still shows as pending, the result is `unknown`: only WeChat knows whether the money moved. Trying again is safe, because the first check sees an earlier action that took effect. See [Accept or send back a transfer](/use/send/#accept-or-send-back-a-transfer). Opening red packets isn't supported.
+
+## Call records
+
+A one-to-one voice or video call that was missed, declined or ended arrives as a message in the chat, as in the official app, with a `message.committed` event. The chat list shows "Voice Call" or "Video Call", and only a missed call counts as unread. For a call this daemon places or answers itself, the chat gets a record only when WeChat sends one; the daemon doesn't build its own yet. Group calls leave no call record.
 
 ## Text and emoji
 
@@ -61,7 +69,7 @@ Recalled content is still hidden in quotes when the original is recalled locally
 
 ## Stickers and forwarded chats
 
-Ordinary and shared stickers use the same download and image check. Animated originals keep their animation. A forwarded chat becomes plain text, with each sender and message in order. Images and files inside it appear as placeholders and are not downloaded.
+Ordinary and shared stickers use the same download and image check. Animated originals keep their animation. A forwarded chat becomes plain text, with each sender and message in order, and messages also carry it as `chatHistory`: one item per forwarded message, nested for a chat history forwarded inside another. Each item has an ID made of its position at each level, such as `3_0` for the first message of the history nested as item 3, and `wx messages get` prints the items as a tree with those IDs. Images, videos and files inside a forwarded chat appear as labeled items, such as `[Image]` or `[File] report.pdf`, and download on request by item ID. See [Inside a forwarded chat history](/use/media/#inside-a-forwarded-chat-history).
 
 You can also forward saved messages individually or combine them into a new chat-history record (up to 100 messages per forward). Voice notes, payments, call records, WeCom cards, system notices and recalled messages cannot be forwarded, and contact cards can only be forwarded one by one. See [Forward messages](/use/send/#forward-messages).
 
@@ -71,7 +79,7 @@ You can also forward saved messages individually or combine them into a new chat
 | --- | --- |
 | Shared text | Plain text. Web links are clickable. |
 | WeChat Channels video | Cover, description, publisher and length. The video downloads when you open or request it. |
-| File-upload notice | The file name. It doesn't say whether the upload finished. It doesn't start an agent turn. |
+| File-upload notice | A file card with the file's name and size, marked as still uploading, with no download. When the file arrives it replaces the notice under the same message ID, as in WeChat: the chat doesn't move and gets no second unread message. The notice doesn't start an agent turn; the file does. |
 | Group announcement | The announcement text. |
 
 Shared text, Channels cards and announcements can be quoted and recalled. You can send a link card yourself, but you supply the title, description and thumbnail. The daemon doesn't fetch the page. See [Share a link](/use/send/#share-a-link).
@@ -79,6 +87,8 @@ Shared text, Channels cards and announcements can be quoted and recalled. You ca
 ## Recalls
 
 When someone recalls a message, the daemon replaces its stored text with a recall notice and keeps the message's place in the chat. Its media can't be fetched any more, even if a copy was cached. You can recall your own messages, but WeChat decides whether a given message is still recallable.
+
+A pat never counts as unread. When a pat is recalled, its line is removed from the chat instead of becoming a notice, as in WeChat. You can recall your own pat for two minutes.
 
 For the chat's search index, recall removes the original entry and its search terms. Other entries stay. If the index layout isn't one the daemon knows, the cleanup waits for you to inspect it.
 

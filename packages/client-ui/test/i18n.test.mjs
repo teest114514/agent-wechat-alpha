@@ -1,16 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import en from "../locales/en.json" with { type: "json" };
-import {
-  currentLanguage,
-  formatLocale,
-  languagePreference,
-  matchLanguage,
-  richText,
-  setLanguagePreference,
-  subscribeLanguage,
-  t,
-} from "../src/i18n.ts";
+import { currentLanguage, formatLocale, languagePreference, matchLanguage, richText, setLanguagePreference, subscribeLanguage, t } from "../src/i18n.ts";
 
 test("system tags map to shipped languages; Traditional Chinese does not map to Simplified", () => {
   assert.equal(matchLanguage("en-GB"), "en");
@@ -66,9 +57,10 @@ test("alpha and upstream keys coexist in the same namespace in each language", (
   setLanguagePreference("en");
   assert.equal(t("desktopUi.messageNotifications"), "Message notifications");
   assert.equal(t("desktopUi.screenshotSettings"), "Screenshots");
-  assert.deepEqual(richText("desktopUi.screenshotSaved", { path: "/example.png" }).map(
-    (part) => typeof part === "string" ? part : part.props.children,
-  ), ["Screenshot saved to ", "/example.png", "."]);
+  assert.deepEqual(
+    richText("desktopUi.screenshotSaved", { path: "/example.png" }).map((part) => (typeof part === "string" ? part : part.props.children)),
+    ["Screenshot saved to ", "/example.png", "."],
+  );
   setLanguagePreference("zh-CN");
   assert.equal(t("desktopUi.messageNotifications"), "消息通知");
   assert.equal(t("desktopUi.screenshotSettings"), "截图设置");

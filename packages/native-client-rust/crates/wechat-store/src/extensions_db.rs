@@ -182,12 +182,31 @@ fn strip_tables(db: &Connection) -> Result<()> {
     for table in LEGACY_TABLES {
         db.execute(&format!("DROP TABLE IF EXISTS {table}"), [])?;
     }
-    // Legacy Alpha used versions 16–18 for extensions, before upstream's v16.
+    // Legacy Alpha used versions 16–18 for extensions, before upstream's v16–v18.
     if !table_exists(db, "message_forwards")? {
         db.execute_batch(include_str!(
             "../migrations/account/V016__message_forwards.sql"
         ))?;
     } else {
+        db.prepare("SELECT operation_id, key_hash, request_hash, phase, step, encrypted_request, encrypted_receipts FROM message_forwards LIMIT 0")
+            .context("unsupported account sidecar schema")?;
+    }
+    if !table_exists(db, "moment_comments")? {
+        db.execute_batch(include_str!(
+            "../migrations/account/V017__moment_comments.sql"
+        ))?;
+    } else {
+        db.prepare("SELECT operation_id, key_hash, request_hash, phase, client_id, encrypted_request FROM moment_comments LIMIT 0")
+            .context("unsupported account sidecar schema")?;
+    }
+    if !table_exists(db, "moment_posts")? {
+        db.execute_batch(include_str!("../migrations/account/V018__moment_posts.sql"))?;
+    } else {
+        db.prepare("SELECT operation_id, key_hash, request_hash, phase, in_flight, client_id, source_ids, encrypted_request FROM moment_posts LIMIT 0")
+            .context("unsupported account sidecar schema")?;
+    }
+    let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if version != operations::ACCOUNT_SCHEMA_VERSION {
         db.pragma_update(None, "user_version", operations::ACCOUNT_SCHEMA_VERSION)?;
     }
     Ok(())
@@ -443,8 +462,8 @@ impl Store {
         let slot = loop {
             let generation = self.extensions.removal_generation.load(Ordering::Relaxed);
             {
-                let guard = self.registry()?;
-                Self::require_registered(&guard, account)?;
+                let mut guard = self.registry()?;
+                guard.require_registered(account)?;
             }
             // A removal between the registry check and slot lookup must not
             // let an already admitted caller recreate a removed account's slot.
@@ -609,7 +628,12 @@ mod tests {
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; BEGIN IMMEDIATE;")?;
         db.execute_batch(SCHEMA)?;
         db.execute_batch(SEED)?;
-        db.execute_batch("DROP TABLE extensions_meta; DROP TABLE message_forwards;")?;
+        db.execute_batch(
+            "DROP TABLE extensions_meta; \
+             DROP TABLE IF EXISTS message_forwards; \
+             DROP TABLE IF EXISTS moment_comments; \
+             DROP TABLE IF EXISTS moment_posts;",
+        )?;
         for table in match version {
             16 => &LEGACY_TABLES[2..],
             17 => &LEGACY_TABLES[8..],
@@ -631,6 +655,8 @@ mod tests {
         let db = Connection::open(path)?;
         assert_eq!(version(&db)?, operations::ACCOUNT_SCHEMA_VERSION);
         assert!(table_exists(&db, "message_forwards")?);
+        assert!(table_exists(&db, "moment_comments")?);
+        assert!(table_exists(&db, "moment_posts")?);
         for table in LEGACY_TABLES {
             assert!(!table_exists(&db, table)?, "{table}");
         }
@@ -1030,13 +1056,18 @@ mod tests {
     }
 
     #[test]
-    fn unknown_v16_is_rejected_even_with_one_legacy_marker() -> Result<()> {
+    fn unknown_v16_to_v18_is_rejected_even_with_one_legacy_marker() -> Result<()> {
         let (_temp, store, control, extensions) = fixture()?;
         store.runtime(ACCOUNT, "unused")?;
         let db = Connection::open(&control)?;
-        for sql in [
-            "DROP TABLE message_forwards; PRAGMA user_version=16;",
-            "CREATE TABLE recalled_snapshots(unrelated TEXT);",
+        for (expected_version, sql) in [
+            (16, "DROP TABLE message_forwards; PRAGMA user_version=16;"),
+            (16, "CREATE TABLE recalled_snapshots(unrelated TEXT);"),
+            (
+                17,
+                "DROP TABLE recalled_snapshots; DROP TABLE moment_comments; PRAGMA user_version=17;",
+            ),
+            (18, "DROP TABLE moment_posts; PRAGMA user_version=18;"),
         ] {
             db.execute_batch(sql)?;
             let error = store.runtime(ACCOUNT, "unused").unwrap_err();
@@ -1044,10 +1075,38 @@ mod tests {
                 format!("{error:#}").contains("unsupported account sidecar schema"),
                 "{error:#}"
             );
-            assert_eq!(version(&db)?, 16);
+            assert_eq!(version(&db)?, expected_version);
             assert!(!extensions.exists());
         }
-        assert!(table_exists(&db, "recalled_snapshots")?);
+        Ok(())
+    }
+
+    #[test]
+    fn genuine_upstream_v16_and_v17_migrate_to_v18_without_extensions_db() -> Result<()> {
+        for (start_version, drop_sql) in [
+            (
+                16,
+                "DROP TABLE moment_comments; DROP TABLE moment_posts; PRAGMA user_version=16;",
+            ),
+            (17, "DROP TABLE moment_posts; PRAGMA user_version=17;"),
+        ] {
+            let (_temp, store, control, extensions) = fixture()?;
+            store.put_runtime(ACCOUNT, "ordinary-state", b"kept")?;
+            {
+                let db = Connection::open(&control)?;
+                db.execute_batch(drop_sql)?;
+                assert_eq!(version(&db)?, start_version);
+            }
+            let root = store.root.clone();
+            drop(store);
+            let reopened = Store::open_existing(&root)?;
+            assert_eq!(
+                reopened.runtime(ACCOUNT, "ordinary-state")?.as_deref(),
+                Some(b"kept".as_slice())
+            );
+            assert_upstream_control(&control)?;
+            assert!(!extensions.exists());
+        }
         Ok(())
     }
 

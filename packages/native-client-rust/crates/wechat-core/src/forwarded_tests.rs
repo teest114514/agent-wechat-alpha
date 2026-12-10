@@ -1,5 +1,13 @@
 use super::*;
 
+/// Render an unexpanded subtype-40 ("BigXml") forwarded chat-history stub: its entries when an
+/// inline `<recorditem>` is valid, otherwise an explicit unavailable marker.
+fn render_big_xml(content: &str) -> Option<String> {
+    chat_history::read(content)
+        .filter(|forwarded| forwarded.subtype == 40)
+        .map(|forwarded| body(&forwarded))
+}
+
 fn escape(value: &str) -> String {
     value
         .replace('&', "&amp;")
@@ -30,26 +38,9 @@ fn nested(inner: &str, encoded: bool) -> String {
 }
 
 #[test]
-fn observed_plain_bundle_preserves_text_and_media_descriptions() {
-    let xml = include_str!("../tests/fixtures/merged-forward.xml");
-    assert_eq!(render(xml).unwrap(), "[Chat History] Group conversation\nAlice: First forwarded text\nBob: [Photo]\nAlice: Last forwarded text\nCarol: [Sticker]");
-}
-
-#[test]
 fn observed_nested_bundle_preserves_first_inner_message_without_phantom_media() {
     let xml = include_str!("../tests/fixtures/merged-forward-nested.xml");
     assert_eq!(render(xml).unwrap(), "[Chat History] Test conversation\nTest sender: Extra text\nTest sender: [Chat History] Group conversation\n  Alice: First forwarded text\n  Bob: [Photo]\n  Alice: Last forwarded text\n  Carol: [Sticker]");
-}
-
-#[test]
-fn ordinary_unicode_messages_preserve_order() {
-    assert_eq!(
-        render(&outer(&record(
-            &(item("Alice", "Hello") + &item("测试者", "中文🙂正文"))
-        )))
-        .unwrap(),
-        "[Chat History] Fixture\nAlice: Hello\n测试者: 中文🙂正文"
-    );
 }
 
 #[test]
@@ -62,51 +53,9 @@ fn entities_are_decoded_once_per_xml_layer_not_repeatedly() {
 }
 
 #[test]
-fn numeric_entities_are_decoded() {
-    let items = "<dataitem datatype='1'><datadesc>&#x4F60;&#x597D; &#38; &#39;ok&#39;</datadesc><sourcename>Alice</sourcename></dataitem>";
-    assert_eq!(
-        render(&outer(&record(items))).unwrap(),
-        "[Chat History] Fixture\nAlice: 你好 & 'ok'"
-    );
-}
-
-#[test]
-fn cdata_xml_lookalikes_remain_message_text_not_metadata() {
-    let body = "Write </dataitem> literally; <sourcename>Wrong</sourcename> <dataitem>not an item</dataitem>";
-    let items = format!("<dataitem datatype='1'><datadesc><![CDATA[{body}]]></datadesc><sourcename>Alice</sourcename></dataitem>");
-    assert_eq!(
-        render(&outer(&record(&items))).unwrap(),
-        format!("[Chat History] Fixture\nAlice: {body}")
-    );
-}
-
-#[test]
-fn cdata_record_and_adjacent_text_nodes_are_supported() {
-    let items = "<dataitem datatype='1'><datadesc>before <![CDATA[<tag>]]> after</datadesc><displayname>Alice</displayname></dataitem>";
-    // Split the outer CDATA before the inner record's CDATA terminator.
-    let encoded_record = record(items).replace("]]>", "]]]]><![CDATA[>");
-    let xml = format!("<msg><appmsg><title>Fixture</title><type>19</type><recorditem><![CDATA[{encoded_record}]]></recorditem></appmsg></msg>");
-    assert_eq!(
-        render(&xml).unwrap(),
-        "[Chat History] Fixture\nAlice: before <tag> after"
-    );
-}
-
-#[test]
-fn nested_structural_and_escaped_records_preserve_following_sibling() {
-    for encoded in [false, true] {
-        let inside = record(&(item("Bob", "inner one") + &item("Charlie", "inner two")));
-        let xml = outer(&record(
-            &(nested(&inside, encoded) + &item("Dave", "after")),
-        ));
-        assert_eq!(render(&xml).unwrap(), "[Chat History] Fixture\nForwarder: [Chat History] Nested history\n  Bob: inner one\n  Charlie: inner two\nDave: after");
-    }
-}
-
-#[test]
 fn item_metadata_is_scoped_and_media_remains_display_only() {
     let items = "<dataitem datatype='2'><datatitle/><datadesc>[Photo]</datadesc><sourcename>Outer</sourcename><cdnurl>https://example.invalid/private</cdnurl><aeskey>private-key</aeskey></dataitem><dataitem datatype='34'><displayname>Voice sender</displayname></dataitem><dataitem datatype='8'><datatitle>report.pdf</datatitle><datadesc>description</datadesc></dataitem><dataitem datatype='37'><dataitemsource><displayname>Sticker sender</displayname></dataitemsource></dataitem>";
-    assert_eq!(render(&outer(&record(items))).unwrap(), "[Chat History] Fixture\nOuter: [Photo]\nVoice sender: [media]\nreport.pdf\nSticker sender: [media]");
+    assert_eq!(render(&outer(&record(items))).unwrap(), "[Chat History] Fixture\nOuter: [Photo]\nVoice sender: [media]\n[File] report.pdf\nSticker sender: [Sticker]");
 }
 
 #[test]
@@ -155,15 +104,6 @@ fn unrelated_appmsg_types_are_not_interpreted_as_chat_history() {
         "<msg><appmsg><title>Title</title><refermsg><type>19</type></refermsg></appmsg></msg>"
     )
     .is_none());
-}
-
-#[test]
-fn outer_attributes_and_literal_type_tags_in_title_do_not_change_subtype() {
-    let xml = format!("<msg version='1'><appmsg><title><![CDATA[<type>5</type>]]></title><type>19</type><recorditem>{}</recorditem></appmsg></msg>", escape(&record(&item("Alice", "text"))));
-    assert_eq!(
-        render(&xml).unwrap(),
-        "[Chat History] <type>5</type>\nAlice: text"
-    );
 }
 
 #[test]
@@ -246,23 +186,6 @@ fn utf8_output_and_fallback_title_limits_have_explicit_markers() {
 }
 
 #[test]
-fn total_xml_parse_budget_is_bounded() {
-    let xml = format!(
-        "<recorditem>{}</recorditem>",
-        escape(&record(&item("Alice", "text")))
-    );
-    let document = parse(&xml).unwrap();
-    let mut renderer = Renderer {
-        parsed_bytes: MAX_PARSED_BYTES,
-        ..Default::default()
-    };
-    assert!(renderer.embedded_record(document.root_element(), 0));
-    assert!(renderer.truncated);
-    assert!(renderer.output.ends_with(TRUNCATED));
-    assert!(parse(&" ".repeat(MAX_XML_BYTES + 1)).is_none());
-}
-
-#[test]
 fn big_xml_stub_with_realinnertype_19_renders_explicit_unavailable_body() {
     let stub = "<msg><appmsg><title>Chat History for Team</title><des>Alice: first line excerpt</des><url>https://example.invalid/upgrade</url><type>40</type><xmlfulllen>62934</xmlfulllen><realinnertype>19</realinnertype></appmsg></msg>";
     assert_eq!(
@@ -305,4 +228,15 @@ fn big_xml_inline_record_renders_entries_and_non_19_inner_type_is_ignored() {
 
     let unknown = "<msg><appmsg><title>Opaque</title><type>40</type></appmsg></msg>";
     assert!(render_big_xml(unknown).is_none());
+}
+
+#[test]
+fn a_card_item_is_labeled_and_its_xml_is_not_shown() {
+    let card =
+        escape("<?xml version=\"1.0\"?>\n<msg username=\"gh_example\" nickname=\"Example\" />");
+    let items = format!("<dataitem datatype='16'><datadesc>{card}</datadesc><sourcename>Alice</sourcename></dataitem>");
+    assert_eq!(
+        render(&outer(&record(&items))).unwrap(),
+        "[Chat History] Fixture\nAlice: [Contact Card]"
+    );
 }

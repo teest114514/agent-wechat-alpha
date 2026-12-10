@@ -1,0 +1,158 @@
+import type { NativeThread } from "@agent-wechat/shared";
+import * as alpha from "./alpha/index.ts";
+import type { WcdbThreadOverlay } from "./alpha/wcdb-chat-overlay.ts";
+import type { RequestSelection } from "./contact-requests.tsx";
+import { t } from "./i18n.ts";
+import type { Connection } from "./connection.ts";
+import type { Account, HubSession, SessionState } from "./session.ts";
+import { Icon } from "./ui.tsx";
+import { PendingAttachments } from "./media.tsx";
+import type { ViewRoute } from "./routes.ts";
+import type { useMessageSelection } from "./message-selection.ts";
+import { ConversationScroll, ConversationItem } from "./conversation-scroll.tsx";
+import { Message, MessageDate, Pending, SearchResults } from "./chat-message.tsx";
+
+/** A conversation's messages, pending sends and media, or the results of finding in it. */
+export function ConversationMessages({
+  connection,
+  session,
+  state,
+  account,
+  view,
+  find,
+  inChat,
+  setInChat,
+  name,
+  selectedThread,
+  msgSelection,
+  wcdb,
+  openMessageSenderCard,
+  setRequestSelection,
+}: {
+  connection: Connection;
+  session: HubSession;
+  state: SessionState;
+  account: Account | undefined;
+  view: ViewRoute;
+  find: boolean;
+  inChat: string;
+  setInChat: (text: string) => void;
+  name: (id: string) => string;
+  selectedThread: NativeThread | undefined;
+  msgSelection: ReturnType<typeof useMessageSelection>;
+  wcdb: WcdbThreadOverlay;
+  openMessageSenderCard: (senderId: string, groupId?: string) => void;
+  setRequestSelection: (selection: RequestSelection) => void;
+}) {
+  return (
+    <>
+      <alpha.TimelineLegend overlay={wcdb} />
+      <ConversationScroll
+        key={`${state.account}:${state.selected}:${!!(find && inChat.trim())}`}
+        searching={!!(find && inChat.trim())}
+        position={
+          state.account && state.selected && view.name !== "message"
+            ? {
+                cache: connection.cache,
+                account: state.account,
+                thread: state.selected,
+              }
+            : undefined
+        }
+        history={wcdb.history}
+        leading={wcdb.firstEntry ? <MessageDate value={wcdb.firstEntry.createdAt} /> : null}
+      >
+        {find && inChat.trim() && state.account && state.selected ? (
+          <SearchResults
+            key={`${state.account}:${state.selected}`}
+            connection={connection}
+            account={state.account}
+            thread={state.selected}
+            query={inChat}
+            name={name}
+            close={() => setInChat("")}
+          />
+        ) : (
+          <>
+            <alpha.Timeline
+              overlay={wcdb}
+              connection={connection}
+              accountId={state.account!}
+              ownUsername={account?.ownUsername}
+              name={name}
+              MessageDate={MessageDate}
+              renderAgent={(m, overlay) => {
+                const canSelect = msgSelection.canSelect(m);
+                const isChecked = msgSelection.selectedIds.has(m.id);
+                const messageNode = (
+                  <Message
+                    message={m}
+                    overlay={overlay}
+                    thread={selectedThread?.id === m.threadId ? selectedThread : undefined}
+                    connection={connection}
+                    name={name}
+                    ownUsername={account?.ownUsername}
+                    onOpenSenderCard={msgSelection.selectingForThread ? undefined : openMessageSenderCard}
+                    onOpenContactCard={
+                      msgSelection.selectingForThread
+                        ? undefined
+                        : (messageId, summary) =>
+                            setRequestSelection({
+                              card: { messageId, summary },
+                            })
+                    }
+                  />
+                );
+                return msgSelection.selectingForThread ? (
+                  <div
+                    className={`message-select-row${canSelect ? " is-selectable" : ""}${isChecked ? " is-selected" : ""}`}
+                    onClick={(event) => {
+                      // Clicks in a dialog a message opened (a portal) reach
+                      // here through React but are not inside the row.
+                      if (!canSelect || !event.currentTarget.contains(event.target as Node) || (event.target as HTMLElement).closest("button, a, input"))
+                        return;
+                      msgSelection.toggleSelect(m);
+                    }}
+                  >
+                    <button
+                      type="button"
+                      role="checkbox"
+                      aria-checked={isChecked}
+                      aria-label={t("forward.selectMessage")}
+                      disabled={!canSelect}
+                      className="message-select-check"
+                      onClick={() => msgSelection.toggleSelect(m)}
+                    >
+                      {isChecked && <Icon name="check" />}
+                    </button>
+                    {messageNode}
+                  </div>
+                ) : (
+                  messageNode
+                );
+              }}
+            />
+            {state.sends
+              .filter((s) => s.threadId === state.selected && !s.dismissed && s.intent?.state !== "cancelled")
+              .map((s) => (
+                <ConversationItem key={s.key} messageId={`pending:${s.key}`}>
+                  <Pending
+                    send={s}
+                    check={() => session.checkSend(s.key)}
+                    cancel={() => session.cancelSend(s.key)}
+                    dismiss={() => session.dismissSend(s.key)}
+                  />
+                </ConversationItem>
+              ))}
+            <ConversationItem messageId="pending-media">
+              {state.account && (
+                <PendingAttachments key={state.account} connection={connection} account={state.account} threadId={state.selected} messages={state.messages} />
+              )}
+              {!state.loading && state.selected && wcdb.isEmpty && <p className="empty-chat">{t("main.startConversation")}</p>}
+            </ConversationItem>
+          </>
+        )}
+      </ConversationScroll>
+    </>
+  );
+}

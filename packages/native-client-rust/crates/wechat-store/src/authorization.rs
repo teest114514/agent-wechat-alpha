@@ -1,6 +1,7 @@
 //! Authorization installation and logout fencing share the sidecar transaction.
 use super::*;
 use rusqlite::OptionalExtension;
+use wechat_error::codes;
 
 impl Store {
     pub fn mark_validated_if_active(&self, account: &str, generation: &str) -> Result<()> {
@@ -27,7 +28,7 @@ impl Store {
             };
             let (id, hash): (String, String) = serde_json::from_slice(&value)?;
             if hash != request_hash {
-                bail!("idempotency_conflict");
+                bail!(codes::IDEMPOTENCY_CONFLICT);
             }
             Ok(Some(id))
         })?;
@@ -62,15 +63,7 @@ impl Store {
                     op.updated_at
                 ],
             )?;
-            tx.execute(
-                "INSERT INTO events(kind,data_json,created_at)VALUES('operation.updated',?1,?2)",
-                params![
-                    serde_json::to_string(
-                        &serde_json::json!({"id":op.id,"state":op.state,"kind":op.kind})
-                    )?,
-                    op.updated_at
-                ],
-            )?;
+            crate::insert_event(&tx, &OperationUpdatedEvent::of(op), &op.updated_at)?;
             tx.commit()?;
             Ok(())
         })
@@ -111,7 +104,7 @@ impl Store {
                 })
                 .optional()?;
             if current.as_deref() != desired || !saved_login_generation(&tx, expected, epoch)? {
-                bail!("push_session_superseded");
+                bail!(codes::PUSH_SESSION_SUPERSEDED);
             }
             tx.execute(
                 "UPDATE runtime SET value=?1 WHERE key='account-state'",
@@ -126,7 +119,7 @@ impl Store {
         self.control(account, |db| {
             let tx = db.transaction()?;
             let fenced: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM runtime WHERE key='logged-out')", [], |r| r.get(0))?;
-            if fenced { bail!("auth_required"); }
+            if fenced { bail!(codes::AUTH_REQUIRED); }
             tx.execute("INSERT INTO runtime VALUES('account-state',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [encrypted])?;
             if accepted { accepted_projection_needed(&tx, encrypted)?; }
             tx.commit()?;
@@ -172,6 +165,9 @@ impl Store {
             tx.commit()?;Ok(true)
         })
     }
+    /// Finishes saved-login projection and clears its journal. Returns whether
+    /// `credential_generation` was newly projected (different from the prior
+    /// projected generation).
     pub fn finish_saved_login_publication(
         &self,
         account: &str,
@@ -179,7 +175,7 @@ impl Store {
         expected_state_cipher: &[u8],
         epoch: Option<&[u8]>,
         credential_generation: &str,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if credential_generation.len() != 64
             || !credential_generation.bytes().all(|b| b.is_ascii_hexdigit())
         {
@@ -187,7 +183,7 @@ impl Store {
         }
         self.control(account,|db|{
             let tx=db.transaction()?;
-            if !saved_login_generation(&tx,expected_state_cipher,epoch)? {bail!("authorization_generation_changed");}
+            if !saved_login_generation(&tx,expected_state_cipher,epoch)? {bail!(codes::AUTHORIZATION_GENERATION_CHANGED);}
             let existing:Option<Vec<u8>>=tx.query_row("SELECT value FROM runtime WHERE key='saved-login-publication'",[],|r|r.get(0)).optional()?;
             let prior:Option<Vec<u8>>=tx.query_row("SELECT value FROM runtime WHERE key='saved-login-projected-generation'",[],|r|r.get(0)).optional()?;
             if existing.as_deref()!=expected_journal || (expected_journal.is_none()&&prior.as_deref()!=Some(credential_generation.as_bytes())) {bail!("saved login publication generation changed");}
@@ -196,11 +192,9 @@ impl Store {
                 tx.execute("INSERT INTO runtime VALUES(?1,?2) ON CONFLICT(key)DO UPDATE SET value=excluded.value",params![key,value])?;
             }
             tx.execute("DELETE FROM runtime WHERE key IN ('saved-login-publication','saved-login-projection-needed')",[])?;
-            if prior.as_deref()!=Some(credential_generation.as_bytes()) {
-                tx.execute("INSERT INTO events(kind,data_json,created_at)VALUES('credentials.projected',?1,?2)",params![serde_json::to_string(&serde_json::json!({"officialSavedLogin":"complete"}))?,chrono::Utc::now().to_rfc3339()])?;
-                crate::trim_events(&tx)?;
-            }
-            tx.commit()?;Ok(())
+            let changed = prior.as_deref() != Some(credential_generation.as_bytes());
+            tx.commit()?;
+            Ok(changed)
         })
     }
 
@@ -231,10 +225,10 @@ impl Store {
         self.control(account, |db| {
             let tx = db.transaction()?;
             let epoch: Option<Vec<u8>> = tx.query_row("SELECT value FROM runtime WHERE key='logout-epoch'", [], |r| r.get(0)).optional()?;
-            if epoch.as_deref() != expected_logout_epoch { bail!("authorization_generation_changed"); }
+            if epoch.as_deref() != expected_logout_epoch { bail!(codes::AUTHORIZATION_GENERATION_CHANGED); }
             if let Some(id)=operation {
                 let state:String=tx.query_row("SELECT state FROM operations WHERE id=?1",[id],|r|r.get(0))?;
-                if matches!(state.as_str(),"cancelled"|"expired"|"failed"|"rejected"){bail!("authorization_generation_changed");}
+                if matches!(state.as_str(),"cancelled"|"expired"|"failed"|"rejected"){bail!(codes::AUTHORIZATION_GENERATION_CHANGED);}
             }
             for (key, value) in [("account-state", encrypted), ("validated-generation", ownership_generation.as_bytes()), ("desired", b"connected".as_slice())] {
                 tx.execute("INSERT INTO runtime VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![key, value])?;
@@ -464,7 +458,17 @@ mod tests {
         assert!(store
             .stage_saved_login_publication("one", b"accepted1", None, None, b"journal1")
             .unwrap());
-        store.control("one",|db|{db.execute_batch("CREATE TRIGGER reject_saved_login BEFORE INSERT ON events WHEN NEW.kind='credentials.projected' BEGIN SELECT RAISE(ABORT,'event unavailable');END;")?;Ok(())}).unwrap();
+        store
+            .control("one", |db| {
+                db.execute_batch(
+                    "CREATE TRIGGER reject_saved_login \
+                     BEFORE DELETE ON runtime \
+                     WHEN OLD.key='saved-login-publication' \
+                     BEGIN SELECT RAISE(ABORT,'publication cleanup failed'); END;",
+                )?;
+                Ok(())
+            })
+            .unwrap();
         assert!(store
             .finish_saved_login_publication(
                 "one",
@@ -488,7 +492,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        store
+        assert!(store
             .finish_saved_login_publication(
                 "one",
                 Some(b"journal1"),
@@ -496,22 +500,14 @@ mod tests {
                 None,
                 &generation,
             )
-            .unwrap();
+            .unwrap());
         store
             .save_accepted_authorization("one", b"accepted-new-nonce")
             .unwrap();
-        store
+        assert!(!store
             .finish_saved_login_publication("one", None, b"accepted-new-nonce", None, &generation)
-            .unwrap();
-        assert_eq!(
-            store
-                .events("one", 0, 200)
-                .unwrap()
-                .iter()
-                .filter(|e| e.kind == "credentials.projected")
-                .count(),
-            1
-        );
+            .unwrap());
+        assert!(store.events("one", 0, 200).unwrap().is_empty());
         assert!(store
             .stage_saved_login_publication("one", b"accepted-new-nonce", None, None, b"journal2")
             .unwrap());

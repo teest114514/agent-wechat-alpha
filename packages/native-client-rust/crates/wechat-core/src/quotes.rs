@@ -131,12 +131,19 @@ pub(crate) fn app_message_with_context(
     if subtype <= 0 {
         return None;
     }
+    // A Group Note's title holds its whole list, so it may be much longer than other titles.
+    let title_limit = if subtype == crate::group_notes::SUBTYPE {
+        crate::group_notes::MAX_TITLE_BYTES
+    } else {
+        16384
+    };
     let title = child(app, "title")
         .and_then(leaf)
-        .filter(|s| s.len() <= 16384 && !s.contains('\0'));
+        .filter(|s| s.len() <= title_limit && !s.contains('\0'));
     let summary = crate::message_summary::parse_app_notice_summary(app, subtype, title.as_deref())
         .or_else(|| {
             crate::message_summary::parse_extended_app_summary(
+                content,
                 app,
                 subtype,
                 title.as_deref(),
@@ -144,9 +151,11 @@ pub(crate) fn app_message_with_context(
                 outgoing,
                 is_group,
             )
-        });
+        })
+        .or_else(|| crate::pats::summary(app, subtype, own));
     let text = match subtype {
-        1 | 57 => title.clone(),
+        // A Group Note's text is its title, whether or not its note data parses.
+        1 | 57 | crate::group_notes::SUBTYPE | crate::pats::PAT_APP_SUBTYPE => title.clone(),
         19 => forwarded_summary(app),
         _ => summary.as_ref().map(|item| item.fallback_body()),
     };
@@ -172,7 +181,7 @@ pub(crate) fn app_message_with_context(
         .is_some_and(|from| from.ends_with("@chatroom") || from.ends_with("@im.chatroom"));
     Some(AppMessage {
         subtype,
-        link: crate::links::parse(app, subtype),
+        link: crate::links::parse(content, app, subtype),
         sticker: crate::stickers::parse(app, subtype),
         title,
         text,
@@ -291,7 +300,14 @@ pub(crate) fn embedded_quote(app: &AppMessage, own: Option<&str>) -> Option<Valu
         .as_ref()
         .and_then(|card| (card.subtype != 17).then(|| card.summary.clone()).flatten());
     let embedded_summary = non_app_summary.or(app_summary);
-    let text = if let Some(summary) = &embedded_summary {
+    // A quoted Group Note shows its stored text, as the original message does.
+    let note_text = card
+        .as_ref()
+        .filter(|card| card.subtype == crate::group_notes::SUBTYPE)
+        .and_then(|card| card.text.clone());
+    let text = if let Some(text) = note_text {
+        Some(text)
+    } else if let Some(summary) = &embedded_summary {
         Some(summary.fallback_body())
     } else if *kind == 48 {
         embedded_content(app)
@@ -303,6 +319,9 @@ pub(crate) fn embedded_quote(app: &AppMessage, own: Option<&str>) -> Option<Valu
         card.as_ref().and_then(|card| match card.subtype {
             1 => card.text.clone(),
             3..=5 | 51 => card.link.as_ref().map(|link| link.body()),
+            s if crate::music_cards::is_music_video(s) => {
+                card.link.as_ref().map(|link| link.body())
+            }
             6 | 57 => card.title.clone(),
             19 => card.text.clone(),
             _ => None,
@@ -319,6 +338,7 @@ pub(crate) fn embedded_quote(app: &AppMessage, own: Option<&str>) -> Option<Valu
         || sticker
         || card.as_ref().is_some_and(|c| {
             matches!(c.subtype, 1 | 3..=5 | 19 | 51 | 74 | 87)
+                || crate::music_cards::is_music_video(c.subtype)
                 || crate::message_summary::is_supported_extended_quoted_app_subtype(c.subtype)
         });
     let state = if !supported {
@@ -373,32 +393,37 @@ pub(crate) fn message_app_for(
     (stored == 0 || stored == parsed.subtype as u64).then_some(parsed)
 }
 
-pub(crate) fn forwarded_body(msg: &wechat_profile::Message) -> Option<(u64, String)> {
+/// The chat history a Combine and Forward message (49/19), or a subtype-40 stub for one, carries.
+/// The stored subtype, when known, must agree with the XML.
+pub(crate) fn forwarded_message(
+    msg: &wechat_profile::Message,
+) -> Option<crate::chat_history::Forwarded> {
+    let content = forwarded_content(msg)?;
+    let stored = msg.local_type.parse::<u64>().ok()? >> 32;
+    let forwarded = crate::chat_history::read(content)?;
+    (stored == 0 || stored == u64::try_from(forwarded.subtype).ok()?).then_some(forwarded)
+}
+
+/// An application message's XML without a group sender prefix, for reading a chat history.
+pub(crate) fn forwarded_content(msg: &wechat_profile::Message) -> Option<&str> {
     if msg.message_type != 49 {
         return None;
     }
     let content = msg.content.text.as_deref()?;
-    let content = if msg
-        .peer
-        .as_deref()
-        .is_some_and(|s| s.ends_with("@chatroom") || s.ends_with("@im.chatroom"))
-    {
-        msg.sender
-            .as_ref()
-            .and_then(|sender| content.strip_prefix(&format!("{sender}:\n")))
-            .unwrap_or(content)
-    } else {
-        content
-    };
-    let stored = msg.local_type.parse::<u64>().ok()? >> 32;
-    match stored {
-        19 => crate::forwarded::render(content).map(|body| (19, body)),
-        40 => crate::forwarded::render_big_xml(content).map(|body| (40, body)),
-        0 => crate::forwarded::render(content)
-            .map(|body| (19, body))
-            .or_else(|| crate::forwarded::render_big_xml(content).map(|body| (40, body))),
-        _ => None,
-    }
+    Some(
+        if msg
+            .peer
+            .as_deref()
+            .is_some_and(|s| s.ends_with("@chatroom") || s.ends_with("@im.chatroom"))
+        {
+            msg.sender
+                .as_ref()
+                .and_then(|sender| content.strip_prefix(&format!("{sender}:\n")))
+                .unwrap_or(content)
+        } else {
+            content
+        },
+    )
 }
 
 #[cfg(test)]
@@ -470,6 +495,24 @@ mod tests {
     }
 
     #[test]
+    fn a_quoted_music_video_card_is_embedded_like_a_link_card() {
+        let content = "<msg><appmsg appid=\"\" sdkver=\"0\"><title>Sample MV</title><des>Sample singer</des><type>76</type><url>https://example.com/mv</url></appmsg></msg>";
+        let escaped = content
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
+        let parent = app_message(&format!("<msg><appmsg><type>57</type><title>Reply</title><refermsg><type>49</type><svrid>123</svrid><content>{escaped}</content></refermsg></appmsg></msg>")).unwrap();
+        let quote = embedded_quote(&parent, None).unwrap();
+        assert_eq!(quote["state"], "embedded");
+        assert_eq!(quote["appMessageType"], 76);
+        assert!(quote["embeddedText"]
+            .as_str()
+            .unwrap()
+            .contains("Sample MV"));
+        assert_eq!(quote["embeddedLink"]["title"], "Sample MV");
+    }
+
+    #[test]
     fn shared_contact_and_location_quotes_use_only_validated_embedded_fields() {
         let contact =
             "<msg username='shared_user' nickname='Shared &amp; contact' unknown='kept'/>";
@@ -515,28 +558,9 @@ mod tests {
     }
 
     #[test]
-    fn location_sharing_notice_exposes_only_the_supplied_title() {
-        let xml = "<msg><appmsg><type>17</type><title>Example &amp; location sharing</title><fromusername>private-sender</fromusername></appmsg></msg>";
-        let parsed = app_message(xml).unwrap();
-        assert_eq!(parsed.subtype, 17);
-        assert_eq!(
-            parsed.text.as_deref(),
-            Some("[Location sharing notice]\nExample & location sharing")
-        );
-        assert!(parsed.link.is_none() && parsed.reference.is_none());
-        for bad in [
-            xml.replace("<title>", "<title/><title>"),
-            xml.replace("Example &amp; location sharing", ""),
-            xml.replace("Example &amp; location sharing", "<nested>Example</nested>"),
-        ] {
-            assert!(app_message(&bad).unwrap().text.is_none());
-        }
-    }
-
-    #[test]
     fn upload_notice_and_announcement_use_plain_fields_and_embedded_quotes() {
         for (subtype, xml, expected) in [
-            (74, "<msg><appmsg><type>74</type><title>report.pdf</title><appattach><status>0</status><fileuploadtoken>private-token</fileuploadtoken></appattach></appmsg></msg>", "[File upload notice]\nreport.pdf"),
+            (74, "<msg><appmsg><type>74</type><title>report.pdf</title><appattach><status>0</status><fileuploadtoken>private-token</fileuploadtoken></appattach></appmsg></msg>", "[File uploading] report.pdf"),
             (87, "<msg><appmsg><type>87</type><announcement><![CDATA[<script>private editor document</script>]]></announcement><textannouncement>Group &amp; announcement</textannouncement><xmlpuretext>1</xmlpuretext></appmsg></msg>", "[Group announcement]\nGroup & announcement"),
         ] {
             let app = app_message(xml).unwrap();

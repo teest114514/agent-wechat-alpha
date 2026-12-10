@@ -1,11 +1,4 @@
-import {
-  createContext,
-  useContext,
-  useEffect,
-  useRef,
-  useState,
-  type ReactNode,
-} from "react";
+import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { useMessageScroller } from "@shadcn/react/message-scroller";
 import type { NativeMessage } from "@agent-wechat/shared";
 import type { HubSession } from "./session.ts";
@@ -30,24 +23,15 @@ export function ConversationNavigation({
   revealExternal?: (id: string, signal: AbortSignal) => Promise<boolean>;
   children: ReactNode;
 }) {
-  const [target, setTarget] = useState<{ id: string; sequence: number } | null>(
-    null
-  );
+  const [target, setTarget] = useState<{ id: string; sequence: number } | null>(null);
   const pending = useRef<AbortController | null>(null);
   useEffect(() => () => pending.current?.abort(), []);
-  async function navigate(
-    message: Pick<NativeMessage, "accountId" | "threadId">,
-    resolve: (signal: AbortSignal) => Promise<string | undefined>
-  ) {
+  async function navigate(message: Pick<NativeMessage, "accountId" | "threadId">, resolve: (signal: AbortSignal) => Promise<string | undefined>) {
     pending.current?.abort();
     const controller = new AbortController();
     pending.current = controller;
     const state = session.snapshot();
-    if (
-      state.account !== message.accountId ||
-      state.selected !== message.threadId
-    )
-      return false;
+    if (state.account !== message.accountId || state.selected !== message.threadId) return false;
     closeSearch();
     try {
       const id = await resolve(controller.signal);
@@ -59,30 +43,16 @@ export function ConversationNavigation({
     }
   }
   async function resolveMessage(id: string, signal: AbortSignal) {
-    const found = id.startsWith("wcdb:") && revealExternal
-      ? await revealExternal(id, signal)
-      : await session.revealMessage(id, signal);
+    const found = id.startsWith("wcdb:") && revealExternal ? await revealExternal(id, signal) : await session.revealMessage(id, signal);
     return found ? id : undefined;
   }
-  const jump = (message: NativeMessage) =>
-    navigate(message, (signal) => resolveMessage(message.id, signal));
-  const jumpQuote = (message: NativeMessage) =>
-    navigate(
-      message,
-      async (signal) => (await session.revealQuote(message, signal))?.id
-    );
+  const jump = (message: NativeMessage) => navigate(message, (signal) => resolveMessage(message.id, signal));
+  const jumpQuote = (message: NativeMessage) => navigate(message, async (signal) => (await session.revealQuote(message, signal))?.id);
   const reveal = (id: string) => {
     const { account, selected } = session.snapshot();
-    return navigate(
-      { accountId: account ?? "", threadId: selected ?? "" },
-      (signal) => resolveMessage(id, signal)
-    );
+    return navigate({ accountId: account ?? "", threadId: selected ?? "" }, (signal) => resolveMessage(id, signal));
   };
-  return (
-    <Navigation.Provider value={{ jump, jumpQuote, reveal, target }}>
-      {children}
-    </Navigation.Provider>
-  );
+  return <Navigation.Provider value={{ jump, jumpQuote, reveal, target }}>{children}</Navigation.Provider>;
 }
 
 export function ScrollToQuotedMessage() {
@@ -94,7 +64,7 @@ export function ScrollToQuotedMessage() {
       scrollToMessage(navigation.target!.id, {
         align: "center",
         behavior: "smooth",
-      })
+      }),
     );
     return () => cancelAnimationFrame(id);
   }, [navigation?.target, scrollToMessage]);

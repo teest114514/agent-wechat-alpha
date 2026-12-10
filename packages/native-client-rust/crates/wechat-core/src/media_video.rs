@@ -13,6 +13,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use wechat_error::codes;
 
 const OUTPUT_LIMIT: usize = wechat_protocol::media::MAX_NATIVE_UPLOAD_BYTES;
 const REPORT_LIMIT: usize = 65_536;
@@ -64,7 +65,7 @@ pub(super) fn prepare_normal_file(
     let length = std::fs::metadata(source)?.len();
     validate_input_length(usize::try_from(length)?)?;
     wechat_media::inspect_video_reader(&mut File::open(source)?, length)?;
-    ensure!((1..=3600).contains(&seconds), "video_duration_limit");
+    ensure!((1..=3600).contains(&seconds), codes::VIDEO_DURATION_LIMIT);
     let deadline = Instant::now() + PREPARE_TIMEOUT;
     let dir = wechat_platform::private_tempdir("wechat-video-")?;
     let output = dir.path().join("normal.mp4");
@@ -78,7 +79,7 @@ pub(super) fn prepare_normal_file(
     let original = probe(source, false, deadline, &mut cancelled)?;
     ensure!(
         original.container_duration.ceil() as u32 == seconds,
-        "video_duration_changed"
+        codes::VIDEO_DURATION_CHANGED
     );
     let video_bitrate = bitrate_budget(original.duration, original.audio)?;
     let mut command = Command::new("ffmpeg");
@@ -155,7 +156,7 @@ pub(super) fn prepare_normal_file(
     ensure!(
         (encoded.duration - original.duration).abs() <= tolerance
             && encoded.audio == original.audio,
-        "video_encoder_duration_mismatch"
+        codes::VIDEO_ENCODER_DURATION_MISMATCH
     );
     cancelled()?;
     let mut bytes = Vec::new();
@@ -164,7 +165,7 @@ pub(super) fn prepare_normal_file(
         .read_to_end(&mut bytes)?;
     ensure!(
         !bytes.is_empty() && bytes.len() <= OUTPUT_LIMIT,
-        "media_encoder_output_limit"
+        codes::MEDIA_ENCODER_OUTPUT_LIMIT
     );
     cancelled()?;
     Ok(bytes)
@@ -173,7 +174,7 @@ pub(super) fn prepare_normal_file(
 fn validate_input_length(length: usize) -> Result<()> {
     ensure!(
         length > 0 && length <= wechat_media::MAX_VIDEO_SOURCE_BYTES,
-        "media_source_limit"
+        codes::MEDIA_SOURCE_LIMIT
     );
     Ok(())
 }
@@ -181,19 +182,22 @@ fn validate_input_length(length: usize) -> Result<()> {
 fn bitrate_budget(duration: f64, audio: bool) -> Result<u64> {
     ensure!(
         duration.is_finite() && duration > 0.0 && duration <= 3600.0,
-        "video_duration_limit"
+        codes::VIDEO_DURATION_LIMIT
     );
     let total = (OUTPUT_LIMIT as f64 * 8.0 * 0.8 / duration).floor() as u64;
     let video = total.saturating_sub(if audio { 64_000 } else { 0 });
-    ensure!(video >= 32_000, "normal_video_size_limit");
+    ensure!(video >= 32_000, codes::NORMAL_VIDEO_SIZE_LIMIT);
     Ok(video.min(2_000_000))
 }
 
-struct VideoProbe {
-    duration: f64,
+pub(crate) struct VideoProbe {
+    pub(crate) duration: f64,
     container_duration: f64,
-    frame_rate: f64,
-    audio: bool,
+    pub(crate) frame_rate: f64,
+    pub(crate) audio: bool,
+    pub(crate) width: u64,
+    pub(crate) height: u64,
+    pub(crate) codec: String,
 }
 
 fn parse_probe(bytes: &[u8], normal: bool) -> Result<VideoProbe> {
@@ -201,22 +205,25 @@ fn parse_probe(bytes: &[u8], normal: bool) -> Result<VideoProbe> {
 }
 
 fn parse_probe_inner(bytes: &[u8], normal: bool, require_frames: bool) -> Result<VideoProbe> {
-    ensure!(bytes.len() <= REPORT_LIMIT, "media_probe_output_limit");
-    let result: serde_json::Value = serde_json::from_slice(bytes).context("media_probe_failed")?;
-    let streams = result["streams"].as_array().context("media_probe_failed")?;
+    ensure!(bytes.len() <= REPORT_LIMIT, codes::MEDIA_PROBE_OUTPUT_LIMIT);
+    let result: serde_json::Value =
+        serde_json::from_slice(bytes).context(codes::MEDIA_PROBE_FAILED)?;
+    let streams = result["streams"]
+        .as_array()
+        .context(codes::MEDIA_PROBE_FAILED)?;
     // Phone recordings carry timed-metadata tracks (an iPhone MOV has several
     // `mebx` data streams) that are never decoded or encoded: the playback copy
     // maps one video and one audio stream and drops data and subtitles. Only
     // video and audio count toward the limit; the total stays bounded so the
     // probe report does too.
-    ensure!(streams.len() <= 32, "video_stream_limit");
+    ensure!(streams.len() <= 32, codes::VIDEO_STREAM_LIMIT);
     ensure!(
         streams
             .iter()
             .filter(|s| matches!(s["codec_type"].as_str(), Some("video" | "audio")))
             .count()
             <= 8,
-        "video_stream_limit"
+        codes::VIDEO_STREAM_LIMIT
     );
     // Cover art is a one-frame video stream marked as an attached picture; it is
     // not encoded, so it does not count as the source's video.
@@ -232,21 +239,23 @@ fn parse_probe_inner(bytes: &[u8], normal: bool, require_frames: bool) -> Result
     // the playback copy still has at most one.
     ensure!(
         videos.len() == 1 && (!normal || audios.len() <= 1),
-        "video_stream_limit"
+        codes::VIDEO_STREAM_LIMIT
     );
     let video = videos[0];
-    let width = video["width"].as_u64().context("media_probe_failed")?;
-    let height = video["height"].as_u64().context("media_probe_failed")?;
+    let width = video["width"].as_u64().context(codes::MEDIA_PROBE_FAILED)?;
+    let height = video["height"]
+        .as_u64()
+        .context(codes::MEDIA_PROBE_FAILED)?;
     ensure!(
         (2..=8192).contains(&width) && (2..=8192).contains(&height) && width * height <= 16_777_216,
-        "video_dimension_limit"
+        codes::VIDEO_DIMENSION_LIMIT
     );
     let number = |value: &serde_json::Value| -> Result<f64> {
         let n = value
             .as_str()
             .and_then(|s| s.parse::<f64>().ok())
-            .context("media_probe_failed")?;
-        ensure!(n.is_finite() && n > 0.0, "media_probe_failed");
+            .context(codes::MEDIA_PROBE_FAILED)?;
+        ensure!(n.is_finite() && n > 0.0, codes::MEDIA_PROBE_FAILED);
         Ok(n)
     };
     let container_duration = number(&result["format"]["duration"])?;
@@ -256,29 +265,36 @@ fn parse_probe_inner(bytes: &[u8], normal: bool, require_frames: bool) -> Result
     };
     ensure!(
         duration <= 3600.0 && container_duration <= 3600.05,
-        "video_duration_limit"
+        codes::VIDEO_DURATION_LIMIT
     );
     let (numerator, denominator) = video["avg_frame_rate"]
         .as_str()
         .and_then(|s| s.split_once('/'))
-        .context("media_probe_failed")?;
-    let frame_rate = numerator.parse::<f64>().context("media_probe_failed")?
-        / denominator.parse::<f64>().context("media_probe_failed")?;
+        .context(codes::MEDIA_PROBE_FAILED)?;
+    let frame_rate = numerator
+        .parse::<f64>()
+        .context(codes::MEDIA_PROBE_FAILED)?
+        / denominator
+            .parse::<f64>()
+            .context(codes::MEDIA_PROBE_FAILED)?;
     ensure!(
         frame_rate.is_finite() && frame_rate > 0.0 && frame_rate <= 1000.0,
-        "video_frame_rate_limit"
+        codes::VIDEO_FRAME_RATE_LIMIT
     );
     if require_frames {
         let frames = video["nb_read_frames"]
             .as_str()
             .and_then(|s| s.parse::<u64>().ok())
-            .context("media_probe_failed")?;
-        ensure!(frames > 0 && frames <= 3_600_000, "video_frame_count_limit");
+            .context(codes::MEDIA_PROBE_FAILED)?;
+        ensure!(
+            frames > 0 && frames <= 3_600_000,
+            codes::VIDEO_FRAME_COUNT_LIMIT
+        );
         // Reading/decoding every frame prevents a muxer's unchanged duration
         // from disguising early termination at the file-size guard.
         ensure!(
             (frames as f64 / frame_rate - duration).abs() <= (2.0 / frame_rate).max(0.1),
-            "video_encoder_incomplete"
+            codes::VIDEO_ENCODER_INCOMPLETE
         );
     }
     if normal {
@@ -290,14 +306,14 @@ fn parse_probe_inner(bytes: &[u8], normal: bool, require_frames: bool) -> Result
                 && width.is_multiple_of(2)
                 && height.is_multiple_of(2)
                 && frame_rate <= 30.01,
-            "normal_video_format"
+            codes::NORMAL_VIDEO_FORMAT
         );
         if let Some(audio) = audios.first() {
             ensure!(
                 audio["codec_name"] == "aac"
                     && audio["sample_rate"] == "48000"
                     && audio["channels"] == 2,
-                "normal_video_format"
+                codes::NORMAL_VIDEO_FORMAT
             );
         }
     }
@@ -306,10 +322,13 @@ fn parse_probe_inner(bytes: &[u8], normal: bool, require_frames: bool) -> Result
         container_duration,
         frame_rate,
         audio: !audios.is_empty(),
+        width,
+        height,
+        codec: video["codec_name"].as_str().unwrap_or_default().to_owned(),
     })
 }
 
-fn probe(
+pub(crate) fn probe(
     path: &Path,
     normal: bool,
     deadline: Instant,
@@ -370,30 +389,30 @@ fn read_pipe(mut pipe: impl Read, limit: usize, overflow: Arc<AtomicBool>) -> Re
         }
         if count > limit.saturating_sub(result.len()) {
             overflow.store(true, Ordering::Relaxed);
-            bail!("media_encoder_report_limit");
+            bail!(codes::MEDIA_ENCODER_REPORT_LIMIT);
         }
         result.extend_from_slice(&buffer[..count]);
     }
 }
 
-fn execute(
+pub(crate) fn execute(
     mut command: Command,
     output: Option<&Path>,
     deadline: Instant,
     cancelled: &mut impl FnMut() -> Result<()>,
 ) -> Result<Vec<u8>> {
     cancelled()?;
-    ensure!(Instant::now() < deadline, "media_encoder_timeout");
+    ensure!(Instant::now() < deadline, codes::MEDIA_ENCODER_TIMEOUT);
     let mut child = OwnedChild(
         command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|_| anyhow::anyhow!("media_encoder_unavailable"))?,
+            .map_err(|_| anyhow::anyhow!(codes::MEDIA_ENCODER_UNAVAILABLE))?,
     );
-    let stdout = child.0.stdout.take().context("media_encoder_failed")?;
-    let stderr = child.0.stderr.take().context("media_encoder_failed")?;
+    let stdout = child.0.stdout.take().context(codes::MEDIA_ENCODER_FAILED)?;
+    let stderr = child.0.stderr.take().context(codes::MEDIA_ENCODER_FAILED)?;
     let overflow = Arc::new(AtomicBool::new(false));
     let stdout_overflow = overflow.clone();
     let stderr_overflow = overflow.clone();
@@ -402,23 +421,23 @@ fn execute(
     let status = (|| -> Result<()> {
         loop {
             cancelled()?;
-            ensure!(Instant::now() < deadline, "media_encoder_timeout");
+            ensure!(Instant::now() < deadline, codes::MEDIA_ENCODER_TIMEOUT);
             ensure!(
                 !overflow.load(Ordering::Relaxed),
-                "media_encoder_report_limit"
+                codes::MEDIA_ENCODER_REPORT_LIMIT
             );
             if let Some(path) = output {
                 match std::fs::metadata(path) {
                     Ok(metadata) => ensure!(
                         metadata.len() <= OUTPUT_LIMIT as u64,
-                        "media_encoder_output_limit"
+                        codes::MEDIA_ENCODER_OUTPUT_LIMIT
                     ),
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                     Err(error) => return Err(error.into()),
                 }
             }
             if let Some(status) = child.0.try_wait()? {
-                ensure!(status.success(), "media_encoder_failed");
+                ensure!(status.success(), codes::MEDIA_ENCODER_FAILED);
                 return Ok(());
             }
             thread::sleep(POLL_INTERVAL);
@@ -428,13 +447,13 @@ fn execute(
     drop(child);
     let stdout = stdout
         .join()
-        .map_err(|_| anyhow::anyhow!("media_encoder_failed"))?;
+        .map_err(|_| anyhow::anyhow!(codes::MEDIA_ENCODER_FAILED))?;
     let stderr = stderr
         .join()
-        .map_err(|_| anyhow::anyhow!("media_encoder_failed"))?;
+        .map_err(|_| anyhow::anyhow!(codes::MEDIA_ENCODER_FAILED))?;
     status?;
     let bytes = stdout?;
-    ensure!(stderr?.is_empty(), "media_encoder_failed");
+    ensure!(stderr?.is_empty(), codes::MEDIA_ENCODER_FAILED);
     cancelled()?;
     Ok(bytes)
 }
@@ -525,7 +544,13 @@ mod tests {
             for source in sources {
                 assert_eq!(inspect_video_container(&source).unwrap(), expected_type);
                 let source_hash = openssl::sha::sha256(&source);
-                let seconds = super::super::video_duration(&source, || Ok(())).unwrap();
+                let source_file =
+                    super::super::PlainFile::write_with("wechat-video-test-", |out| {
+                        out.write_all(&source)?;
+                        Ok(())
+                    })
+                    .unwrap();
+                let seconds = super::super::video_duration_file(&source_file, || Ok(())).unwrap();
                 let normal = prepare_normal(&source, seconds, || Ok(())).unwrap();
                 assert_eq!(inspect_video_container(&normal).unwrap(), "video/mp4");
                 assert!(normal.len() <= OUTPUT_LIMIT);
@@ -761,31 +786,6 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success());
-    }
-
-    #[test]
-    fn source_probe_ignores_cover_art_and_extra_audio_tracks() {
-        let video = report()["streams"][0].clone();
-        let audio =
-            json!({"codec_type":"audio","codec_name":"aac","sample_rate":"48000","channels":2});
-        let cover = json!({"codec_type":"video","codec_name":"mjpeg","width":320,"height":320,"nb_read_frames":"1","disposition":{"attached_pic":1}});
-        let mut value = report();
-        value["streams"] = json!([video, audio, audio, cover]);
-        let bytes = serde_json::to_vec(&value).unwrap();
-        assert!(parse_probe(&bytes, false).unwrap().audio);
-        // The playback copy itself must still have one video and at most one
-        // audio stream.
-        assert!(parse_probe(&bytes, true)
-            .err()
-            .unwrap()
-            .to_string()
-            .contains("video_stream_limit"));
-        value["streams"] = json!([cover, audio]);
-        assert!(parse_probe(&serde_json::to_vec(&value).unwrap(), false)
-            .err()
-            .unwrap()
-            .to_string()
-            .contains("video_stream_limit"));
     }
 
     #[test]

@@ -15,43 +15,65 @@ pub use push_summary::*;
 mod checkpoint;
 mod contact_mutations;
 pub mod copy;
+mod event_catalogue;
+mod event_counts;
+mod event_payloads;
+mod event_receipts;
 mod extensions_db;
+pub(crate) use event_catalogue::{insert_event, insert_event_now};
+pub use event_catalogue::{Diagnostic, EventAudience, EventData, EventKind, EventPayload};
+pub use event_counts::{counts_since, describe_counts, EventCounts};
+pub use event_payloads::*;
 mod group_mutations;
 pub use contact_mutations::*;
 mod media;
 mod media_files;
 mod message_forwards;
 mod metadata;
+mod moment_comments;
+mod moment_posts;
+mod moment_sync;
+mod operation_kind;
 mod operations;
+pub use operation_kind::OperationKind;
 mod outbox;
 mod outgoing_recall;
 mod pagination;
 mod read_snapshot;
 mod recalls;
+mod registry;
+mod reliable_sync;
+pub use reliable_sync::ReliableStream;
 mod retention;
 pub mod runtime_keys;
+mod storage_usage;
 pub use runtime_keys::{audit_runtime, RuntimeAudit, MAX_RUNTIME_KEY};
 #[cfg(test)]
 mod schema_interface_tests;
 mod settings;
+mod store_counts;
+pub use store_counts::{Database, Label, StoreCounts, TransactionKind, TransactionLabel};
 pub mod vault;
 use anyhow::{bail, Context, Result};
 use fs2::FileExt;
 pub use group_mutations::*;
 pub use media::*;
 pub use message_forwards::*;
+pub use moment_comments::*;
+pub use moment_posts::*;
 pub use operations::*;
 pub use outgoing_recall::*;
 pub use pagination::*;
 pub use recalls::*;
 pub use retention::{
-    aged_runtime, key_digest, BlockedControlCount, RetentionStep, RuntimeRetention,
-    SkippedControlCount, StorageCount, StorageUsage, IDLE_ASSET_DAYS, READ_NOTIFICATION,
+    aged_runtime, key_digest, RetentionStep, RuntimeRetention, IDLE_ASSET_DAYS, READ_NOTIFICATION,
     RECENT_MESSAGE_BATCHES, REVIEW_DAYS, REVIEW_LIMIT,
 };
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 pub use settings::AccountSettings;
+pub use storage_usage::{BlockedControlCount, SkippedControlCount, StorageCount, StorageUsage};
+use wechat_error::codes;
 /// Events the log keeps, newest first.
 pub const EVENT_LIMIT: i64 = 10_000;
 /// Keep the newest [`EVENT_LIMIT`] events by row count. Merged progress events
@@ -68,15 +90,27 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs::{self, File},
-    ops::{Deref, DerefMut},
+    panic::Location,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Mutex, MutexGuard, Weak,
+        Arc, Mutex, Weak,
     },
 };
 
 pub struct Lease(Vec<File>);
+
+/// Returned when an account already has 100 queued or running media jobs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MediaQueueFullError;
+
+impl std::fmt::Display for MediaQueueFullError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("media_queue_full")
+    }
+}
+
+impl std::error::Error for MediaQueueFullError {}
 
 /// Reject overlapping source/control roots before a caller initializes the store.
 pub fn validate_source_placement(data_dir: &Path, source: &Path) -> Result<()> {
@@ -191,20 +225,9 @@ type FileIdentity = (u64, u64);
 #[cfg(not(unix))]
 type FileIdentity = ();
 
-#[derive(PartialEq, Eq)]
-struct ControlFileStamp {
-    identity: FileIdentity,
-    len: u64,
-    modified: std::time::SystemTime,
-    #[cfg(unix)]
-    changed: (i64, i64),
-}
-
 struct CachedControl {
     path: PathBuf,
     identity: FileIdentity,
-    data_version: i64,
-    family: [Option<ControlFileStamp>; 4],
     conn: Connection,
 }
 
@@ -249,27 +272,17 @@ impl Drop for ControlChangeSubscription {
     }
 }
 
-pub(crate) struct RegistryGuard<'a>(MutexGuard<'a, Option<Connection>>);
-impl Deref for RegistryGuard<'_> {
-    type Target = Connection;
-    fn deref(&self) -> &Connection {
-        self.0.as_ref().expect("registry connection checked open")
-    }
-}
-impl DerefMut for RegistryGuard<'_> {
-    fn deref_mut(&mut self) -> &mut Connection {
-        self.0.as_mut().expect("registry connection checked open")
-    }
-}
-
 pub struct Store {
     pub root: PathBuf,
     pub server_id: String,
-    db: Mutex<Option<Connection>>,
+    /// The registry connection, with a copy of its active accounts (see
+    /// [`registry`]).
+    db: Mutex<Option<registry::Registry>>,
     admitted: Mutex<ControlState>,
     extensions: extensions_db::ExtensionsPool,
     _lease: Arc<Lease>,
     snapshot: Option<read_snapshot::ReadSnapshot>,
+    counters: Arc<store_counts::Counters>,
 }
 
 impl Drop for Store {
@@ -322,17 +335,6 @@ impl Store {
         }
     }
 
-    pub(crate) fn registry(&self) -> Result<RegistryGuard<'_>> {
-        let guard = self
-            .db
-            .lock()
-            .map_err(|_| anyhow::anyhow!("registry lock poisoned"))?;
-        if guard.is_none() {
-            bail!("store is closed");
-        }
-        Ok(RegistryGuard(guard))
-    }
-
     pub(crate) fn close_without_checkpoint(db: Connection) {
         let _ = db.set_db_config(
             rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
@@ -353,9 +355,7 @@ impl Store {
         // Release held admission read handles before SQLite closes and unlinks
         // `-wal`/`-shm` so Windows does not leave companions in DELETE_PENDING.
         admitted.remove(path);
-        if !unchanged
-            || !CachedControl::data_version(&entry.conn).is_ok_and(|v| v == entry.data_version)
-        {
+        if !unchanged {
             // The on-disk family changed or failed validation externally; close
             // without checkpointing or unlinking `-wal`/`-shm` so admission can
             // inspect the untouched files.
@@ -377,7 +377,9 @@ impl Store {
     /// control database whose on-disk family changed externally is closed with
     /// `SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE` so its files stay untouched for admission.
     /// Safe to call more than once.
+    #[track_caller]
     pub fn close(&self) -> Result<()> {
+        let _scope = store_counts::scope(Location::caller());
         let mut first_error: Option<anyhow::Error> = None;
         let mut record = |error: anyhow::Error| {
             if first_error.is_none() {
@@ -414,7 +416,7 @@ impl Store {
         }
         admitted.admission.clear();
         self.extensions.close_all();
-        if let Some(conn) = registry.take() {
+        if let Some(conn) = registry.take().map(registry::Registry::into_connection) {
             if let Err((_, error)) = conn.close() {
                 record(error.into());
             } else if wechat_platform::use_current_user_default_owner().is_err() {
@@ -427,10 +429,14 @@ impl Store {
         }
     }
 
+    #[track_caller]
     pub fn open(root: &Path) -> Result<Self> {
+        let _scope = store_counts::scope(Location::caller());
         Self::open_inner(root, true)
     }
+    #[track_caller]
     pub fn open_existing(root: &Path) -> Result<Self> {
+        let _scope = store_counts::scope(Location::caller());
         if !root.is_dir() || !root.join("registry.sqlite").is_file() {
             bail!("store is not initialized");
         }
@@ -454,18 +460,21 @@ impl Store {
         if !m.is_file() || !wechat_platform::private_path(&db_path)? {
             bail!("registry must be an owner-only regular file");
         }
+        let counters = Arc::<store_counts::Counters>::default();
+        let counted = store_counts::Counted::new(counters.clone(), Database::Registry);
         let (db, server_id) =
-            admission::open_prepared(&db_path, None, REGISTRY_SCHEMA_VERSION, |db| {
+            admission::open_prepared(&db_path, &counted, None, REGISTRY_SCHEMA_VERSION, |db| {
                 Self::prepare_registry(db, initialize)
             })?;
         Ok(Self {
             root,
             server_id,
-            db: Mutex::new(Some(db)),
+            db: Mutex::new(Some(registry::Registry::mirrored(db)?)),
             admitted: Mutex::new(Default::default()),
             extensions: Default::default(),
             _lease: Arc::new(lease),
             snapshot: None,
+            counters,
         })
     }
     fn prepare_registry(db: &mut Connection, initialize: bool) -> Result<String> {
@@ -514,31 +523,13 @@ impl Store {
         )?;
         Ok(server_id)
     }
-    pub(crate) fn require_registered(db: &Connection, id: &str) -> Result<()> {
-        let active: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM accounts WHERE id=?1 AND removed_at IS NULL)",
-            [id],
-            |r| r.get(0),
-        )?;
-        if !active {
-            bail!("account not found");
-        }
-        Ok(())
-    }
+    /// The active accounts, ordered by ID.
     pub fn accounts(&self) -> Result<Vec<Account>> {
-        let db = self.registry()?;
-        let mut q = db.prepare(
-            "SELECT id,storage_mode,profile_path,schema_compatibility FROM accounts WHERE removed_at IS NULL ORDER BY id",
-        )?;
-        let rows = q.query_map([], |r| {
-            Ok(Account {
-                id: r.get(0)?,
-                storage_mode: r.get(1)?,
-                profile_path: PathBuf::from(r.get::<_, String>(2)?),
-                schema_compatibility: r.get(3)?,
-            })
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        self.registry()?.accounts()
+    }
+    /// One active account, looked up by its ID.
+    pub fn account(&self, id: &str) -> Result<Account> {
+        self.registry()?.account(id)
     }
     fn account_dir(&self, id: &str) -> Result<PathBuf> {
         if id.is_empty()
@@ -579,12 +570,12 @@ impl Store {
     pub fn attach_official_home(&self, id: &str, home: &Path) -> Result<(Account, Lease)> {
         let home = fs::canonicalize(home)?;
         if !home.join("xwechat_files").is_dir() || home.starts_with(&self.root) {
-            bail!("official_profile_overlaps_store");
+            bail!(codes::OFFICIAL_PROFILE_OVERLAPS_STORE);
         }
         for name in ["xwechat_files", ".xwechat"] {
             let path = home.join(name);
             if self.root.starts_with(&path) || path.starts_with(&self.root) {
-                bail!("official_profile_overlaps_store");
+                bail!(codes::OFFICIAL_PROFILE_OVERLAPS_STORE);
             }
         }
         let lease = profile_lease(&home)?;
@@ -630,7 +621,7 @@ impl Store {
             |r| r.get(0),
         )?;
         if alias_collision {
-            bail!("account_alias_conflict");
+            bail!(codes::ACCOUNT_ALIAS_CONFLICT);
         }
         if let Some(alias) = alias {
             if alias.is_empty()
@@ -643,7 +634,7 @@ impl Store {
             }
             let conflict:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM accounts WHERE id=?1 UNION ALL SELECT 1 FROM account_settings WHERE alias=?1)",[alias],|r|r.get(0))?;
             if conflict {
-                bail!("account_alias_conflict");
+                bail!(codes::ACCOUNT_ALIAS_CONFLICT);
             }
         }
         let path = profile.to_str().context("profile path is not UTF-8")?;
@@ -673,6 +664,7 @@ impl Store {
             .mode(0o600)
             .open(&control_path)?;
         let control = Connection::open(&control_path)?;
+        self.counted(Database::Control).attach(&control);
         control.execute_batch("CREATE TABLE copy_receipts(id INTEGER PRIMARY KEY,manifest_json TEXT NOT NULL); PRAGMA user_version=1;")?;
         if let Some(m) = manifest {
             control.execute(
@@ -686,13 +678,19 @@ impl Store {
         copy::publish(stage.path(), &target)?;
         // A crash before this commit leaves an unregistered directory. Refuse reuse;
         // do not erase it or infer authenticated account state during recovery.
-        tx.commit().context("profile published but registry commit failed; preserve the account directory for recovery")?;
-        Ok(Account {
+        let committed = tx.commit();
+        let account = Account {
             id: id.into(),
             storage_mode: mode.into(),
             profile_path: profile.into(),
             schema_compatibility: "unverified".into(),
+        };
+        let failed = "profile published but registry commit failed; preserve the account directory for recovery";
+        db.after_commit(committed, |active| {
+            active.insert(account.id.clone(), account.clone());
         })
+        .context(failed)?;
+        Ok(account)
     }
     pub fn export(
         &self,

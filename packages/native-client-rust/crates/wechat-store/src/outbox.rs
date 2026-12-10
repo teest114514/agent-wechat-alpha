@@ -1,14 +1,9 @@
 //! Submission and cancellation compete in one transaction before network I/O.
 use super::*;
 use rusqlite::OptionalExtension;
+use wechat_error::codes;
 pub(super) fn event(tx: &rusqlite::Transaction<'_>, intent: &SendIntent) -> Result<()> {
-    tx.execute(
-        "INSERT INTO events(kind,data_json,created_at)VALUES('send.updated',?1,?2)",
-        params![
-            serde_json::to_string(intent)?,
-            chrono::Utc::now().to_rfc3339()
-        ],
-    )?;
+    crate::insert_event_now(tx, &SendUpdatedEvent::Text(intent.clone()))?;
     crate::trim_events(tx)?;
     Ok(())
 }
@@ -43,7 +38,7 @@ impl Store {
                 )
                 .optional()?;
             if logged_out || epoch.as_deref() != expected_logout_epoch {
-                bail!("auth_required");
+                bail!(codes::AUTH_REQUIRED);
             }
             // A retired receipt means this boundary was already notified.
             crate::retention::ensure_key_live(&tx, crate::retention::READ_NOTIFICATION, key)?;
@@ -62,7 +57,7 @@ impl Store {
         thread: &str,
         next: &str,
         intent: &str,
-        data: &serde_json::Value,
+        data: &ThreadReadStateEvent,
     ) -> Result<()> {
         self.control(account, |db| {
             let tx = db.transaction()?;
@@ -74,10 +69,9 @@ impl Store {
             let completed: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM runtime WHERE key=?1)",[&receipt],|r|r.get(0))?;
             if completed && old == next {return Ok(());}
             let pending: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM runtime WHERE key=?1)",[&pending_key],|r|r.get(0))?;
-            if !pending || old.parse::<u64>()?.checked_add(1).map(|v|v.to_string()).as_deref()!=Some(next) {bail!("read_state_conflict");}
+            if !pending || old.parse::<u64>()?.checked_add(1).map(|v|v.to_string()).as_deref()!=Some(next) {bail!(codes::READ_STATE_CONFLICT);}
             tx.execute("INSERT INTO runtime VALUES(?1,?2)ON CONFLICT(key)DO UPDATE SET value=excluded.value",params![version_key,next.as_bytes()])?;
-            tx.execute("INSERT INTO events(kind,data_json,created_at)VALUES('thread.read-state',?1,?2)",params![serde_json::to_string(data)?,chrono::Utc::now().to_rfc3339()])?;
-            let seq=tx.last_insert_rowid();
+            let seq = crate::insert_event_now(&tx, data)?;
             tx.execute("INSERT INTO runtime VALUES(?1,?2)",params![receipt,seq.to_string().as_bytes()])?;
             tx.execute("DELETE FROM runtime WHERE key=?1",[pending_key])?;
             crate::trim_events(&tx)?;
@@ -96,6 +90,26 @@ impl Store {
         self.control(account,|db|{
             let mut statement=db.prepare("SELECT id FROM outbox WHERE state='accepted' AND server_id IS NOT NULL AND length(payload)>0 AND NOT EXISTS(SELECT 1 FROM runtime WHERE key='send-projected:'||outbox.id) ORDER BY created_at,id LIMIT 100")?;
             let rows=statement.query_map([],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            Ok(rows)
+        })
+    }
+    /// Sealed payloads of this account's sends to `destination` that may not have a row in the
+    /// profile yet: queued, submitting, or accepted and not yet stored.
+    pub fn unsettled_send_payloads(
+        &self,
+        account: &str,
+        destination: &str,
+    ) -> Result<Vec<Vec<u8>>> {
+        self.control(account, |db| {
+            let mut statement = db.prepare(concat!(
+                "SELECT payload FROM outbox WHERE destination=?1 AND length(payload)>0 ",
+                "AND (state IN ('queued','submitting') OR (state='accepted' ",
+                "AND NOT EXISTS(SELECT 1 FROM runtime WHERE key='send-projected:'||outbox.id))) ",
+                "ORDER BY created_at,id LIMIT 100"
+            ))?;
+            let rows = statement
+                .query_map([destination], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
             Ok(rows)
         })
     }
@@ -188,15 +202,19 @@ mod tests {
         let intent =
             serde_json::json!({"messageIds":["message"],"expectedVersion":"source-version"});
         let next = store.begin_read("a", "peer", "0", &intent).unwrap();
+        let event = ThreadReadStateEvent {
+            complete_control: None,
+            message_ids: Some(vec!["message".into()]),
+            origin: None,
+            projection: None,
+            read_scope: None,
+            through_time: None,
+            thread_id: "peer".into(),
+            version: None,
+        };
         store.control("a",|db|{db.execute_batch("CREATE TRIGGER reject_read_event BEFORE INSERT ON events WHEN NEW.kind='thread.read-state' BEGIN SELECT RAISE(ABORT,'event unavailable');END;")?;Ok(())}).unwrap();
         assert!(store
-            .finish_read_projection(
-                "a",
-                "peer",
-                &next,
-                "read:test",
-                &serde_json::json!({"messageIds":["message"]})
-            )
+            .finish_read_projection("a", "peer", &next, "read:test", &event)
             .is_err());
         assert_eq!(store.read_version("a", "peer").unwrap(), "0");
         assert_eq!(store.pending_read_intents("a").unwrap()[0].0, "peer");
@@ -207,10 +225,10 @@ mod tests {
             })
             .unwrap();
         store
-            .finish_read_projection("a", "peer", &next, "read:test", &intent)
+            .finish_read_projection("a", "peer", &next, "read:test", &event)
             .unwrap();
         store
-            .finish_read_projection("a", "peer", &next, "read:test", &intent)
+            .finish_read_projection("a", "peer", &next, "read:test", &event)
             .unwrap();
         assert_eq!(store.read_version("a", "peer").unwrap(), "1");
         assert!(store.pending_read_intents("a").unwrap().is_empty());

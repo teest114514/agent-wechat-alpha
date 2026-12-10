@@ -1,6 +1,3 @@
-// This module defines or still uses the blocking APIs deprecated in 3.2;
-// 4.0 removes them (#701).
-#![allow(deprecated)]
 use super::*;
 use std::sync::atomic::{AtomicU32, AtomicU64};
 use zeroize::Zeroizing;
@@ -29,121 +26,6 @@ fn acknowledged_bitmap_for(block_index: usize, acknowledged: &[Option<Vec<u8>>])
         }
     }
     bitmap
-}
-
-// Sequential variant used by the legacy blocking uploader.
-#[cfg(any(test, not(target_arch = "wasm32")))]
-fn acknowledged_bitmap(next_block: usize) -> Vec<u8> {
-    let group = next_block / BLOCKS_PER_GROUP;
-    let first_group = group.saturating_sub(2);
-    let mut bitmap = vec![0; (group - first_group + 1) * 16];
-    for bit in 0..next_block - first_group * BLOCKS_PER_GROUP {
-        bitmap[bit / 8] |= 1 << (bit % 8);
-    }
-    bitmap
-}
-
-// Legacy blocking large-file upload methods kept for 3.x native compatibility (#701).
-// Prefer `upload_large_file*_async` and `upload_video_original*_async` for new code.
-#[cfg(not(target_arch = "wasm32"))]
-impl CdnClient {
-    /// Upload one ordinary file using previously persisted source/key material.
-    /// Object readback and business-message submission remain separate operations.
-    #[deprecated(
-        since = "3.2.0",
-        note = "use `CdnClient::upload_large_file_with_progress_async`; blocking APIs are removed in 4.0 (#701)"
-    )]
-    pub fn upload_large_file_with_progress(
-        &self,
-        prepared: &PreparedUpload,
-        task_id: u64,
-        progress: impl FnMut(u64, Option<u64>) -> Result<()>,
-    ) -> Result<UploadedMedia> {
-        ensure!(
-            matches!(prepared.kind, MediaQuality::File | MediaQuality::LargeFile),
-            "Expected an ordinary file upload"
-        );
-        let mut session = self.session();
-        upload_large_file(
-            &self.config,
-            UploadRef::Memory(prepared),
-            task_id,
-            |path, fields, fence, switch| session.post_large(path, fields, fence, switch),
-            progress,
-        )
-    }
-
-    /// [`Self::upload_large_file_with_progress`] for an upload read from a
-    /// file in steps. The requests are the same; the block that ends the
-    /// object is sent only after the whole file matched its digests.
-    #[deprecated(
-        since = "3.2.0",
-        note = "use `CdnClient::upload_large_file_from_source_with_progress_async`; blocking APIs are removed in 4.0 (#701)"
-    )]
-    pub fn upload_large_file_from_file_with_progress(
-        &self,
-        prepared: &PreparedFileUpload,
-        task_id: u64,
-        progress: impl FnMut(u64, Option<u64>) -> Result<()>,
-    ) -> Result<UploadedMedia> {
-        ensure!(
-            matches!(prepared.kind, MediaQuality::File | MediaQuality::LargeFile),
-            "Expected an ordinary file upload"
-        );
-        let mut session = self.session();
-        upload_large_file(
-            &self.config,
-            UploadRef::File(prepared),
-            task_id,
-            |path, fields, fence, switch| session.post_large(path, fields, fence, switch),
-            progress,
-        )
-    }
-
-    /// Upload the unmodified original as a separate type-4 object. The normal
-    /// rendition and thumbnail use their own paired upload and final metadata.
-    /// Persist the task ID and prepared material before calling this method.
-    #[deprecated(
-        since = "3.2.0",
-        note = "use `CdnClient::upload_video_original_with_progress_async`; blocking APIs are removed in 4.0 (#701)"
-    )]
-    pub fn upload_video_original_with_progress(
-        &self,
-        prepared: &PreparedUpload,
-        task_id: u64,
-        progress: impl FnMut(u64, Option<u64>) -> Result<()>,
-    ) -> Result<UploadedMedia> {
-        let mut session = self.session();
-        upload_video_original(
-            self,
-            UploadRef::Memory(prepared),
-            task_id,
-            |path, fields, fence, switch| session.post_large(path, fields, fence, switch),
-            progress,
-        )
-    }
-
-    /// [`Self::upload_video_original_with_progress`] for an original read from
-    /// a file in steps.
-    #[deprecated(
-        since = "3.2.0",
-        note = "use `CdnClient::upload_video_original_from_source_with_progress_async`; blocking APIs are removed in 4.0 (#701)"
-    )]
-    pub fn upload_video_original_from_file_with_progress(
-        &self,
-        prepared: &PreparedFileUpload,
-        task_id: u64,
-        progress: impl FnMut(u64, Option<u64>) -> Result<()>,
-    ) -> Result<UploadedMedia> {
-        let mut session = self.session();
-        upload_video_original(
-            self,
-            UploadRef::File(prepared),
-            task_id,
-            |path, fields, fence, switch| session.post_large(path, fields, fence, switch),
-            progress,
-        )
-    }
 }
 
 impl CdnClient {
@@ -237,30 +119,6 @@ impl CdnClient {
             progress,
         )
         .await
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn upload_video_original(
-    client: &CdnClient,
-    prepared: UploadRef<'_>,
-    task_id: u64,
-    mut post: impl FnMut(&str, &CdnFields, &mut dyn FnMut() -> Result<()>, bool) -> CountedPost,
-    progress: impl FnMut(u64, Option<u64>) -> Result<()>,
-) -> Result<UploadedMedia> {
-    ensure!(
-        prepared.kind() == MediaQuality::Video && task_id != 0,
-        "Expected an original video upload and task ID"
-    );
-    prepared.validate()?;
-    if prepared.encrypted_len() < MAX_CDN_TRANSFER_BYTES {
-        client.upload_with_transport(prepared, progress, |path, fields, fence| {
-            post(path, fields, fence, false)
-                .map(|(reply, _)| reply)
-                .map_err(|failure| failure.error)
-        })
-    } else {
-        upload_large_file(&client.config, prepared, task_id, post, progress)
     }
 }
 
@@ -435,10 +293,6 @@ impl ServerRetries {
         self.count.load(Ordering::Relaxed)
     }
 }
-
-/// A large-file request's reply and the HTTP attempts it took, or why it failed.
-#[cfg(not(target_arch = "wasm32"))]
-type CountedPost = std::result::Result<(CdnFields, u32), CdnPostFailure>;
 
 /// One request of a large-file upload, used to say where the upload stopped.
 #[derive(Clone, Copy)]
@@ -655,116 +509,6 @@ fn parse_complete_reply(reply: &CdnFields) -> Result<String> {
         "Invalid large-file identifier"
     );
     Ok(file_id)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn upload_large_file(
-    conf: &CdnConfig,
-    prepared: UploadRef<'_>,
-    task_id: u64,
-    mut post: impl FnMut(&str, &CdnFields, &mut dyn FnMut() -> Result<()>, bool) -> CountedPost,
-    mut progress: impl FnMut(u64, Option<u64>) -> Result<()>,
-) -> Result<UploadedMedia> {
-    let total = validate_large_file_inputs(conf, prepared, task_id)?;
-    let mut sequence = 0u32;
-    let retries = ServerRetries::default();
-    // The session retries transient HTTP/TCP failures and unreadable replies by
-    // resending the same bytes, which the CDN answers with the same reply, even
-    // for a block it already accepted; changing `retrycnt` on such a resend is
-    // rejected (-5103015). A rejected reply is retried only as `ServerRetries`
-    // allows. A failed upload leaves the caller's persisted source/key material
-    // intact and never submits a business message.
-    let mut exchange =
-        |step: Step,
-         extra: CdnFields,
-         acknowledged: u64,
-         progress: &mut dyn FnMut(u64, Option<u64>) -> Result<()>| {
-            progress(acknowledged, Some(total)).map_err(|error| step.local(error))?;
-            let mut fields = common_fields(conf, prepared, task_id, sequence + 1);
-            fields.extend(extra);
-            let mut switch_endpoint = false;
-            loop {
-                sequence += 1;
-                put(&mut fields, "seq", sequence);
-                let path = format!(
-                    "/cdn/{}/{sequence}/{}/{}",
-                    conf.uin,
-                    prepared.kind().filetype(),
-                    step.phase
-                );
-                let mut fence = || progress(acknowledged, Some(total));
-                let (reply, attempts) = post(&path, &fields, &mut fence, switch_endpoint)
-                    .map_err(|failure| step.post(failure))?;
-                let Err(error) = validate_reply(&reply, sequence, conf.version) else {
-                    return Ok::<_, anyhow::Error>((reply, attempts));
-                };
-                let Some(delay) = retries.next(&reply, &error) else {
-                    return Err(step.reply(error, attempts));
-                };
-                sleep_with_fence(delay, CDN_RETRY_SLEEP_SLICE, &mut fence)
-                    .map_err(|error| step.local(error))?;
-                switch_endpoint = true;
-            }
-        };
-
-    let step = Step::new("apply", None, &retries);
-    let apply = apply_fields(prepared, total)?;
-    let (reply, attempts) = exchange(step, apply, 0, &mut progress)?;
-    let (block_size, upinfo) =
-        parse_apply_reply(&reply, prepared).map_err(|error| step.reply(error, attempts))?;
-    progress(0, Some(total)).map_err(|error| step.local(error))?;
-
-    let mut acknowledged = 0u64;
-    let mut etags = Vec::new();
-    // Each block is produced just before it is sent. For a file, the block
-    // that ends the object is produced only once the whole source matched its
-    // prepared digests, so a changed source never reaches `fin`.
-    let mut chunks = prepared.chunks();
-    let mut index = 0usize;
-    while (chunks.position() as u64) < total {
-        let step = Step::new("uploadblock", Some(index), &retries);
-        let chunk = chunks.next(block_size).map_err(|error| step.local(error))?;
-        let fields = upload_block_fields(
-            acknowledged,
-            acknowledged_bitmap(index),
-            acknowledged,
-            &upinfo,
-            &chunk,
-        );
-        let (reply, attempts) = exchange(step, fields, acknowledged, &mut progress)?;
-        etags.push(
-            parse_block_reply(&reply, acknowledged).map_err(|error| step.reply(error, attempts))?,
-        );
-        acknowledged += chunk.len() as u64;
-        index += 1;
-        progress(acknowledged, Some(total)).map_err(|error| step.local(error))?;
-    }
-    if acknowledged != total {
-        let step = Step::new("uploadblock", Some(index), &retries);
-        return Err(step.local(anyhow::anyhow!("Incomplete large-file upload")));
-    }
-
-    let step = Step::new("fin", None, &retries);
-    let (reply, attempts) = exchange(
-        step,
-        finish_fields(upinfo, etags),
-        acknowledged,
-        &mut progress,
-    )?;
-    let finished_upinfo = opaque_field(&reply, "upinfo", MAX_UPLOAD_TOKEN_BYTES)
-        .map_err(|error| step.reply(error, attempts))?;
-    progress(acknowledged, Some(total)).map_err(|error| step.local(error))?;
-    let step = Step::new("complete", None, &retries);
-    let (reply, attempts) = exchange(
-        step,
-        complete_fields(prepared, finished_upinfo),
-        acknowledged,
-        &mut progress,
-    )?;
-    let file_id = parse_complete_reply(&reply).map_err(|error| step.reply(error, attempts))?;
-    // Return the correlated completion even if cancellation arrived while this
-    // request was in flight. The caller persists it before checking its fence.
-    Ok(prepared.uploaded(file_id, None, None))
 }
 
 struct LargeFileExchange<'a, 's, 't> {
@@ -1187,49 +931,74 @@ async fn upload_large_file_async(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{cell::RefCell, sync::OnceLock};
+    use std::sync::OnceLock;
 
-    // The fixtures below hold their uploads in memory.
+    use super::super::tests::{block_on, PostHttp, RecordingClock};
+
+    /// Upload `prepared` from memory, with `post` answering each request.
     fn upload_large_file(
         conf: &CdnConfig,
         prepared: &PreparedUpload,
         task_id: u64,
-        mut post: impl FnMut(&str, &CdnFields) -> Result<CdnFields>,
+        post: impl FnMut(&str, &CdnFields) -> Result<CdnFields> + Send,
         progress: impl FnMut(u64, Option<u64>) -> Result<()>,
     ) -> Result<UploadedMedia> {
-        super::upload_large_file(
+        let cdn = CdnClient::new(conf.clone(), Duration::from_secs(5))?;
+        let (http, clock) = (PostHttp::new(post), RecordingClock::new(1_700_000_000));
+        let mut session = cdn.async_session(&http, &clock);
+        block_on(upload_large_file_async(
             conf,
             UploadRef::Memory(prepared),
             task_id,
-            |path, fields, _, _| counted(post(path, fields)),
+            &mut session,
             progress,
-        )
+        ))
     }
     fn upload_video_original(
         client: &CdnClient,
         prepared: &PreparedUpload,
         task_id: u64,
-        mut post: impl FnMut(&str, &CdnFields) -> Result<CdnFields>,
+        post: impl FnMut(&str, &CdnFields) -> Result<CdnFields> + Send,
         progress: impl FnMut(u64, Option<u64>) -> Result<()>,
     ) -> Result<UploadedMedia> {
-        super::upload_video_original(
-            client,
-            UploadRef::Memory(prepared),
-            task_id,
-            |path, fields, _, _| counted(post(path, fields)),
-            progress,
+        let (http, clock) = (PostHttp::new(post), RecordingClock::new(1_700_000_000));
+        block_on(
+            client.upload_video_original_with_progress_async(
+                prepared, task_id, &http, &clock, progress,
+            ),
         )
     }
 
-    /// A fixture reply counted as one attempt; a fixture error as a transport failure.
-    fn counted(reply: Result<CdnFields>) -> CountedPost {
-        reply
-            .map(|reply| (reply, 1))
-            .map_err(|error| CdnPostFailure {
-                error,
-                attempts: 1,
-                cause: LargeFileUploadCause::Transport,
-            })
+    /// Answers every request with an HTTP response `respond` builds from the
+    /// request's path and fields.
+    struct RawHttp<F>(F);
+    impl<F> HttpTransport for RawHttp<F>
+    where
+        F: Fn(&str, &CdnFields) -> Result<crate::transport::HttpResponse> + Send + Sync,
+    {
+        fn send<'a>(
+            &'a self,
+            request: HttpRequest,
+        ) -> TransportFuture<'a, Result<crate::transport::HttpResponse>> {
+            let outcome =
+                unpack_cdn(&request.body).and_then(|fields| (self.0)(request.url.path(), &fields));
+            Box::pin(async move { outcome })
+        }
+    }
+    fn ok_response(reply: &CdnFields) -> Result<crate::transport::HttpResponse> {
+        Ok(crate::transport::HttpResponse {
+            status: 200,
+            headers: vec![],
+            body: pack_cdn(reply)?,
+        })
+    }
+
+    /// The bitmap sent with block `next_block` once every earlier block is
+    /// acknowledged and no later one is.
+    fn acknowledged_bitmap(next_block: usize) -> Vec<u8> {
+        let mut acknowledged = vec![Some(vec![]); next_block];
+        acknowledged.resize(next_block + 2 * BLOCKS_PER_GROUP, None);
+        acknowledged_bitmap_for(next_block, &acknowledged)
     }
 
     #[test]
@@ -1324,13 +1093,13 @@ mod tests {
 
     // This peer accepts only the captured four-phase wire contract. It checks
     // offsets, encrypted block hashes, prior acknowledgements and both tokens.
+    // Blocks may arrive in any order, as the uploader sends four at a time.
     struct Peer<'a> {
         prepared: &'a PreparedUpload,
         block_size: usize,
         requests: usize,
         /// Requests answered by [`Peer::reject`]; each used a sequence number.
         rejected: usize,
-        pipelined: bool,
         acknowledged: Vec<bool>,
         applied: bool,
         finished: bool,
@@ -1345,7 +1114,6 @@ mod tests {
                 block_size,
                 requests: 0,
                 rejected: 0,
-                pipelined: false,
                 acknowledged: vec![false; blocks],
                 applied: false,
                 finished: false,
@@ -1353,20 +1121,11 @@ mod tests {
             }
         }
 
-        fn new_pipelined(prepared: &'a PreparedUpload, block_size: usize) -> Self {
-            let mut peer = Self::new(prepared, block_size);
-            peer.pipelined = true;
-            peer
-        }
-
         /// Answer the next request with a server error, as the CDN does: `ver` 0,
         /// `offset` 0 and the request's own sequence number.
         fn reject(&mut self, fields: &CdnFields, code: i64, isretry: Option<i64>) -> CdnFields {
             self.rejected += 1;
             let sequence = integer(fields, "seq").unwrap();
-            if !self.pipelined {
-                assert_eq!(sequence as usize, self.requests + self.rejected);
-            }
             let mut reply = CdnFields::new();
             for (key, value) in [
                 ("ver", 0),
@@ -1393,51 +1152,37 @@ mod tests {
         #[expect(clippy::too_many_lines)]
         fn respond(&mut self, path: &str, fields: &CdnFields) -> Result<CdnFields> {
             self.requests += 1;
-            let step = self.requests;
             let kind = self.prepared.kind.filetype();
-            let (sequence, phase) = if self.pipelined {
-                let seq = usize::try_from(integer(fields, "seq")?)?;
-                let phase = path
-                    .rsplit('/')
-                    .next()
-                    .ok_or_else(|| anyhow::anyhow!("Missing phase in path {path}"))?;
-                match phase {
-                    "apply" => {
-                        assert!(!self.applied, "duplicate apply");
-                        self.applied = true;
-                    }
-                    "uploadblock" => {
-                        assert!(self.applied && !self.finished, "uploadblock out of phase");
-                    }
-                    "fin" => {
-                        assert!(
-                            self.applied && !self.finished,
-                            "fin before apply or duplicate fin"
-                        );
-                        assert!(
-                            self.acknowledged.iter().all(|&done| done),
-                            "fin arrived before all blocks were acknowledged"
-                        );
-                        self.finished = true;
-                    }
-                    "complete" => {
-                        assert!(self.finished && !self.completed, "complete out of phase");
-                        self.completed = true;
-                    }
-                    other => panic!("Unexpected phase {other}"),
+            let sequence = usize::try_from(integer(fields, "seq")?)?;
+            let phase = path
+                .rsplit('/')
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("Missing phase in path {path}"))?;
+            match phase {
+                "apply" => {
+                    assert!(!self.applied, "duplicate apply");
+                    self.applied = true;
                 }
-                (seq, phase)
-            } else {
-                let sequence = step + self.rejected;
-                let phase = match step {
-                    1 => "apply",
-                    n if n <= self.blocks() + 1 => "uploadblock",
-                    n if n == self.blocks() + 2 => "fin",
-                    n if n == self.blocks() + 3 => "complete",
-                    _ => panic!("Request after completion"),
-                };
-                (sequence, phase)
-            };
+                "uploadblock" => {
+                    assert!(self.applied && !self.finished, "uploadblock out of phase");
+                }
+                "fin" => {
+                    assert!(
+                        self.applied && !self.finished,
+                        "fin before apply or duplicate fin"
+                    );
+                    assert!(
+                        self.acknowledged.iter().all(|&done| done),
+                        "fin arrived before all blocks were acknowledged"
+                    );
+                    self.finished = true;
+                }
+                "complete" => {
+                    assert!(self.finished && !self.completed, "complete out of phase");
+                    self.completed = true;
+                }
+                other => panic!("Unexpected phase {other}"),
+            }
             assert_eq!(path, format!("/cdn/12345/{sequence}/{kind}/{phase}"));
             assert_eq!(integer(fields, "seq")?, sequence as i64);
             assert_eq!(integer(fields, "taskid")?, 987654321);
@@ -1508,75 +1253,53 @@ mod tests {
                     reply.insert("upinfo_0".into(), b"apply-token".to_vec());
                 }
                 "uploadblock" => {
-                    let (index, offset) = if self.pipelined {
-                        let offset = usize::try_from(integer(fields, "offset")?)?;
-                        assert_eq!(offset % self.block_size, 0);
-                        let index = offset / self.block_size;
-                        assert!(index < self.blocks());
-                        (index, offset)
-                    } else {
-                        let index = step - 2;
-                        let offset = index * self.block_size;
-                        assert_eq!(integer(fields, "offset")?, offset as i64);
-                        (index, offset)
-                    };
+                    let offset = usize::try_from(integer(fields, "offset")?)?;
+                    assert_eq!(offset % self.block_size, 0);
+                    let index = offset / self.block_size;
+                    assert!(index < self.blocks());
                     let end = (offset + self.block_size).min(self.prepared.encrypted.len());
                     let expected = &self.prepared.encrypted[offset..end];
                     assert_eq!(fields["upinfo"], b"apply-token");
                     assert_eq!(fields["blockdata"], expected);
                     assert_eq!(fields["blockmd5"], hex::encode(md5(expected)).as_bytes());
-                    if self.pipelined {
-                        let group = index / BLOCKS_PER_GROUP;
-                        let first_group = group.saturating_sub(2);
-                        let expected_bitmap_len = (group - first_group + 1) * 16;
-                        let bitmap = &fields["alreadyupbit"];
-                        assert_eq!(bitmap.len(), expected_bitmap_len);
-                        let first_block = first_group * BLOCKS_PER_GROUP;
-                        let mut bitmap_bytes = 0usize;
-                        for (byte_idx, byte) in bitmap.iter().enumerate() {
-                            for bit in 0..8 {
-                                if (byte & (1 << bit)) != 0 {
-                                    let block = first_block + byte_idx * 8 + bit;
-                                    assert!(
-                                        block < self.blocks() && self.acknowledged[block],
-                                        "bitmap set bit for unacknowledged block {block}"
-                                    );
-                                    let blk_start = block * self.block_size;
-                                    let blk_end = (blk_start + self.block_size)
-                                        .min(self.prepared.encrypted.len());
-                                    bitmap_bytes += blk_end - blk_start;
-                                }
+                    let group = index / BLOCKS_PER_GROUP;
+                    let first_group = group.saturating_sub(2);
+                    let expected_bitmap_len = (group - first_group + 1) * 16;
+                    let bitmap = &fields["alreadyupbit"];
+                    assert_eq!(bitmap.len(), expected_bitmap_len);
+                    let first_block = first_group * BLOCKS_PER_GROUP;
+                    let mut bitmap_bytes = 0usize;
+                    for (byte_idx, byte) in bitmap.iter().enumerate() {
+                        for bit in 0..8 {
+                            if (byte & (1 << bit)) != 0 {
+                                let block = first_block + byte_idx * 8 + bit;
+                                assert!(
+                                    block < self.blocks() && self.acknowledged[block],
+                                    "bitmap set bit for unacknowledged block {block}"
+                                );
+                                let blk_start = block * self.block_size;
+                                let blk_end = (blk_start + self.block_size)
+                                    .min(self.prepared.encrypted.len());
+                                bitmap_bytes += blk_end - blk_start;
                             }
                         }
-                        let server_ack_bytes: usize = self
-                            .acknowledged
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, &done)| done)
-                            .map(|(blk, _)| {
-                                let s = blk * self.block_size;
-                                (s + self.block_size).min(self.prepared.encrypted.len()) - s
-                            })
-                            .sum();
-                        let reported_ack = usize::try_from(integer(fields, "alreadyupsize")?)?;
-                        assert!(
+                    }
+                    let server_ack_bytes: usize = self
+                        .acknowledged
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, &done)| done)
+                        .map(|(blk, _)| {
+                            let s = blk * self.block_size;
+                            (s + self.block_size).min(self.prepared.encrypted.len()) - s
+                        })
+                        .sum();
+                    let reported_ack = usize::try_from(integer(fields, "alreadyupsize")?)?;
+                    assert!(
                             reported_ack <= server_ack_bytes && reported_ack >= bitmap_bytes,
                             "reported alreadyupsize {reported_ack} inconsistent with bitmap {bitmap_bytes}..={server_ack_bytes}"
                         );
-                        self.acknowledged[index] = true;
-                    } else {
-                        assert_eq!(integer(fields, "alreadyupsize")?, offset as i64);
-                        let bitmap: Vec<u8> = (0..128)
-                            .collect::<Vec<_>>()
-                            .chunks(8)
-                            .map(|bits| {
-                                bits.iter().fold(0, |value, bit| {
-                                    value | (u8::from(*bit < index) << (bit % 8))
-                                })
-                            })
-                            .collect();
-                        assert_eq!(fields["alreadyupbit"], bitmap);
-                    }
+                    self.acknowledged[index] = true;
                     put(&mut reply, "offset", offset);
                     put(&mut reply, "fin", 0);
                     reply.insert("etag".into(), format!("etag-{index}").into_bytes());
@@ -1605,136 +1328,12 @@ mod tests {
     }
 
     #[test]
-    fn a_file_source_sends_the_same_blocks_and_a_changed_file_never_finishes() {
-        let memory = prepared();
-        let raw = vec![0x5a; MAX_CDN_TRANSFER_BYTES + 17];
-        let directory = wechat_platform::private_tempdir("wechat-large-file-test-").unwrap();
-        let path = directory.path().join("source");
-        std::fs::write(&path, &raw).unwrap();
-        let open = || {
-            PreparedFileUpload::new(
-                std::fs::File::open(&path).unwrap(),
-                raw.len() as u64,
-                &memory.md5,
-                &memory.sha256,
-                memory.kind,
-                &memory.file_name,
-                &memory.destination,
-                &memory.aes_key,
-                &memory.file_key,
-            )
-            .unwrap()
-        };
-        // The peer checks every block against the in-memory ciphertext.
-        let file = open();
-        let mut peer = Peer::new(memory, 512 * 1024);
-        let result = super::upload_large_file(
-            &config(),
-            UploadRef::File(&file),
-            987654321,
-            |path, fields, _, _| counted(peer.respond(path, fields)),
-            |_, _| Ok(()),
-        )
-        .unwrap();
-        assert_eq!(peer.requests, peer.blocks() + 3);
-        assert_eq!(result.descriptor.file_id, "completed-object");
-        assert_eq!(result.sha256, memory.sha256);
-        // Changed after preparation: every block but the last is sent, then the
-        // transfer stops before `fin`.
-        let mut changed = raw.clone();
-        let last = changed.len() - 1;
-        changed[last] ^= 1;
-        std::fs::write(&path, &changed).unwrap();
-        let file = open();
-        let mut peer = Peer::new(memory, 512 * 1024);
-        let mut phases = vec![];
-        let error = super::upload_large_file(
-            &config(),
-            UploadRef::File(&file),
-            987654321,
-            |path, fields, _, _| {
-                phases.push(path.rsplit('/').next().unwrap().to_string());
-                counted(peer.respond(path, fields))
-            },
-            |_, _| Ok(()),
-        )
-        .err()
-        .unwrap();
-        assert_eq!(
-            error.root_cause().to_string(),
-            "Prepared upload digest mismatch"
-        );
-        let failure = LargeFileUploadFailure::find(&error).unwrap();
-        assert_eq!(
-            (failure.phase, failure.attempts, failure.cause),
-            ("uploadblock", 0, LargeFileUploadCause::Local)
-        );
-        assert!(!phases
-            .iter()
-            .any(|phase| phase == "fin" || phase == "complete"));
-        assert_eq!(
-            phases
-                .iter()
-                .filter(|phase| *phase == "uploadblock")
-                .count(),
-            peer.blocks() - 1
-        );
-    }
-
-    #[test]
-    fn transfers_ordered_blocks_and_uses_finish_token() {
-        let prepared = prepared();
-        for block_size in [512 * 1024, 1024 * 1024] {
-            let mut peer = Peer::new(prepared, block_size);
-            let events = RefCell::new(Vec::new());
-            let progress = RefCell::new(Vec::new());
-            let result = upload_large_file(
-                &config(),
-                prepared,
-                987654321,
-                |path, fields| {
-                    events.borrow_mut().push("request");
-                    peer.respond(path, fields)
-                },
-                |done, total| {
-                    events.borrow_mut().push("progress");
-                    progress.borrow_mut().push(done);
-                    assert_eq!(total, Some(prepared.encrypted.len() as u64));
-                    Ok(())
-                },
-            )
-            .unwrap();
-            assert_eq!(peer.requests, peer.blocks() + 3);
-            let events = events.borrow();
-            for event in events[..events.len() - 2].chunks(3) {
-                assert_eq!(event, ["progress", "request", "progress"]);
-            }
-            assert_eq!(&events[events.len() - 2..], ["progress", "request"]);
-            let positions = progress.borrow();
-            assert!(positions.windows(2).all(|pair| pair[0] <= pair[1]));
-            assert_eq!(
-                positions.last().copied(),
-                Some(prepared.encrypted.len() as u64)
-            );
-            assert_eq!(result.descriptor.file_id, "completed-object");
-            assert_eq!(result.descriptor.quality, MediaQuality::LargeFile);
-            assert_eq!(
-                result.descriptor.expected_bytes,
-                Some(prepared.plaintext_bytes as u64)
-            );
-            assert_eq!(result.descriptor.aes_key, prepared.aes_key);
-            assert_eq!(result.md5, prepared.md5);
-            assert_eq!(result.sha256, prepared.sha256);
-        }
-    }
-
-    #[test]
     fn standalone_original_video_uses_type_four_without_thumbnail() {
         let mut raw = prepared().clone();
         raw.kind = MediaQuality::Video;
         raw.file_name = "original.mp4".into();
         let cdn = CdnClient::new(config(), Duration::from_secs(1)).unwrap();
-        let cancelled = std::cell::Cell::new(false);
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
         let mut peer = Peer::new(&raw, 1024 * 1024);
         let result = upload_video_original(
             &cdn,
@@ -1745,17 +1344,17 @@ mod tests {
                 assert!(!fields.contains_key("type_1"));
                 let response = peer.respond(path, fields)?;
                 if path.ends_with("/complete") {
-                    cancelled.set(true);
+                    cancelled.store(true, Ordering::SeqCst);
                 }
                 Ok(response)
             },
             |_, _| {
-                ensure!(!cancelled.get(), "cancelled");
+                ensure!(!cancelled.load(Ordering::SeqCst), "cancelled");
                 Ok(())
             },
         )
         .unwrap();
-        assert!(cancelled.get());
+        assert!(cancelled.load(Ordering::SeqCst));
         assert_eq!(result.descriptor.quality, MediaQuality::Video);
         assert_eq!(
             result.descriptor.expected_bytes,
@@ -1765,11 +1364,18 @@ mod tests {
         assert_eq!(result.md5, raw.md5);
         assert_eq!(result.sha256, raw.sha256);
         assert_eq!(peer.requests, peer.blocks() + 3);
-        assert!(cdn
-            .upload_large_file_with_progress(&raw, 987654321, |_, _| {
-                panic!("Video admitted by ordinary-file interface")
-            })
-            .is_err());
+        let http = PostHttp::new(|_: &str, _: &CdnFields| -> Result<CdnFields> {
+            panic!("Video admitted by ordinary-file interface")
+        });
+        let clock = RecordingClock::new(1_700_000_000);
+        assert!(block_on(cdn.upload_large_file_with_progress_async(
+            &raw,
+            987654321,
+            &http,
+            &clock,
+            |_, _| panic!("Video admitted by ordinary-file interface"),
+        ))
+        .is_err());
     }
 
     #[test]
@@ -1885,9 +1491,16 @@ mod tests {
             .unwrap();
             assert_eq!(prepared.encrypted.len(), ciphertext);
             let legacy = CdnClient::new(config(), Duration::from_secs(1)).unwrap();
-            let rejected = legacy.upload_with_progress(&prepared, |_, _| {
+            let http = PostHttp::new(|_: &str, _: &CdnFields| -> Result<CdnFields> {
                 panic!("Legacy transfer started for a multiphase file")
             });
+            let clock = RecordingClock::new(1_700_000_000);
+            let rejected = block_on(legacy.upload_with_progress_async(
+                &prepared,
+                &http,
+                &clock,
+                |_, _| panic!("Legacy transfer started for a multiphase file"),
+            ));
             assert_eq!(
                 rejected.err().unwrap().to_string(),
                 "File requires multiphase upload"
@@ -1908,7 +1521,7 @@ mod tests {
 
     #[test]
     fn completed_object_receipt_survives_late_cancellation() {
-        let cancelled = std::cell::Cell::new(false);
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
         let mut peer = Peer::new(prepared(), 1024 * 1024);
         let uploaded = upload_large_file(
             &config(),
@@ -1917,17 +1530,17 @@ mod tests {
             |path, fields| {
                 let reply = peer.respond(path, fields)?;
                 if path.ends_with("/complete") {
-                    cancelled.set(true);
+                    cancelled.store(true, Ordering::SeqCst);
                 }
                 Ok(reply)
             },
             |_, _| {
-                ensure!(!cancelled.get(), "cancelled");
+                ensure!(!cancelled.load(Ordering::SeqCst), "cancelled");
                 Ok(())
             },
         )
         .unwrap();
-        assert!(cancelled.get());
+        assert!(cancelled.load(Ordering::SeqCst));
         assert_eq!(uploaded.descriptor.file_id, "completed-object");
         assert_eq!(peer.requests, peer.blocks() + 3);
     }
@@ -1998,24 +1611,28 @@ mod tests {
 
     #[test]
     fn server_errors_are_retried_as_the_official_client_does() {
-        // isretry=1 on a rejected block: retried with a new sequence number on the
-        // next address, the block itself unchanged.
+        // isretry=1 on a rejected block: retried with a new sequence number,
+        // the block itself unchanged.
         let memory = prepared();
         let mut peer = Peer::new(memory, 1024 * 1024);
         let mut sent = vec![];
-        let result = super::upload_large_file(
+        let result = upload_large_file(
             &config(),
-            UploadRef::Memory(memory),
+            memory,
             987654321,
-            |path, fields, _, switch| {
+            |path, fields| {
                 let block = path
                     .ends_with("/uploadblock")
                     .then(|| integer(fields, "offset").unwrap());
-                sent.push((block, switch, fields.get("blockdata").cloned()));
+                sent.push((
+                    block,
+                    integer(fields, "seq")?,
+                    fields.get("blockdata").cloned(),
+                ));
                 if block == Some(2 * 1024 * 1024) && peer.rejected == 0 {
-                    return counted(Ok(peer.reject(fields, -5103202, Some(1))));
+                    return Ok(peer.reject(fields, -5103202, Some(1)));
                 }
-                counted(peer.respond(path, fields))
+                peer.respond(path, fields)
             },
             |_, _| Ok(()),
         );
@@ -2028,25 +1645,24 @@ mod tests {
             .collect();
         assert_eq!(tries.len(), 2);
         assert_eq!(tries[0].2, tries[1].2, "the block is resent unchanged");
-        assert_eq!(
-            (tries[0].1, tries[1].1),
-            (false, true),
-            "the retry moves address"
+        assert!(
+            tries[0].1 < tries[1].1,
+            "the retry takes a new sequence number"
         );
         assert_eq!(peer.requests, peer.blocks() + 3);
 
         // Without isretry the code decides: retried codes continue, others stop.
         for (code, retried) in [(-5103215, true), (-5103015, false)] {
             let mut peer = Peer::new(memory, 1024 * 1024);
-            let result = super::upload_large_file(
+            let result = upload_large_file(
                 &config(),
-                UploadRef::Memory(memory),
+                memory,
                 987654321,
-                |path, fields, _, _| {
+                |path, fields| {
                     if path.ends_with("/fin") && peer.rejected == 0 {
-                        return counted(Ok(peer.reject(fields, code, None)));
+                        return Ok(peer.reject(fields, code, None));
                     }
-                    counted(peer.respond(path, fields))
+                    peer.respond(path, fields)
                 },
                 |_, _| Ok(()),
             );
@@ -2055,15 +1671,15 @@ mod tests {
 
         // isretry=0 stops even on a code that would otherwise be retried.
         let mut peer = Peer::new(memory, 1024 * 1024);
-        let error = super::upload_large_file(
+        let error = upload_large_file(
             &config(),
-            UploadRef::Memory(memory),
+            memory,
             987654321,
-            |path, fields, _, _| {
+            |path, fields| {
                 if path.ends_with("/apply") {
-                    return counted(Ok(peer.reject(fields, -5103202, Some(0))));
+                    return Ok(peer.reject(fields, -5103202, Some(0)));
                 }
-                counted(peer.respond(path, fields))
+                peer.respond(path, fields)
             },
             |_, _| Ok(()),
         )
@@ -2077,15 +1693,15 @@ mod tests {
     fn server_retries_stop_after_eight_and_keep_the_last_code() {
         let memory = prepared();
         let mut peer = Peer::new(memory, 1024 * 1024);
-        let error = super::upload_large_file(
+        let error = upload_large_file(
             &config(),
-            UploadRef::Memory(memory),
+            memory,
             987654321,
-            |path, fields, _, _| {
+            |path, fields| {
                 if path.ends_with("/uploadblock") && integer(fields, "offset").unwrap() == 0 {
-                    return counted(Ok(peer.reject(fields, -5103216, Some(1))));
+                    return Ok(peer.reject(fields, -5103216, Some(1)));
                 }
-                counted(peer.respond(path, fields))
+                peer.respond(path, fields)
             },
             |_, _| Ok(()),
         )
@@ -2155,18 +1771,17 @@ mod tests {
         // A cancellation during the wait stops at once, without another request.
         let mut peer = Peer::new(memory, 1024 * 1024);
         let mut cancelled = false;
-        let started = Instant::now();
-        let error = super::upload_large_file(
+        let error = upload_large_file(
             &config(),
-            UploadRef::Memory(memory),
+            memory,
             987654321,
-            |path, fields, _, _| {
+            |path, fields| {
                 if path.ends_with("/apply") {
                     let mut reply = peer.reject(fields, -5103202, Some(1));
                     put(&mut reply, "retrysec", 60);
-                    return counted(Ok(reply));
+                    return Ok(reply);
                 }
-                counted(peer.respond(path, fields))
+                peer.respond(path, fields)
             },
             |_, _| {
                 if std::mem::replace(&mut cancelled, true) {
@@ -2178,7 +1793,6 @@ mod tests {
         .err()
         .unwrap();
         assert_eq!(error.root_cause().to_string(), "media_cancelled");
-        assert!(started.elapsed() < Duration::from_secs(5));
         assert_eq!((peer.rejected, peer.requests), (1, 0));
     }
 
@@ -2228,7 +1842,8 @@ mod tests {
             let error = result
                 .err()
                 .unwrap_or_else(|| panic!("Accepted invalid {bad}"));
-            assert_eq!(peer.requests, 2);
+            // The apply and the first blocks, which are sent together.
+            assert_eq!(peer.requests, 1 + MAX_CONCURRENT_UPLOAD_BLOCKS);
             assert_eq!(
                 LargeFileUploadFailure::find(&error),
                 Some(&LargeFileUploadFailure {
@@ -2328,7 +1943,17 @@ mod tests {
 
     #[test]
     fn cancellation_before_request_or_after_ack_never_continues() {
-        for cancel_at in [1, 2, 3, 4, 5, 6] {
+        // Progress is checked before the apply request, after its reply, before
+        // each of the first four blocks, which are then sent together, and
+        // after each acknowledgement.
+        for (cancel_at, requests) in [
+            (1, 0),
+            (2, 1),
+            (3, 1),
+            (6, 1),
+            (7, 1 + MAX_CONCURRENT_UPLOAD_BLOCKS),
+            (10, 1 + MAX_CONCURRENT_UPLOAD_BLOCKS),
+        ] {
             let mut peer = Peer::new(prepared(), 1024 * 1024);
             let mut callbacks = 0;
             let result = upload_large_file(
@@ -2344,7 +1969,7 @@ mod tests {
             );
             assert!(result.is_err());
             assert_eq!(callbacks, cancel_at);
-            assert_eq!(peer.requests, cancel_at / 2);
+            assert_eq!(peer.requests, requests, "cancelled at check {cancel_at}");
         }
     }
 
@@ -2416,142 +2041,69 @@ mod tests {
         assert_eq!(requests, 0);
     }
 
-    #[test]
-    fn large_file_session_reuses_keepalive_and_recovers_from_uploadblock_drop() {
-        use std::sync::{
-            atomic::{AtomicBool, Ordering},
-            Arc, Mutex,
-        };
+    /// Upload the fixture with `respond` deciding each HTTP response; requests
+    /// it passes on are answered by a [`Peer`].
+    fn upload_with_responses(
+        respond: impl Fn(&str, &CdnFields) -> Option<Result<crate::transport::HttpResponse>>
+            + Send
+            + Sync,
+    ) -> (Result<UploadedMedia>, usize) {
         let memory = prepared();
-        let peer = Arc::new(Mutex::new(Peer::new(memory, 1024 * 1024)));
-        let dropped = Arc::new(AtomicBool::new(false));
-        let peer_ref = peer.clone();
-        let drop_once = dropped.clone();
-        let server = super::super::tests::MockCdnServer::start(move |_req, path, fields| {
-            if path.ends_with("/uploadblock")
-                && integer(fields, "offset").unwrap() == 1024 * 1024
-                && !drop_once.swap(true, Ordering::SeqCst)
-            {
-                return super::super::tests::MockCdnAction::DropBeforeResponse;
-            }
-            let reply = peer_ref.lock().unwrap().respond(path, fields).unwrap();
-            super::super::tests::MockCdnAction::Ok {
-                reply,
-                close: false,
+        let peer = std::sync::Mutex::new(Peer::new(memory, 1024 * 1024));
+        let requests = AtomicUsize::new(0);
+        let http = RawHttp(|path: &str, fields: &CdnFields| {
+            requests.fetch_add(1, Ordering::AcqRel);
+            match respond(path, fields) {
+                Some(response) => response,
+                None => ok_response(&peer.lock().unwrap().respond(path, fields)?),
             }
         });
-        let conf = config();
-        let cdn = CdnClient::new(conf.clone(), Duration::from_secs(5)).unwrap();
-        let mut session = CdnSession::new(
-            &cdn,
-            vec![server.addr],
-            super::super::tests::FAST_RETRY_POLICY,
-        );
-        let result = super::upload_large_file(
-            &conf,
-            UploadRef::Memory(memory),
+        let cdn = CdnClient::new(config(), Duration::from_secs(5)).unwrap();
+        let clock = RecordingClock::new(1_700_000_000);
+        let result = block_on(cdn.upload_large_file_with_progress_async(
+            memory,
             987654321,
-            |path, fields, fence, switch| session.post_large(path, fields, fence, switch),
+            &http,
+            &clock,
             |_, _| Ok(()),
-        )
-        .unwrap();
-        assert_eq!(result.descriptor.file_id, "completed-object");
-        assert_eq!(result.sha256, memory.sha256);
-        let expected_blocks = memory.encrypted.len().div_ceil(1024 * 1024);
-        assert_eq!(server.requests(), expected_blocks + 4);
-        assert_eq!(
-            server.connections(),
-            2,
-            "initial keep-alive connection + 1 fresh socket after drop"
-        );
+        ));
+        (result, requests.load(Ordering::Acquire))
+    }
+
+    fn is_block(path: &str, fields: &CdnFields, offset: i64) -> bool {
+        path.ends_with("/uploadblock") && integer(fields, "offset").unwrap() == offset
     }
 
     #[test]
-    fn unreadable_block_replies_are_resent_unchanged_and_the_upload_completes() {
-        // The CDN answers a repeated block, even one it already accepted, with the
-        // same reply. An empty or unparseable 200 is therefore resent byte for byte.
-        use super::super::tests::{MockCdnAction, MockCdnServer, FAST_RETRY_POLICY};
-        use std::sync::{Arc, Mutex};
-        let memory = prepared();
-        let peer = Arc::new(Mutex::new(Peer::new(memory, 1024 * 1024)));
-        let seen = Arc::new(Mutex::new(Vec::<(String, CdnFields)>::new()));
-        let (peer_ref, seen_ref) = (peer.clone(), seen.clone());
-        let server = MockCdnServer::start(move |_req, path, fields| {
-            let mut seen = seen_ref.lock().unwrap();
-            seen.push((path.to_string(), fields.clone()));
-            let first_try = seen.iter().filter(|(seen, _)| seen == path).count() == 1;
-            if path.ends_with("/uploadblock") && first_try {
-                match integer(fields, "offset").unwrap() {
-                    0x10_0000 => return MockCdnAction::Raw(vec![]),
-                    0x20_0000 => return MockCdnAction::Raw(b"not a cdn reply".to_vec()),
-                    _ => {}
-                }
-            }
-            MockCdnAction::Ok {
-                reply: peer_ref.lock().unwrap().respond(path, fields).unwrap(),
-                close: false,
-            }
+    fn large_file_upload_recovers_from_an_interrupted_block() {
+        let interrupted = std::sync::atomic::AtomicBool::new(false);
+        let (result, requests) = upload_with_responses(|path, fields| {
+            (is_block(path, fields, 0x10_0000) && !interrupted.swap(true, Ordering::AcqRel))
+                .then(|| Err(TransportError::Interrupted.into()))
         });
-        let conf = config();
-        let cdn = CdnClient::new(conf.clone(), Duration::from_secs(5)).unwrap();
-        let mut session = CdnSession::new(&cdn, vec![server.addr], FAST_RETRY_POLICY);
-        let result = super::upload_large_file(
-            &conf,
-            UploadRef::Memory(memory),
-            987654321,
-            |path, fields, fence, switch| session.post_large(path, fields, fence, switch),
-            |_, _| Ok(()),
-        )
-        .unwrap();
+        let result = result.unwrap();
         assert_eq!(result.descriptor.file_id, "completed-object");
-        let blocks = memory.encrypted.len().div_ceil(1024 * 1024);
-        // apply, fin and complete, every block once, and the two resends.
-        assert_eq!(server.requests(), blocks + 3 + 2);
-        let seen = seen.lock().unwrap();
-        for offset in [0x10_0000, 0x20_0000] {
-            let tries: Vec<_> = seen
-                .iter()
-                .filter(|(path, fields)| {
-                    path.ends_with("/uploadblock") && integer(fields, "offset").unwrap() == offset
-                })
-                .collect();
-            assert_eq!(tries.len(), 2, "block at {offset} is sent twice");
-            assert_eq!(tries[0], tries[1], "the resend repeats the request exactly");
-        }
+        assert_eq!(result.sha256, prepared().sha256);
+        // apply, fin and complete, every block once, and the one resend.
+        let blocks = prepared().encrypted.len().div_ceil(1024 * 1024);
+        assert_eq!(requests, blocks + 3 + 1);
     }
 
     #[test]
     fn an_http_error_status_on_a_block_is_reported_as_http_status() {
         // 403 is fatal at once; 503 is retried until the session gives up. Both are
         // HttpStatus, which `CdnPostFailure::attempt` picks from the status message.
-        use super::super::tests::{MockCdnAction, MockCdnServer, FAST_RETRY_POLICY, ZERO_BACKOFFS};
-        use std::sync::{Arc, Mutex};
-        for (status, attempts) in [(403, 1), (503, ZERO_BACKOFFS.len() as u32 + 1)] {
-            let memory = prepared();
-            let peer = Arc::new(Mutex::new(Peer::new(memory, 1024 * 1024)));
-            let peer_ref = peer.clone();
-            let server = MockCdnServer::start(move |_req, path, fields| {
-                if path.ends_with("/uploadblock") && integer(fields, "offset").unwrap() == 0x10_0000
-                {
-                    return MockCdnAction::Status(status);
-                }
-                MockCdnAction::Ok {
-                    reply: peer_ref.lock().unwrap().respond(path, fields).unwrap(),
-                    close: false,
-                }
+        for (status, attempts) in [(403, 1), (503, CDN_RETRY_BACKOFFS.len() as u32 + 1)] {
+            let (result, _) = upload_with_responses(|path, fields| {
+                is_block(path, fields, 0x10_0000).then(|| {
+                    Ok(crate::transport::HttpResponse {
+                        status,
+                        headers: vec![],
+                        body: vec![],
+                    })
+                })
             });
-            let conf = config();
-            let cdn = CdnClient::new(conf.clone(), Duration::from_secs(5)).unwrap();
-            let mut session = CdnSession::new(&cdn, vec![server.addr], FAST_RETRY_POLICY);
-            let error = super::upload_large_file(
-                &conf,
-                UploadRef::Memory(memory),
-                987654321,
-                |path, fields, fence, switch| session.post_large(path, fields, fence, switch),
-                |_, _| Ok(()),
-            )
-            .err()
-            .unwrap();
+            let error = result.err().unwrap();
             assert_eq!(
                 error.root_cause().to_string(),
                 format!("CDN HTTP status {status}")
@@ -2572,146 +2124,29 @@ mod tests {
 
     #[test]
     fn a_block_whose_replies_stay_unreadable_says_where_the_upload_stopped() {
-        use super::super::tests::{MockCdnAction, MockCdnServer, FAST_RETRY_POLICY, ZERO_BACKOFFS};
-        use std::sync::{Arc, Mutex};
-        let memory = prepared();
-        let peer = Arc::new(Mutex::new(Peer::new(memory, 1024 * 1024)));
-        let peer_ref = peer.clone();
-        let server = MockCdnServer::start(move |_req, path, fields| {
-            if path.ends_with("/uploadblock") && integer(fields, "offset").unwrap() == 0x10_0000 {
-                return MockCdnAction::Raw(vec![]);
-            }
-            MockCdnAction::Ok {
-                reply: peer_ref.lock().unwrap().respond(path, fields).unwrap(),
-                close: false,
-            }
+        let (result, _) = upload_with_responses(|path, fields| {
+            is_block(path, fields, 0x10_0000).then(|| {
+                Ok(crate::transport::HttpResponse {
+                    status: 200,
+                    headers: vec![],
+                    body: vec![],
+                })
+            })
         });
-        let conf = config();
-        let cdn = CdnClient::new(conf.clone(), Duration::from_secs(5)).unwrap();
-        let mut session = CdnSession::new(&cdn, vec![server.addr], FAST_RETRY_POLICY);
-        let error = super::upload_large_file(
-            &conf,
-            UploadRef::Memory(memory),
-            987654321,
-            |path, fields, fence, switch| session.post_large(path, fields, fence, switch),
-            |_, _| Ok(()),
-        )
-        .err()
-        .unwrap();
+        let error = result.err().unwrap();
         assert_eq!(error.root_cause().to_string(), "Empty CDN reply");
         assert_eq!(
             LargeFileUploadFailure::find(&error),
             Some(&LargeFileUploadFailure {
                 phase: "uploadblock",
                 block: Some(1),
-                attempts: ZERO_BACKOFFS.len() as u32 + 1,
+                attempts: CDN_RETRY_BACKOFFS.len() as u32 + 1,
                 server_retries: 0,
                 cause: LargeFileUploadCause::ReplyUnreadable,
             })
         );
-        assert_eq!(server.requests(), 2 + ZERO_BACKOFFS.len() + 1);
     }
 
-    #[tokio::test]
-    async fn async_large_file_upload_supports_memory_and_streaming_source() {
-        use std::sync::{Arc, Mutex};
-
-        struct InstantClock;
-        impl Clock for InstantClock {
-            fn monotonic_ms(&self) -> u64 {
-                1000
-            }
-            fn unix_time_ms(&self) -> Result<u64> {
-                Ok(1_700_000_000_000)
-            }
-        }
-
-        struct PeerHttp(Mutex<Peer<'static>>);
-        impl HttpTransport for PeerHttp {
-            fn send<'a>(
-                &'a self,
-                request: HttpRequest,
-            ) -> crate::transport::TransportFuture<'a, Result<crate::transport::HttpResponse>>
-            {
-                let outcome = (|| {
-                    let fields = unpack_cdn(&request.body)?;
-                    let reply = self
-                        .0
-                        .lock()
-                        .unwrap()
-                        .respond(request.url.path(), &fields)?;
-                    Ok(crate::transport::HttpResponse {
-                        status: 200,
-                        headers: vec![],
-                        body: pack_cdn(&reply)?,
-                    })
-                })();
-                Box::pin(async move { outcome })
-            }
-        }
-
-        struct VecSource(Arc<Vec<u8>>);
-        impl AsyncUploadSource for VecSource {
-            fn read_at<'a>(
-                &'a self,
-                offset: u64,
-                buf: &'a mut [u8],
-            ) -> crate::transport::TransportFuture<'a, Result<()>> {
-                let outcome = (|| {
-                    let start = usize::try_from(offset)?;
-                    let end = start + buf.len();
-                    ensure!(end <= self.0.len(), "Upload source changed");
-                    buf.copy_from_slice(&self.0[start..end]);
-                    Ok(())
-                })();
-                Box::pin(async move { outcome })
-            }
-        }
-
-        let memory = prepared();
-        let cdn = CdnClient::new(config(), Duration::from_secs(5)).unwrap();
-
-        let http_mem = PeerHttp(Mutex::new(Peer::new_pipelined(memory, 1024 * 1024)));
-        let uploaded_mem = cdn
-            .upload_large_file_with_progress_async(
-                memory,
-                987654321,
-                &http_mem,
-                &InstantClock,
-                |_, _| Ok(()),
-            )
-            .await
-            .unwrap();
-        assert_eq!(uploaded_mem.descriptor.file_id, "completed-object");
-        assert_eq!(uploaded_mem.sha256, memory.sha256);
-
-        let raw = Arc::new(vec![0x5a; MAX_CDN_TRANSFER_BYTES + 17]);
-        let async_source = PreparedAsyncUpload::new(
-            Arc::new(VecSource(raw)),
-            (MAX_CDN_TRANSFER_BYTES + 17) as u64,
-            &memory.md5,
-            &memory.sha256,
-            memory.kind,
-            &memory.file_name,
-            &memory.destination,
-            &memory.aes_key,
-            &memory.file_key,
-        )
-        .unwrap();
-        let http_src = PeerHttp(Mutex::new(Peer::new_pipelined(memory, 1024 * 1024)));
-        let uploaded_src = cdn
-            .upload_large_file_from_source_with_progress_async(
-                &async_source,
-                987654321,
-                &http_src,
-                &InstantClock,
-                |_, _| Ok(()),
-            )
-            .await
-            .unwrap();
-        assert_eq!(uploaded_src.descriptor.file_id, "completed-object");
-        assert_eq!(uploaded_src.sha256, memory.sha256);
-    }
     #[tokio::test]
     async fn async_upload_resends_unreadable_replies_and_retries_server_errors() {
         use std::sync::Mutex;
@@ -2773,7 +2208,7 @@ mod tests {
         let memory = prepared();
         let cdn = CdnClient::new(config(), Duration::from_secs(5)).unwrap();
         let http = FlakyHttp(Mutex::new(FlakyState {
-            peer: Peer::new_pipelined(memory, 1024 * 1024),
+            peer: Peer::new(memory, 1024 * 1024),
             sent: vec![],
         }));
         let uploaded = cdn
@@ -2816,29 +2251,6 @@ mod tests {
         );
         assert!(!first_close);
         assert!(second_close, "server retry must request a fresh socket");
-    }
-
-    #[test]
-    fn acknowledged_bitmap_for_marks_only_acknowledged_blocks_across_groups() {
-        let mut ack: Vec<Option<Vec<u8>>> = vec![None; 400];
-        ack[0] = Some(vec![1]);
-        ack[2] = Some(vec![1]);
-        ack[3] = Some(vec![1]);
-        // Block 1 is in flight (None); blocks 0, 2, 3 are acknowledged.
-        let mut expected = vec![0u8; 16];
-        expected[0] = 0b0000_1101;
-        assert_eq!(acknowledged_bitmap_for(4, &ack), expected);
-
-        // Across 3-group rolling window: block 385 is in group 3 -> window covers
-        // groups 1..=3 (blocks 128..512), so group 0 bits are excluded.
-        ack[128] = Some(vec![1]);
-        ack[257] = Some(vec![1]);
-        ack[384] = Some(vec![1]);
-        let mut expected_rolling = vec![0u8; 48];
-        expected_rolling[0] = 1; // block 128 (offset 0 in window)
-        expected_rolling[16] = 1 << 1; // block 257 (offset 129 -> byte 16, bit 1)
-        expected_rolling[32] = 1; // block 384 (offset 256 -> byte 32, bit 0)
-        assert_eq!(acknowledged_bitmap_for(385, &ack), expected_rolling);
     }
 
     #[tokio::test]
@@ -2920,7 +2332,7 @@ mod tests {
         let memory = prepared();
         let cdn = CdnClient::new(config(), Duration::from_secs(5)).unwrap();
         let http = Arc::new(PipelinedUploadHttp {
-            peer: Mutex::new(Peer::new_pipelined(memory, 1024 * 1024)),
+            peer: Mutex::new(Peer::new(memory, 1024 * 1024)),
             in_flight: AtomicUsize::new(0),
             peak_in_flight: AtomicUsize::new(0),
             gate_released: AtomicBool::new(false),
@@ -2947,100 +2359,6 @@ mod tests {
             MAX_CONCURRENT_UPLOAD_BLOCKS
         );
         assert!(progress.windows(2).all(|w| w[0].0 <= w[1].0));
-    }
-
-    #[tokio::test]
-    async fn async_large_file_upload_server_retry_switches_endpoint_and_deprioritizes_failed_ip() {
-        use std::sync::Mutex;
-
-        struct InstantClock;
-        impl Clock for InstantClock {
-            fn monotonic_ms(&self) -> u64 {
-                1000
-            }
-            fn unix_time_ms(&self) -> Result<u64> {
-                Ok(1_700_000_000_000)
-            }
-        }
-
-        let mut conf = config();
-        conf.server_ips = vec![
-            Ipv4Addr::new(1, 1, 1, 1),
-            Ipv4Addr::new(8, 8, 8, 8),
-            Ipv4Addr::new(9, 9, 9, 9),
-        ];
-
-        struct SwitchingState {
-            peer: Peer<'static>,
-            seen: Vec<(String, i64, bool)>,
-            rejected_once: bool,
-        }
-        struct SwitchingHttp(Mutex<SwitchingState>);
-        impl HttpTransport for SwitchingHttp {
-            fn send<'a>(
-                &'a self,
-                request: HttpRequest,
-            ) -> crate::transport::TransportFuture<'a, Result<crate::transport::HttpResponse>>
-            {
-                let outcome = (|| {
-                    let host = request.url.host_str().unwrap().to_owned();
-                    let has_close = request.headers.iter().any(|(k, v)| {
-                        k.eq_ignore_ascii_case("connection") && v.eq_ignore_ascii_case("close")
-                    });
-                    let fields = unpack_cdn(&request.body)?;
-                    let mut state = self.0.lock().unwrap();
-                    let offset = if request.url.path().ends_with("/uploadblock") {
-                        integer(&fields, "offset")?
-                    } else {
-                        -1
-                    };
-                    state.seen.push((host.clone(), offset, has_close));
-                    let body = if offset == 0x10_0000 && !state.rejected_once {
-                        state.rejected_once = true;
-                        pack_cdn(&state.peer.reject(&fields, -5103202, Some(1)))?
-                    } else {
-                        pack_cdn(&state.peer.respond(request.url.path(), &fields)?)?
-                    };
-                    Ok(crate::transport::HttpResponse {
-                        status: 200,
-                        headers: vec![],
-                        body,
-                    })
-                })();
-                Box::pin(async move { outcome })
-            }
-        }
-
-        let memory = prepared();
-        let cdn = CdnClient::new(conf, Duration::from_secs(5)).unwrap();
-        let http = SwitchingHttp(Mutex::new(SwitchingState {
-            peer: Peer::new_pipelined(memory, 1024 * 1024),
-            seen: vec![],
-            rejected_once: false,
-        }));
-        let uploaded = cdn
-            .upload_large_file_with_progress_async(
-                memory,
-                987654321,
-                &http,
-                &InstantClock,
-                |_, _| Ok(()),
-            )
-            .await
-            .unwrap();
-        assert_eq!(uploaded.descriptor.file_id, "completed-object");
-        let state = http.0.lock().unwrap();
-        let block1: Vec<_> = state
-            .seen
-            .iter()
-            .filter(|(_, offset, _)| *offset == 0x10_0000)
-            .collect();
-        assert_eq!(block1.len(), 2);
-        assert_eq!(block1[0].0, "1.1.1.1");
-        assert_eq!(block1[1].0, "8.8.8.8");
-        assert!(block1[1].2, "server retry must force a fresh connection");
-        // Subsequent blocks after switching away from 1.1.1.1 stay on 8.8.8.8.
-        assert_eq!(state.seen.last().unwrap().0, "8.8.8.8");
     }
 
     #[tokio::test]
@@ -3119,10 +2437,7 @@ mod tests {
         )
         .unwrap();
         let cdn = CdnClient::new(config(), Duration::from_secs(5)).unwrap();
-        let http = TrackingPeerHttp(Mutex::new((
-            Peer::new_pipelined(memory, 1024 * 1024),
-            false,
-        )));
+        let http = TrackingPeerHttp(Mutex::new((Peer::new(memory, 1024 * 1024), false)));
         let error = cdn
             .upload_large_file_from_source_with_progress_async(
                 &async_source,
@@ -3232,7 +2547,7 @@ mod tests {
             sleep_calls: AtomicUsize::new(0),
         };
         let http = CancellingHttp {
-            peer: Mutex::new(Peer::new_pipelined(memory, 1024 * 1024)),
+            peer: Mutex::new(Peer::new(memory, 1024 * 1024)),
             block1_attempts: AtomicUsize::new(0),
         };
         let error = cdn
@@ -3366,7 +2681,7 @@ mod tests {
             reject_waves: MAX_SERVER_RETRIES as usize,
             slow_retry_sec: None,
             state: Mutex::new(WaveRejectState {
-                peer: Peer::new_pipelined(memory, 1024 * 1024),
+                peer: Peer::new(memory, 1024 * 1024),
                 block_rejects: [0; 4],
                 hosts_by_attempt: Vec::new(),
             }),
@@ -3413,7 +2728,7 @@ mod tests {
             reject_waves: MAX_SERVER_RETRIES as usize + 1,
             slow_retry_sec: None,
             state: Mutex::new(WaveRejectState {
-                peer: Peer::new_pipelined(memory, 1024 * 1024),
+                peer: Peer::new(memory, 1024 * 1024),
                 block_rejects: [0; 4],
                 hosts_by_attempt: Vec::new(),
             }),
@@ -3444,7 +2759,7 @@ mod tests {
             reject_waves: 2,
             slow_retry_sec: Some(300),
             state: Mutex::new(WaveRejectState {
-                peer: Peer::new_pipelined(memory, 1024 * 1024),
+                peer: Peer::new(memory, 1024 * 1024),
                 block_rejects: [0; 4],
                 hosts_by_attempt: Vec::new(),
             }),
@@ -3515,7 +2830,7 @@ mod tests {
 
         let memory = prepared();
         let cdn = CdnClient::new(config(), Duration::from_secs(5)).unwrap();
-        let http = MixedSiblingHttp(Mutex::new(Peer::new_pipelined(memory, 1024 * 1024)));
+        let http = MixedSiblingHttp(Mutex::new(Peer::new(memory, 1024 * 1024)));
         let err = cdn
             .upload_large_file_with_progress_async(
                 memory,

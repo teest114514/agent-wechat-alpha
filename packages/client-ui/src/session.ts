@@ -1,6 +1,7 @@
 import {
   NativeApiError,
-  NativeWeChatClient,
+  type NativeWeChatClient,
+  isEventKind,
   isNativeTombstone,
   type NativeContact,
   type NativeGroup,
@@ -33,10 +34,7 @@ export type Account = {
   authenticated?: boolean;
   connection?: string;
 };
-export function accountDisplayName(
-  account: Account | undefined,
-  fallback = "",
-): string {
+export function accountDisplayName(account: Account | undefined, fallback = ""): string {
   if (!account) return fallback;
   const nickname = account.ownNickname?.trim();
   if (nickname) return nickname;
@@ -92,14 +90,17 @@ const initial = (): SessionState => ({
   error: null,
   capabilities: {},
 });
+/**
+ * A `contact.updated` that changes chat-list details rather than a contact card a
+ * person edited: a contact record from a sync with WeChat (a contact sync sends
+ * many) or a mute set on a contact's chat.
+ */
+export function isContactListChange(event: NativeEvent): boolean {
+  return isEventKind(event, "contact.updated") && (event.data.source === "remote_sync" || event.data.origin === "native_mutation");
+}
 function isSignOut(event: NativeEvent): boolean {
   return (
-    [
-      "account.updated",
-      "account.connection",
-      "auth.updated",
-      "account.push",
-    ].includes(event.kind) &&
+    ["account.updated", "account.connection", "account.push"].includes(event.kind) &&
     (event.data.authentication === "logged_out" ||
       event.data.authenticated === false ||
       event.data.state === "auth_required" ||
@@ -160,8 +161,7 @@ export function readableError(error: unknown): string {
           invalid_group_text: t("session.useNameMost512Utf"),
           pagination_cursor_expired: t("session.historyViewExpiredReopenConversation"),
         } as Record<string, string>
-      )[error.code] ??
-      t("session.agentWechatHubRequestFailed", { code: error.code })
+      )[error.code] ?? t("session.agentWechatHubRequestFailed", { code: error.code })
     );
   return t("session.couldnTReachAgentWechat");
 }
@@ -169,51 +169,24 @@ function isClientApiError(error: unknown): error is NativeApiError {
   return error instanceof NativeApiError && error.status >= 400 && error.status < 500;
 }
 function timestamp(value: string | null): number {
-  return value && /^\d+$/.test(value)
-    ? Number(value)
-    : Date.parse(value ?? "") || 0;
+  return value && /^\d+$/.test(value) ? Number(value) : Date.parse(value ?? "") || 0;
 }
 const compareMessages = (a: NativeMessage, b: NativeMessage): number =>
-  timestamp(a.createdAt) - timestamp(b.createdAt) ||
-  a.id.localeCompare(b.id, undefined, { numeric: true });
-export function mergeMessage(
-  messages: NativeMessage[],
-  message: NativeMessage,
-): NativeMessage[] {
+  timestamp(a.createdAt) - timestamp(b.createdAt) || a.id.localeCompare(b.id, undefined, { numeric: true });
+export function mergeMessage(messages: NativeMessage[], message: NativeMessage): NativeMessage[] {
   const recalled = new Set(
     messages
-      .filter(
-        (item) =>
-          item.recall &&
-          item.accountId === message.accountId &&
-          item.threadId === message.threadId,
-      )
+      .filter((item) => item.recall && item.accountId === message.accountId && item.threadId === message.threadId)
       .map((item) => item.serverId)
       .filter(Boolean),
   );
-  if (message.recall)
-    recalled.add(
-      message.serverId ??
-        messages.find((item) => item.id === message.id)?.serverId ??
-        null,
-    );
+  if (message.recall) recalled.add(message.serverId ?? messages.find((item) => item.id === message.id)?.serverId ?? null);
   return [
-    ...messages.filter(
-      (item) =>
-        item.id !== message.id &&
-        !(
-          message.serverId &&
-          item.threadId === message.threadId &&
-          item.serverId === message.serverId
-        ),
-    ),
+    ...messages.filter((item) => item.id !== message.id && !(message.serverId && item.threadId === message.threadId && item.serverId === message.serverId)),
     message,
   ]
     .map((item) =>
-      item.accountId === message.accountId &&
-      item.threadId === message.threadId &&
-      item.quote &&
-      recalled.has(item.quote.serverId)
+      item.accountId === message.accountId && item.threadId === message.threadId && item.quote && recalled.has(item.quote.serverId)
         ? {
             ...item,
             quote: {
@@ -226,10 +199,7 @@ export function mergeMessage(
     )
     .sort(compareMessages);
 }
-export function pause(
-  milliseconds: number,
-  signal: AbortSignal,
-): Promise<void> {
+export function pause(milliseconds: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
     if (signal.aborted) {
       resolve();
@@ -244,9 +214,7 @@ export function pause(
     signal.addEventListener("abort", done, { once: true });
   });
 }
-export async function inventory<T>(
-  read: (cursor?: string) => Promise<NativePage<T>>,
-): Promise<{ items: T[]; cursor: string }> {
+export async function inventory<T>(read: (cursor?: string) => Promise<NativePage<T>>): Promise<{ items: T[]; cursor: string }> {
   const items = new Map<string, T>();
   let next: string | undefined,
     boundary = "0";
@@ -258,8 +226,7 @@ export async function inventory<T>(
       if (isNativeTombstone(item)) items.delete(item.id);
       else items.set((item as { id: string }).id, item);
     }
-    if (!page.nextCursor)
-      return { items: [...items.values()], cursor: boundary };
+    if (!page.nextCursor) return { items: [...items.values()], cursor: boundary };
     if (seen.has(page.nextCursor)) throw new Error("Repeated inventory cursor");
     seen.add(page.nextCursor);
     next = page.nextCursor;
@@ -276,13 +243,17 @@ export class HubSession {
   /** Observe committed account events without starting a second event stream. */
   onEvent = (listener: (event: NativeEvent, account: string) => void): (() => void) => {
     this.eventListeners.add(listener);
-    return () => { this.eventListeners.delete(listener); };
+    return () => {
+      this.eventListeners.delete(listener);
+    };
   };
   private eventGapListeners = new Set<(account: string) => void>();
   /** Refresh dependent views after rebuilding an expired event stream. */
   onEventGap = (listener: (account: string) => void): (() => void) => {
     this.eventGapListeners.add(listener);
-    return () => { this.eventGapListeners.delete(listener); };
+    return () => {
+      this.eventGapListeners.delete(listener);
+    };
   };
   private signOutListeners = new Set<(account: string) => void>();
   onSignedOut = (listener: (account: string) => void): (() => void) => {
@@ -291,20 +262,15 @@ export class HubSession {
       this.signOutListeners.delete(listener);
     };
   };
-  private mediaInvalidationListeners = new Set<
-    (account: string, messageId: string) => void
-  >();
-  onMediaInvalidated = (
-    listener: (account: string, messageId: string) => void,
-  ): (() => void) => {
+  private mediaInvalidationListeners = new Set<(account: string, messageId: string) => void>();
+  onMediaInvalidated = (listener: (account: string, messageId: string) => void): (() => void) => {
     this.mediaInvalidationListeners.add(listener);
     return () => {
       this.mediaInvalidationListeners.delete(listener);
     };
   };
   private invalidateMedia(account: string, messageId: string): void {
-    for (const listener of this.mediaInvalidationListeners)
-      listener(account, messageId);
+    for (const listener of this.mediaInvalidationListeners) listener(account, messageId);
   }
   private settingsListeners = new Set<(account: string) => void>();
   onAccountSettings = (listener: (account: string) => void): (() => void) => {
@@ -393,11 +359,7 @@ export class HubSession {
     };
   };
   private current(account: string, generation: number): boolean {
-    return (
-      !this.stopped &&
-      generation === this.generation &&
-      account === this.value.account
-    );
+    return !this.stopped && generation === this.generation && account === this.value.account;
   }
   private publish(patch: Partial<SessionState>): void {
     if (this.stopped) return;
@@ -419,9 +381,7 @@ export class HubSession {
       contacts: this.value.contacts,
       histories: this.histories.export(account),
       cursor: this.cursor,
-      ownUsername:
-        this.value.accounts.find((item) => item.id === account)?.ownUsername ??
-        undefined,
+      ownUsername: this.value.accounts.find((item) => item.id === account)?.ownUsername ?? undefined,
     });
   }
   async clearLocalCache(account = this.value.account): Promise<void> {
@@ -441,8 +401,7 @@ export class HubSession {
     }
   }
   private remember(): void {
-    const { account, selected, messages, nextMessages, selectedGroup } =
-      this.value;
+    const { account, selected, messages, nextMessages, selectedGroup } = this.value;
     if (this.historyLoaded && account && selected)
       this.histories.set(account, selected, {
         messages,
@@ -457,14 +416,8 @@ export class HubSession {
     const request = ++this.accountRequest,
       generation = this.generation;
     const result = await this.client.accounts();
-    const accounts = result.items.filter(
-      (item) => typeof item.id === "string",
-    ) as Account[];
-    if (
-      !this.stopped &&
-      request === this.accountRequest &&
-      generation === this.generation
-    ) {
+    const accounts = result.items.filter((item) => typeof item.id === "string") as Account[];
+    if (!this.stopped && request === this.accountRequest && generation === this.generation) {
       this.accountsCheckedAt = this.now();
       this.acceptAccounts(accounts);
     }
@@ -472,12 +425,7 @@ export class HubSession {
   }
   private acceptAccounts(accounts: Account[]): void {
     const account = this.value.account;
-    if (
-      account &&
-      accounts.some(
-        (item) => item.id === account && item.authenticated === false,
-      )
-    ) {
+    if (account && accounts.some((item) => item.id === account && item.authenticated === false)) {
       this.value = { ...this.value, accounts };
       this.signedOut(account);
     } else this.publish({ accounts });
@@ -507,17 +455,12 @@ export class HubSession {
   deactivate(account = this.value.account): void {
     this.resetAccount(account, false);
   }
-  private resetAccount(
-    account: string | null,
-    signedOut: boolean,
-    cursor?: string,
-  ): void {
+  private resetAccount(account: string | null, signedOut: boolean, cursor?: string): void {
     this.activationRequest++;
     if (account) {
       if (this.value.account === account) this.remember();
       this.histories.clear(account);
-      if (this.cache?.lastAccount() === account)
-        this.cache.rememberAccount(null);
+      if (this.cache?.lastAccount() === account) this.cache.rememberAccount(null);
       void this.cache?.signedOut(account, cursor);
     }
     if (this.value.account !== account) return;
@@ -536,11 +479,7 @@ export class HubSession {
     this.contactQueries.reset(null);
     this.publish({
       ...initial(),
-      accounts: this.value.accounts.map((item) =>
-        signedOut && item.id === account
-          ? { ...item, authenticated: false, connection: "disconnected" }
-          : item,
-      ),
+      accounts: this.value.accounts.map((item) => (signedOut && item.id === account ? { ...item, authenticated: false, connection: "disconnected" } : item)),
       signInRequired: signedOut ? account : null,
     });
   }
@@ -548,17 +487,9 @@ export class HubSession {
   async activate(account: string, preferred?: string): Promise<void> {
     const activation = ++this.activationRequest;
     if (this.cache) {
-      const accounts =
-        this.now() - this.accountsCheckedAt < 5000 &&
-        this.now() >= this.accountsCheckedAt
-          ? this.value.accounts
-          : await this.accounts();
+      const accounts = this.now() - this.accountsCheckedAt < 5000 && this.now() >= this.accountsCheckedAt ? this.value.accounts : await this.accounts();
       if (activation !== this.activationRequest || this.stopped) return;
-      if (
-        !accounts.some(
-          (item) => item.id === account && item.authenticated === true,
-        )
-      ) {
+      if (!accounts.some((item) => item.id === account && item.authenticated === true)) {
         this.cache.rememberAccount(null);
         throw new NativeApiError(409, "auth_required");
       }
@@ -573,8 +504,7 @@ export class HubSession {
     this.threadGeneration++;
     this.catalogRequest++;
     this.cursor = "0";
-    const sends =
-      this.pending.get(account) ?? this.receipts?.read(account) ?? [];
+    const sends = this.pending.get(account) ?? this.receipts?.read(account) ?? [];
     this.publish({
       account,
       threads: [],
@@ -596,13 +526,9 @@ export class HubSession {
     this.restoring = !!this.cache;
     this.cache?.rememberAccount(account);
     try {
-      let saved = this.cache
-        ? await this.cache.readAccount(account)
-        : undefined;
+      let saved = this.cache ? await this.cache.readAccount(account) : undefined;
       if (!this.current(account, generation)) return;
-      const own = this.value.accounts.find(
-        (item) => item.id === account,
-      )?.ownUsername;
+      const own = this.value.accounts.find((item) => item.id === account)?.ownUsername;
       if (saved && own && saved.ownUsername !== own) {
         await this.cache?.clearAccount(account);
         saved = undefined;
@@ -619,61 +545,35 @@ export class HubSession {
       if (!this.current(account, generation)) return;
       if (saved) {
         try {
-          if (BigInt(this.cursor) > BigInt(boundary))
-            throw new Error("Source journal rewound");
+          if (BigInt(this.cursor) > BigInt(boundary)) throw new Error("Source journal rewound");
           for (let page = 0; BigInt(this.cursor) < BigInt(boundary); page++) {
             if (page >= 10) throw new Error("Catch-up exceeds cache limit");
             const events = await this.client.events(account, this.cursor, 200);
-            if (!events.items.length)
-              throw new Error("Incomplete cache catch-up");
+            if (!events.items.length) throw new Error("Incomplete cache catch-up");
             for (const event of events.items) {
               if (!this.current(account, generation)) return;
               // Events after this inventory's boundary belong to the live
               // stream; consuming them here would skip their sidebar updates.
               if (BigInt(event.cursor) > BigInt(boundary)) break;
-              if (
-                ["message.committed", "message.updated", "message.recalled"].includes(
-                  event.kind,
-                )
-              ) {
-                if (
-                  event.kind === "message.recalled" &&
-                  typeof event.data.messageId === "string"
-                ) {
+              if (["message.committed", "message.updated", "message.recalled"].includes(event.kind)) {
+                if (event.kind === "message.recalled" && typeof event.data.messageId === "string") {
                   this.invalidateMedia(account, event.data.messageId);
                   const histories = this.histories.export(account);
-                  const original = histories
-                    .flatMap(([, history]) => history.messages)
-                    .find((message) => message.id === event.data.messageId);
+                  const original = histories.flatMap(([, history]) => history.messages).find((message) => message.id === event.data.messageId);
                   if (original?.serverId)
                     for (const [, history] of histories)
-                      for (const message of history.messages)
-                        if (message.quote?.serverId === original.serverId)
-                          this.invalidateMedia(account, message.id);
+                      for (const message of history.messages) if (message.quote?.serverId === original.serverId) this.invalidateMedia(account, message.id);
                 }
                 const affected =
                   typeof event.data.threadId === "string"
                     ? event.data.threadId
-                    : this.histories
-                        .export(account)
-                        .find(([, history]) =>
-                          history.messages.some(
-                            (message) => message.id === event.data.messageId,
-                          ),
-                        )?.[0];
+                    : this.histories.export(account).find(([, history]) => history.messages.some((message) => message.id === event.data.messageId))?.[0];
                 if (affected) this.histories.delete(account, affected);
                 else this.histories.clear(account);
               } else if (
                 !(saved.signedOut && isSignOut(event)) &&
-                ![
-                  "sync.completed",
-                  "thread.read",
-                  "thread.read-state",
-                  "group.updated",
-                  "thread.updated",
-                  "contacts.updated",
-                  "metadata.changed",
-                ].includes(event.kind)
+                !["thread.read-state", "group.updated", "thread.updated", "metadata.changed"].includes(event.kind) &&
+                !isContactListChange(event)
               )
                 await this.consume(event, account, generation);
               if (!this.current(account, generation)) return;
@@ -695,19 +595,12 @@ export class HubSession {
       }
       this.replayReady = true;
       this.restoring = false;
-      const previous =
-        preferred && this.value.threads.some((thread) => thread.id === preferred)
-          ? preferred
-          : this.cache?.view(account).thread;
-      const target =
-        previous && this.value.threads.some((thread) => thread.id === previous)
-          ? previous
-          : this.value.threads[0]?.id;
+      const previous = preferred && this.value.threads.some((thread) => thread.id === preferred) ? preferred : this.cache?.view(account).thread;
+      const target = previous && this.value.threads.some((thread) => thread.id === previous) ? previous : this.value.threads[0]?.id;
       if (target) await this.select(target);
       else this.publish({ loading: false });
     } catch (error) {
-      if (this.current(account, generation))
-        this.publish({ error: readableError(error), loading: false });
+      if (this.current(account, generation)) this.publish({ error: readableError(error), loading: false });
     }
     if (this.current(account, generation)) {
       this.restoring = false;
@@ -725,18 +618,15 @@ export class HubSession {
     this.reconcileFlight = (async () => {
       if (this.value.connected) {
         const selected = this.value.selected;
-        if (selected && !this.fresh(this.histories.get(account, selected)))
-          await this.select(selected, true);
+        if (selected && !this.fresh(this.histories.get(account, selected))) await this.select(selected, true);
         return;
       }
       await this.accounts();
       if (!this.current(account, generation)) return;
       const boundary = await this.refresh(account, generation, false);
       if (!this.current(account, generation)) return;
-      if (BigInt(this.cursor) > BigInt(boundary))
-        await this.recover(account, generation);
-      else if (this.value.selected)
-        await this.select(this.value.selected, true);
+      if (BigInt(this.cursor) > BigInt(boundary)) await this.recover(account, generation);
+      else if (this.value.selected) await this.select(this.value.selected, true);
     })()
       .catch(() => {})
       .finally(() => {
@@ -746,12 +636,7 @@ export class HubSession {
   }
   private fresh(history: { validatedAt?: number } | undefined): boolean {
     const at = history?.validatedAt;
-    return (
-      at !== undefined &&
-      Number.isFinite(at) &&
-      this.now() >= at &&
-      this.now() - at < HISTORY_TTL_MS
-    );
+    return at !== undefined && Number.isFinite(at) && this.now() >= at && this.now() - at < HISTORY_TTL_MS;
   }
   async select(threadId: string, force = false): Promise<void> {
     const account = this.value.account;
@@ -766,18 +651,14 @@ export class HubSession {
     this.historyLoaded = !!cached && !fromDisk;
     this.historySource = cached?.sourceGeneration ?? "";
     this.historyValidatedAt = cached?.validatedAt;
-    const previousGroup =
-      this.value.selected === threadId
-        ? this.value.selectedGroup
-        : cached?.group ?? null;
+    const previousGroup = this.value.selected === threadId ? this.value.selectedGroup : (cached?.group ?? null);
     const generation = this.generation,
       selected = ++this.threadGeneration;
-    const current = () =>
-      this.current(account, generation) && selected === this.threadGeneration;
+    const current = () => this.current(account, generation) && selected === this.threadGeneration;
     this.publish({
       selected: threadId,
       selectedGroup: previousGroup ? { ...previousGroup, canMentionAll: null } : null,
-      messages: fromDisk ? [] : cached?.messages ?? [],
+      messages: fromDisk ? [] : (cached?.messages ?? []),
       nextMessages: cached?.nextMessages ?? null,
       loading: true,
       opening: true,
@@ -785,25 +666,13 @@ export class HubSession {
     });
     try {
       for (let attempt = 0; attempt < 2; attempt++) {
-        const baseline =
-          attempt === 0 ? cached?.messages ?? [] : this.value.messages;
+        const baseline = attempt === 0 ? (cached?.messages ?? []) : this.value.messages;
         // Reuse a reconciled list entry only while its history is still fresh.
-        const listed = this.value.threads.find(
-          (thread) => thread.id === threadId,
-        );
+        const listed = this.value.threads.find((thread) => thread.id === threadId);
         const readBoundary =
-          attempt === 0 &&
-          !force &&
-          listed &&
-          ((cached && this.value.connected && this.fresh(cached)) ||
-            (fromDisk && this.replayReady))
+          attempt === 0 && !force && listed && ((cached && this.value.connected && this.fresh(cached)) || (fromDisk && this.replayReady))
             ? listed
-            : await this.refreshThread(
-                account,
-                threadId,
-                generation,
-                request.signal,
-              );
+            : await this.refreshThread(account, threadId, generation, request.signal);
         if (!current()) return;
         if (
           attempt === 0 &&
@@ -813,8 +682,7 @@ export class HubSession {
           (this.value.connected || (fromDisk && this.replayReady)) &&
           this.fresh(cached) &&
           readBoundary.lastMessage !== undefined &&
-          (readBoundary.lastMessage?.id ?? null) ===
-            (cached.messages.at(-1)?.id ?? null) &&
+          (readBoundary.lastMessage?.id ?? null) === (cached.messages.at(-1)?.id ?? null) &&
           readBoundary.unreadCount === 0
         ) {
           this.historyLoaded = true;
@@ -832,28 +700,16 @@ export class HubSession {
           request.signal,
         );
         if (!current()) return;
-        const latest = (
-          page.items.filter(
-            (item) => !isNativeTombstone(item),
-          ) as NativeMessage[]
-        ).reduce(mergeMessage, []);
+        const latest = (page.items.filter((item) => !isNativeTombstone(item)) as NativeMessage[]).reduce(mergeMessage, []);
         // Preserve older loaded pages, replace the current server range, and apply
         // only events received after this request on top of its snapshot.
         const older =
-          page.nextCursor &&
-          latest.length &&
-          this.historySource === page.sourceGeneration
+          page.nextCursor && latest.length && this.historySource === page.sourceGeneration
             ? baseline.filter((item) => compareMessages(item, latest[0]) < 0)
             : [];
-        const arrivals = this.value.messages.filter(
-          (item) => !baseline.includes(item),
-        );
-        const removed = new Set(
-          page.items.filter(isNativeTombstone).map((item) => item.id),
-        );
-        const messages = arrivals
-          .reduce(mergeMessage, latest.reduce(mergeMessage, older))
-          .filter((item) => !removed.has(item.id));
+        const arrivals = this.value.messages.filter((item) => !baseline.includes(item));
+        const removed = new Set(page.items.filter(isNativeTombstone).map((item) => item.id));
+        const messages = arrivals.reduce(mergeMessage, latest.reduce(mergeMessage, older)).filter((item) => !removed.has(item.id));
         const sameSource = this.historySource === page.sourceGeneration;
         this.restored.delete(restoredKey);
         this.historyLoaded = true;
@@ -862,33 +718,20 @@ export class HubSession {
         this.publish({
           messages,
 
-          nextMessages:
-            page.nextCursor && sameSource
-              ? this.value.nextMessages
-              : page.nextCursor,
+          nextMessages: page.nextCursor && sameSource ? this.value.nextMessages : page.nextCursor,
           loading: false,
         });
         this.remember();
         if ((readBoundary.unreadCount ?? 0) <= 0) return;
         try {
-          await this.client.markRead(
-            account,
-            threadId,
-            readBoundary.readStateVersion,
-          );
-          if (this.current(account, generation))
-            await this.refreshThread(account, threadId, generation);
+          await this.client.markRead(account, threadId, readBoundary.readStateVersion);
+          if (this.current(account, generation)) await this.refreshThread(account, threadId, generation);
           return;
         } catch (error) {
           if (!current()) return;
           // A conflict admits no read. Reload both version and history once;
           // never clear unseen messages by retrying only with a newer version.
-          if (
-            error instanceof NativeApiError &&
-            error.code === "read_state_conflict" &&
-            attempt === 0
-          )
-            continue;
+          if (error instanceof NativeApiError && error.code === "read_state_conflict" && attempt === 0) continue;
           this.publish({
             error: t("session.couldnTClearUnreadStatus", { name: readableError(error) }),
           });
@@ -896,15 +739,11 @@ export class HubSession {
         }
       }
     } catch (error) {
-      if (current())
-        this.publish({ error: readableError(error), loading: false });
+      if (current()) this.publish({ error: readableError(error), loading: false });
     } finally {
       if (current()) {
         this.publish({ opening: false });
-        if (threadId.endsWith("@chatroom"))
-          void this.refreshGroup(account, threadId, generation, selected).catch(
-            () => {},
-          );
+        if (threadId.endsWith("@chatroom")) void this.refreshGroup(account, threadId, generation, selected).catch(() => {});
       }
     }
   }
@@ -924,31 +763,17 @@ export class HubSession {
         },
         this.historyRequest?.signal,
       );
-      if (
-        !this.current(account, generation) ||
-        threadGeneration !== this.threadGeneration
-      )
-        return;
+      if (!this.current(account, generation) || threadGeneration !== this.threadGeneration) return;
       const messages = this.value.messages.reduce(
         mergeMessage,
-        (
-          page.items.filter(
-            (item) => !isNativeTombstone(item),
-          ) as NativeMessage[]
-        ).reduce(mergeMessage, []),
+        (page.items.filter((item) => !isNativeTombstone(item)) as NativeMessage[]).reduce(mergeMessage, []),
       );
       this.publish({ messages, nextMessages: page.nextCursor, loading: false });
       this.historySource = page.sourceGeneration;
       this.remember();
     } catch (error) {
-      if (
-        this.current(account, generation) &&
-        threadGeneration === this.threadGeneration
-      )
-        if (
-          error instanceof NativeApiError &&
-          error.code === "pagination_cursor_expired"
-        ) {
+      if (this.current(account, generation) && threadGeneration === this.threadGeneration)
+        if (error instanceof NativeApiError && error.code === "pagination_cursor_expired") {
           this.histories.clear(account);
           await this.select(selected);
         } else this.publish({ loading: false, error: readableError(error) });
@@ -958,21 +783,9 @@ export class HubSession {
     const { account, selected } = this.value;
     const generation = this.generation,
       threadGeneration = this.threadGeneration;
-    const current = () =>
-      !signal.aborted &&
-      !!account &&
-      this.current(account, generation) &&
-      threadGeneration === this.threadGeneration;
+    const current = () => !signal.aborted && !!account && this.current(account, generation) && threadGeneration === this.threadGeneration;
     while (current()) {
-      if (
-        this.value.messages.some(
-          (message) =>
-            message.id === id &&
-            message.accountId === account &&
-            message.threadId === selected,
-        )
-      )
-        return true;
+      if (this.value.messages.some((message) => message.id === id && message.accountId === account && message.threadId === selected)) return true;
       if (this.value.loading) {
         await pause(50, signal);
         continue;
@@ -984,28 +797,14 @@ export class HubSession {
     }
     return false;
   }
-  async revealQuote(
-    parent: NativeMessage,
-    signal: AbortSignal,
-  ): Promise<NativeMessage | undefined> {
+  async revealQuote(parent: NativeMessage, signal: AbortSignal): Promise<NativeMessage | undefined> {
     const { account, selected } = this.value;
     const generation = this.generation,
       threadGeneration = this.threadGeneration;
-    if (
-      !parent.quote ||
-      parent.accountId !== account ||
-      parent.threadId !== selected
-    )
-      return;
-    const current = () =>
-      !signal.aborted &&
-      !!account &&
-      this.current(account, generation) &&
-      threadGeneration === this.threadGeneration;
+    if (!parent.quote || parent.accountId !== account || parent.threadId !== selected) return;
+    const current = () => !signal.aborted && !!account && this.current(account, generation) && threadGeneration === this.threadGeneration;
     while (current()) {
-      const matches = this.value.messages.filter((message) =>
-        quoteTargetMatches(parent, message),
-      );
+      const matches = this.value.messages.filter((message) => quoteTargetMatches(parent, message));
       if (matches.length) return matches.length === 1 ? matches[0] : undefined;
       if (this.value.loading) {
         await pause(50, signal);
@@ -1017,12 +816,7 @@ export class HubSession {
       if (this.value.nextMessages === cursor) return;
     }
   }
-  private async refreshThread(
-    account: string,
-    threadId: string,
-    generation: number,
-    signal?: AbortSignal,
-  ): Promise<NativeThread> {
+  private async refreshThread(account: string, threadId: string, generation: number, signal?: AbortSignal): Promise<NativeThread> {
     const key = JSON.stringify([account, threadId]);
     const inventoryVersion = this.catalogRequest;
     const request = (this.threadRequests.get(key) ?? 0) + 1;
@@ -1031,8 +825,7 @@ export class HubSession {
     try {
       thread = await this.client.thread(account, threadId, signal);
     } catch (error) {
-      if (!(error instanceof NativeApiError) || error.status !== 404)
-        throw error;
+      if (!(error instanceof NativeApiError) || error.status !== 404) throw error;
       // A new direct conversation has no session row until its first message.
       return {
         id: threadId,
@@ -1045,28 +838,15 @@ export class HubSession {
         history: {},
       };
     }
-    if (
-      this.current(account, generation) &&
-      inventoryVersion === this.catalogRequest &&
-      this.threadRequests.get(key) === request
-    ) {
+    if (this.current(account, generation) && inventoryVersion === this.catalogRequest && this.threadRequests.get(key) === request) {
       const found = this.value.threads.some((item) => item.id === threadId);
       this.publish({
-        threads: found
-          ? this.value.threads.map((item) =>
-              item.id === threadId ? { ...item, ...thread } : item,
-            )
-          : [thread, ...this.value.threads],
+        threads: found ? this.value.threads.map((item) => (item.id === threadId ? { ...item, ...thread } : item)) : [thread, ...this.value.threads],
       });
     }
     return thread;
   }
-  private async refreshGroup(
-    account: string,
-    thread: string,
-    generation: number,
-    selected: number,
-  ): Promise<void> {
+  private async refreshGroup(account: string, thread: string, generation: number, selected: number): Promise<void> {
     const request = this.invalidateAllMentionPermission();
     const group = await this.client.group(account, thread);
     if (
@@ -1083,8 +863,7 @@ export class HubSession {
   private invalidateAllMentionPermission(): number {
     const request = ++this.groupRequest;
     const group = this.value.selectedGroup;
-    if (group && group.canMentionAll !== null)
-      this.publish({ selectedGroup: { ...group, canMentionAll: null } });
+    if (group && group.canMentionAll !== null) this.publish({ selectedGroup: { ...group, canMentionAll: null } });
     return request;
   }
   async markRead(threadId: string): Promise<unknown> {
@@ -1092,24 +871,12 @@ export class HubSession {
       generation = this.generation;
     if (!account) throw new Error("Select a conversation first.");
     const thread = await this.refreshThread(account, threadId, generation);
-    const result = await this.client.markRead(
-      account,
-      threadId,
-      thread.readStateVersion,
-    );
-    if (this.current(account, generation))
-      await this.refreshThread(account, threadId, generation);
+    const result = await this.client.markRead(account, threadId, thread.readStateVersion);
+    if (this.current(account, generation)) await this.refreshThread(account, threadId, generation);
     return result;
   }
   async readOnInteraction(account: string, threadId: string): Promise<void> {
-    if (
-      this.stopped ||
-      account !== this.value.account ||
-      threadId !== this.value.selected ||
-      !this.historyLoaded ||
-      this.value.opening
-    )
-      return;
+    if (this.stopped || account !== this.value.account || threadId !== this.value.selected || !this.historyLoaded || this.value.opening) return;
     const thread = this.value.threads.find((item) => item.id === threadId);
     if (!thread?.readStateVersion || (thread.unreadCount ?? 0) <= 0) return;
     const generation = this.generation;
@@ -1125,48 +892,29 @@ export class HubSession {
         this.current(account, generation) &&
         this.value.selected === threadId &&
         !this.value.error &&
-        !(
-          error instanceof NativeApiError &&
-          error.code === "read_state_conflict"
-        )
+        !(error instanceof NativeApiError && error.code === "read_state_conflict")
       )
         this.publish({
           error: t("session.couldnTClearUnreadStatus", { name: readableError(error) }),
         });
     } finally {
-      if (this.current(account, generation))
-        await this.refreshThread(account, threadId, generation).catch(() => {});
+      if (this.current(account, generation)) await this.refreshThread(account, threadId, generation).catch(() => {});
       this.interactionReads.delete(key);
     }
   }
   private loadCatalog(account: string, generation: number): Promise<void> {
-    if (
-      this.catalogFlight?.account === account &&
-      this.catalogFlight.generation === generation &&
-      this.catalogFlight.request === this.detailsRequest
-    )
+    if (this.catalogFlight?.account === account && this.catalogFlight.generation === generation && this.catalogFlight.request === this.detailsRequest)
       return this.catalogFlight.promise;
     const request = ++this.detailsRequest;
     const applyPrivacy = this.contactQueries.captureCatalog(account);
     const promise = (async () => {
       const [contacts, capabilities, accounts] = await Promise.all([
-        inventory((cursor) =>
-          this.client.contacts(account, { cursor, limit: 200, relation: "all" }),
-        ),
+        inventory((cursor) => this.client.contacts(account, { cursor, limit: 200, relation: "all" })),
         this.client.capabilities(account),
-        this.now() - this.accountsCheckedAt < 5000
-          ? Promise.resolve({ items: this.value.accounts })
-          : this.client.accounts(),
+        this.now() - this.accountsCheckedAt < 5000 ? Promise.resolve({ items: this.value.accounts }) : this.client.accounts(),
       ]);
-      if (
-        this.current(account, generation) &&
-        request === this.detailsRequest
-      ) {
-        this.acceptAccounts(
-          accounts.items.filter(
-            (item) => typeof item.id === "string",
-          ) as Account[],
-        );
+      if (this.current(account, generation) && request === this.detailsRequest) {
+        this.acceptAccounts(accounts.items.filter((item) => typeof item.id === "string") as Account[]);
         if (!this.current(account, generation)) return;
         this.publish({
           contacts: contacts.items.map(({ privacy, privacyVersion, privacyPending, ...contact }) => contact),
@@ -1181,29 +929,16 @@ export class HubSession {
     this.catalogFlight = { account, generation, request, promise };
     return promise;
   }
-  async refresh(
-    account = this.value.account,
-    generation = this.generation,
-    catalog = true,
-  ): Promise<string> {
+  async refresh(account = this.value.account, generation = this.generation, catalog = true): Promise<string> {
     if (!account) return "0";
-    if (catalog && this.current(account, generation) && this.value.selected?.endsWith("@chatroom"))
-      this.invalidateAllMentionPermission();
+    if (catalog && this.current(account, generation) && this.value.selected?.endsWith("@chatroom")) this.invalidateAllMentionPermission();
     const request = ++this.catalogRequest;
     const revisions = new Map(this.threadRequests);
-    const threads = await inventory((cursor) =>
-      this.client.threads(account, { cursor, limit: 200 }),
-    );
+    const threads = await inventory((cursor) => this.client.threads(account, { cursor, limit: 200 }));
     if (this.current(account, generation) && request === this.catalogRequest) {
       // A point read begun during this inventory may carry a newer setting.
       // Restart at page one instead of splicing it into an older page order.
-      if (
-        threads.items.some(
-          (thread) =>
-            revisions.get(JSON.stringify([account, thread.id])) !==
-            this.threadRequests.get(JSON.stringify([account, thread.id])),
-        )
-      )
+      if (threads.items.some((thread) => revisions.get(JSON.stringify([account, thread.id])) !== this.threadRequests.get(JSON.stringify([account, thread.id]))))
         return this.refresh(account, generation, catalog);
       this.publish({ threads: threads.items });
       this.persist();
@@ -1211,29 +946,16 @@ export class HubSession {
     if (catalog && this.current(account, generation)) {
       await Promise.all([
         this.loadCatalog(account, generation),
-        this.value.selected?.endsWith("@chatroom")
-          ? this.refreshGroup(
-              account,
-              this.value.selected,
-              generation,
-              this.threadGeneration,
-            ).catch(() => {})
-          : null,
+        this.value.selected?.endsWith("@chatroom") ? this.refreshGroup(account, this.value.selected, generation, this.threadGeneration).catch(() => {}) : null,
       ]);
     }
     return threads.cursor;
   }
   /** Coalesce metadata events and mutation completion without opening a chat. */
-  refreshConversations(
-    account = this.value.account,
-    catalog = false,
-    group?: string,
-  ): Promise<void> {
+  refreshConversations(account = this.value.account, catalog = false, group?: string): Promise<void> {
     const generation = this.generation;
-    if (!account || !this.current(account, generation))
-      return Promise.resolve();
-    if (this.value.selected?.endsWith("@chatroom") && (catalog || group === this.value.selected))
-      this.invalidateAllMentionPermission();
+    if (!account || !this.current(account, generation)) return Promise.resolve();
+    if (this.value.selected?.endsWith("@chatroom") && (catalog || group === this.value.selected)) this.invalidateAllMentionPermission();
     // Invalidate older inventories and point reads immediately, before the timer.
     this.catalogRequest++;
     const previous = this.conversationRefresh;
@@ -1268,17 +990,11 @@ export class HubSession {
         if (!this.current(account, generation)) return;
         if (this.catalogRequest !== before + 1) work.again = true;
         if (!withCatalog && groups.includes(this.value.selected ?? ""))
-          await this.refreshGroup(
-            account,
-            this.value.selected!,
-            generation,
-            this.threadGeneration,
-          ).catch(() => {});
+          await this.refreshGroup(account, this.value.selected!, generation, this.threadGeneration).catch(() => {});
       } while (work.again || work.catalog || work.groups.size);
       this.persist();
     })().finally(() => {
-      if (this.conversationRefresh === work)
-        this.conversationRefresh = undefined;
+      if (this.conversationRefresh === work) this.conversationRefresh = undefined;
     });
     return work.promise;
   }
@@ -1310,25 +1026,21 @@ export class HubSession {
     if (open) {
       this.publish({ messages });
       this.remember();
-    } else if (cached)
-      this.histories.set(account, message.threadId, { ...cached, messages });
+    } else if (cached) this.histories.set(account, message.threadId, { ...cached, messages });
   }
   /** Read the original accepted card back without depending on the event stream. */
-  async reconcileContactCardSend(
-    account: string,
-    threadId: string,
-    accepted: NativeSendIntent,
-  ): Promise<void> {
+  async reconcileContactCardSend(account: string, threadId: string, accepted: NativeSendIntent): Promise<void> {
     const generation = this.generation;
     const signal = this.stream?.signal ?? new AbortController().signal;
     const current = () => !signal.aborted && this.current(account, generation);
-    if (!current() || accepted.accountId !== account ||
-        accepted.destination !== threadId || accepted.state !== "accepted") return;
+    if (!current() || accepted.accountId !== account || accepted.destination !== threadId || accepted.state !== "accepted") return;
 
     let receipt = accepted;
     const matches = (message: NativeMessage) =>
-      message.accountId === account && message.threadId === threadId &&
-      message.direction === "outgoing" && [42, 66, 67].includes(message.type) &&
+      message.accountId === account &&
+      message.threadId === threadId &&
+      message.direction === "outgoing" &&
+      [42, 66, 67].includes(message.type) &&
       (!receipt.serverId || message.serverId === receipt.serverId) &&
       (receipt.localMessageId ? message.id === receipt.localMessageId : !!receipt.serverId);
 
@@ -1337,9 +1049,7 @@ export class HubSession {
     for (const delay of [0, 200, 500, 1000]) {
       if (delay) await pause(delay, signal);
       if (!current()) return;
-      const history = this.value.selected === threadId
-        ? this.value.messages
-        : this.histories.get(account, threadId)?.messages;
+      const history = this.value.selected === threadId ? this.value.messages : this.histories.get(account, threadId)?.messages;
       const existing = history?.find(matches);
       if (existing) {
         this.applyCanonical(account, existing, accepted.id);
@@ -1348,9 +1058,15 @@ export class HubSession {
       try {
         if (!receipt.localMessageId) {
           const next = await this.client.send(account, accepted.id, signal);
-          if (!current() || next.accountId !== account || next.destination !== threadId ||
-              next.id !== accepted.id || next.state !== "accepted" ||
-              (receipt.serverId && next.serverId && receipt.serverId !== next.serverId)) return;
+          if (
+            !current() ||
+            next.accountId !== account ||
+            next.destination !== threadId ||
+            next.id !== accepted.id ||
+            next.state !== "accepted" ||
+            (receipt.serverId && next.serverId && receipt.serverId !== next.serverId)
+          )
+            return;
           receipt = { ...next, serverId: next.serverId ?? receipt.serverId };
         }
         const saved = receipt.localMessageId
@@ -1368,9 +1084,7 @@ export class HubSession {
         if (receipt.serverId && (delay === 0 || delay === 1000)) {
           const { items } = await this.client.messages(account, threadId, { limit: 40 }, signal);
           if (!current()) return;
-          const echoes = items.filter(
-            (item): item is NativeMessage => !isNativeTombstone(item) && matches(item),
-          );
+          const echoes = items.filter((item): item is NativeMessage => !isNativeTombstone(item) && matches(item));
           if (echoes.length === 1) {
             this.applyCanonical(account, echoes[0], accepted.id);
             return;
@@ -1382,13 +1096,14 @@ export class HubSession {
       }
     }
   }
-  private async canonical(
-    account: string,
-    messageId: string,
-    generation: number,
-  ): Promise<NativeMessage | undefined> {
-    const message = await this.client.message(account, messageId);
-    if (!this.current(account, generation)) return;
+  private async canonical(account: string, messageId: string, generation: number): Promise<NativeMessage | undefined> {
+    const message = await this.client.message(account, messageId).catch((error) => {
+      // A message that no longer exists, such as an upload notice its file removed, leaves the chat.
+      if (!(error instanceof NativeApiError && error.status === 404)) throw error;
+      if (this.current(account, generation)) this.removeMessage(account, messageId);
+      return undefined;
+    });
+    if (!message || !this.current(account, generation)) return;
     this.applyCanonical(account, message);
     return message;
   }
@@ -1396,20 +1111,10 @@ export class HubSession {
     if (message.recall) {
       const messageId = message.id;
       this.invalidateMedia(account, messageId);
-      const messages =
-        message.threadId === this.value.selected
-          ? this.value.messages
-          : this.histories.get(account, message.threadId)?.messages ?? [];
-      const server =
-        message.serverId ??
-        messages.find((item) => item.id === message.id)?.serverId;
+      const messages = message.threadId === this.value.selected ? this.value.messages : (this.histories.get(account, message.threadId)?.messages ?? []);
+      const server = message.serverId ?? messages.find((item) => item.id === message.id)?.serverId;
       for (const quoted of messages) {
-        if (
-          server &&
-          quoted.accountId === account &&
-          quoted.threadId === message.threadId &&
-          quoted.quote?.serverId === server
-        )
+        if (server && quoted.accountId === account && quoted.threadId === message.threadId && quoted.quote?.serverId === server)
           this.invalidateMedia(account, quoted.id);
       }
     }
@@ -1434,10 +1139,18 @@ export class HubSession {
     });
     this.updatePreview(message);
   }
+  private removeMessage(account: string, messageId: string): void {
+    this.invalidateMedia(account, messageId);
+    if (this.value.account === account && this.value.messages.some((message) => message.id === messageId)) {
+      this.publish({ messages: this.value.messages.filter((message) => message.id !== messageId) });
+      this.remember();
+    }
+    for (const [thread, history] of this.histories.export(account))
+      if (history.messages.some((message) => message.id === messageId))
+        this.histories.set(account, thread, { ...history, messages: history.messages.filter((message) => message.id !== messageId) });
+  }
   private updatePreview(message: NativeMessage): void {
-    const senderName =
-      this.value.contacts.find((item) => item.id === message.senderId)
-        ?.displayName ?? null;
+    const senderName = this.value.contacts.find((item) => item.id === message.senderId)?.displayName ?? null;
     this.publish({
       threads: this.value.threads.map((thread) => {
         if (thread.id !== message.threadId) return thread;
@@ -1446,40 +1159,22 @@ export class HubSession {
           last &&
           last.id !== message.id &&
           (timestamp(last.createdAt) > timestamp(message.createdAt) ||
-            (timestamp(last.createdAt) === timestamp(message.createdAt) &&
-              last.id.localeCompare(message.id, undefined, { numeric: true }) >=
-                0))
+            (timestamp(last.createdAt) === timestamp(message.createdAt) && last.id.localeCompare(message.id, undefined, { numeric: true }) >= 0))
         )
           return thread;
         return { ...thread, lastMessage: messageSummary(message, senderName) };
       }),
     });
   }
-  private async acceptReceipt(
-    intent: NativeSendIntent,
-    account: string,
-    generation: number,
-    key?: string,
-  ): Promise<void> {
-    if (!this.current(account, generation) || intent.accountId !== account)
-      return;
+  private async acceptReceipt(intent: NativeSendIntent, account: string, generation: number, key?: string): Promise<void> {
+    if (!this.current(account, generation) || intent.accountId !== account) return;
     let sends = this.value.sends;
     const settled = sends.find((send) => send.intent?.id === intent.id)?.intent;
     // Accepted and cancelled intents cannot return to the queue. An admission
     // response or status read may arrive after cancellation or an SSE update.
-    if (
-      settled &&
-      ["accepted", "cancelled"].includes(settled.state) &&
-      intent.state !== settled.state
-    )
-      intent = settled;
-    if (key && sends.some((send) => send.key === key))
-      sends = sends.filter(
-        (send) => send.key === key || send.intent?.id !== intent.id,
-      );
-    const known = sends.some(
-      (send) => send.key === key || send.intent?.id === intent.id,
-    );
+    if (settled && ["accepted", "cancelled"].includes(settled.state) && intent.state !== settled.state) intent = settled;
+    if (key && sends.some((send) => send.key === key)) sends = sends.filter((send) => send.key === key || send.intent?.id !== intent.id);
+    const known = sends.some((send) => send.key === key || send.intent?.id === intent.id);
     if (!known && !key && !intent.localMessageId)
       sends = [
         ...sends,
@@ -1491,114 +1186,80 @@ export class HubSession {
         },
       ];
     this.publish({
-      sends: sends.map((send) =>
-        send.key === key || send.intent?.id === intent.id
-          ? { ...send, intent, uncertain: false, error: undefined }
-          : send,
-      ),
+      sends: sends.map((send) => (send.key === key || send.intent?.id === intent.id ? { ...send, intent, uncertain: false, error: undefined } : send)),
     });
     if (intent.localMessageId) {
       await this.canonical(account, intent.localMessageId, generation);
       if (this.current(account, generation))
         this.publish({
-          sends: this.value.sends.filter(
-            (send) => send.key !== key && send.intent?.id !== intent.id,
-          ),
+          sends: this.value.sends.filter((send) => send.key !== key && send.intent?.id !== intent.id),
         });
       await this.refreshConversations(account);
     }
   }
-  async consume(
-    event: NativeEvent,
-    account: string,
-    generation = this.generation,
-  ): Promise<void> {
+  async consume(event: NativeEvent, account: string, generation = this.generation): Promise<void> {
     if (!this.current(account, generation)) return;
     for (const listener of this.eventListeners) {
-      try { listener(event, account); } catch { /* Presentation observers cannot interrupt event processing. */ }
+      try {
+        listener(event, account);
+      } catch {
+        /* Presentation observers cannot interrupt event processing. */
+      }
     }
     if (isSignOut(event)) {
       this.signedOut(account, event.cursor);
       return;
     }
-    if ((event.kind === "contact.updated" || event.kind === "contacts.updated") && typeof event.data.contactId === "string") {
+    if (event.kind === "contact.updated" && typeof event.data.contactId === "string") {
       const id = event.data.contactId;
       this.contactQueries.invalidate(account, id);
     }
-    const contactsMayHaveChanged = (event.kind === "metadata.changed" && event.data.kind === "contacts") ||
-      (event.kind === "projection.blocked" && event.data.stream === "contact");
+    const contactsMayHaveChanged =
+      (event.kind === "metadata.changed" && event.data.kind === "contacts") || (event.kind === "projection.blocked" && event.data.stream === "contact");
     if (contactsMayHaveChanged && !this.contactQueries.denied(account)) {
       this.contactQueries.invalidateAccount(account);
       this.detailsRequest++;
     }
-    if (event.kind === "account.settings_updated")
-      for (const listener of this.settingsListeners) listener(account);
-    if (
-      event.kind === "message.recalled" &&
-      typeof event.data.messageId === "string"
-    )
-      this.invalidateMedia(account, event.data.messageId);
-    if (
-      event.kind === "media.ready" &&
-      typeof event.data.assetId === "string"
-    ) {
+    if (event.kind === "account.settings_updated") for (const listener of this.settingsListeners) listener(account);
+    if (event.kind === "message.recalled" && typeof event.data.messageId === "string") this.invalidateMedia(account, event.data.messageId);
+    if (event.kind === "media.ready" && typeof event.data.assetId === "string") {
       for (const listener of this.mediaListeners) listener(event.data.assetId);
     }
-    if (
-      (event.kind === "message.committed" ||
-        event.kind === "message.updated" ||
-        event.kind === "message.recalled") &&
+    if (event.kind === "message.recalled" && event.data.removed === true && typeof event.data.messageId === "string") {
+      // A recalled pat's row is deleted: drop it here instead of reading it.
+      this.removeMessage(account, event.data.messageId);
+      if (this.current(account, generation)) await this.refreshConversations(account);
+    } else if (
+      (event.kind === "message.committed" || event.kind === "message.updated" || event.kind === "message.recalled") &&
       typeof event.data.messageId === "string"
     ) {
-      const message = await this.canonical(
-        account,
-        event.data.messageId,
-        generation,
-      );
+      const message = await this.canonical(account, event.data.messageId, generation);
       if (message && this.current(account, generation)) {
         await this.refreshConversations(account);
       }
-    } else if (
-      event.kind === "send.updated" &&
-      typeof event.data.id === "string"
-    ) {
-      await this.acceptReceipt(
-        await this.client.send(account, event.data.id),
-        account,
-        generation,
-      );
-    } else if (["thread.read", "thread.read-state"].includes(event.kind)) {
-      if (typeof event.data.threadId === "string")
-        await this.refreshThread(account, event.data.threadId, generation);
+    } else if (event.kind === "send.updated" && typeof event.data.id === "string") {
+      await this.acceptReceipt(await this.client.send(account, event.data.id), account, generation);
+    } else if (event.kind === "thread.read-state") {
+      if (typeof event.data.threadId === "string") await this.refreshThread(account, event.data.threadId, generation);
       else await this.refresh(account, generation, false);
     } else if (["thread.updated", "group.updated"].includes(event.kind)) {
       await this.refreshConversations(
         account,
         false,
-        typeof event.data.groupId === "string" ? event.data.groupId
-          : event.kind === "group.updated" && typeof event.data.threadId === "string" ? event.data.threadId : undefined,
+        typeof event.data.groupId === "string"
+          ? event.data.groupId
+          : event.kind === "group.updated" && typeof event.data.threadId === "string"
+            ? event.data.threadId
+            : undefined,
       );
-    } else if (
-      ["account.updated", "account.connection", "auth.updated"].includes(
-        event.kind,
-      )
-    ) {
+    } else if (["account.updated", "account.connection"].includes(event.kind)) {
       await this.accounts();
-    } else if (
-      event.kind === "contacts.updated" &&
-      event.data.origin === "contact_sync"
-    ) {
+    } else if (isContactListChange(event) && event.data.origin === "contact_sync") {
       void this.refreshConversations(account, true).catch((error) => {
-        if (isClientApiError(error) && this.current(account, generation))
-          this.publish({ error: readableError(error) });
+        if (isClientApiError(error) && this.current(account, generation)) this.publish({ error: readableError(error) });
       });
-    } else if (
-      ["contact.updated", "contacts.updated"].includes(event.kind) ||
-      (event.kind === "metadata.changed" && event.data.kind !== "avatar")
-    ) {
+    } else if (event.kind === "contact.updated" || (event.kind === "metadata.changed" && event.data.kind !== "avatar")) {
       await this.refreshConversations(account, true);
-    } else if (event.kind === "sync.completed") {
-      await this.refreshConversations(account);
     }
     // Push hints and control diagnostics carry no conversation content.
   }
@@ -1616,73 +1277,49 @@ export class HubSession {
     if (this.current(account, generation)) {
       this.cursor = boundary;
       for (const listener of this.eventGapListeners) {
-        try { listener(account); } catch { /* View observers cannot interrupt recovery. */ }
+        try {
+          listener(account);
+        } catch {
+          /* View observers cannot interrupt recovery. */
+        }
       }
     }
   }
-  private async watch(
-    account: string,
-    generation: number,
-    signal: AbortSignal,
-  ): Promise<void> {
+  private async watch(account: string, generation: number, signal: AbortSignal): Promise<void> {
     let consecutiveFailures = 0;
     const onActivity = () => {
       if (signal.aborted || !this.current(account, generation)) return;
       consecutiveFailures = 0;
-      if (!this.value.connected)
-        this.publish({ connected: true, reconnecting: false, error: null });
+      if (!this.value.connected) this.publish({ connected: true, reconnecting: false, error: null });
     };
     while (!signal.aborted && this.current(account, generation)) {
       try {
         if (this.value.reconnecting) await this.refreshConversations(account);
         if (signal.aborted || !this.current(account, generation)) return;
-        for await (const event of this.client.watch(
-          account,
-          this.cursor,
-          signal,
-          { onActivity },
-        )) {
+        for await (const event of this.client.watch(account, this.cursor, signal, { onActivity })) {
           if (signal.aborted || !this.current(account, generation)) return;
           onActivity();
           const metadataOnly =
-            [
-              "thread.updated",
-              "group.updated",
-              "contacts.updated",
-              "sync.completed",
-            ].includes(event.kind) ||
+            ["thread.updated", "group.updated"].includes(event.kind) ||
+            isContactListChange(event) ||
             (event.kind === "metadata.changed" && event.data.kind !== "avatar");
           const applied = this.consume(event, account, generation);
           if (metadataOnly) {
             // Do not serialize an entire contact-sync burst into one read per
             // event. The shared refresh persists the final order when complete.
             void applied.catch((error) => {
-              if (isClientApiError(error) && !signal.aborted && this.current(account, generation))
-                this.publish({ error: readableError(error) });
+              if (isClientApiError(error) && !signal.aborted && this.current(account, generation)) this.publish({ error: readableError(error) });
             });
           } else await applied;
           if (this.current(account, generation)) {
             this.cursor = event.cursor;
             if (metadataOnly) continue;
-            if (
-              [
-                "message.committed",
-                "message.updated",
-                "message.recalled",
-                "group.updated",
-                "sync.completed",
-                "contacts.updated",
-                "metadata.changed",
-                "thread.read",
-                "thread.read-state",
-              ].includes(event.kind)
-            )
+            if (["message.committed", "message.updated", "message.recalled", "group.updated", "metadata.changed", "thread.read-state"].includes(event.kind))
               this.persist();
             else void this.cache?.checkpoint(account, this.cursor);
           }
         }
-        if (!signal.aborted && this.current(account, generation))
-          this.publish({ connected: false, reconnecting: true });
+        if (!signal.aborted && this.current(account, generation)) this.publish({ connected: false, reconnecting: true });
       } catch (error) {
         if (signal.aborted || !this.current(account, generation)) return;
         if (error instanceof NativeApiError && error.code === "auth_required") {
@@ -1697,14 +1334,9 @@ export class HubSession {
         this.publish({
           connected: false,
           reconnecting: true,
-          ...(deterministic || consecutiveFailures >= 3
-            ? { error: readableError(error) }
-            : {}),
+          ...(deterministic || consecutiveFailures >= 3 ? { error: readableError(error) } : {}),
         });
-        if (
-          error instanceof NativeApiError &&
-          ["cursor_expired", "event_cursor_expired"].includes(error.code)
-        ) {
+        if (error instanceof NativeApiError && ["cursor_expired", "event_cursor_expired"].includes(error.code)) {
           try {
             await this.recover(account, generation);
           } catch {
@@ -1721,8 +1353,12 @@ export class HubSession {
       generation = this.generation;
     if (!account || !threadId || !text.trim()) return false;
     let mentions: TextMentions | undefined;
-    try { mentions = mentionOptions(text, tokens); }
-    catch (error) { this.publish({ error: error instanceof Error ? error.message : t("session.chooseMentionedMembersAgain") }); return false; }
+    try {
+      mentions = mentionOptions(text, tokens);
+    } catch (error) {
+      this.publish({ error: error instanceof Error ? error.message : t("session.chooseMentionedMembersAgain") });
+      return false;
+    }
     if (mentions && (!threadId.endsWith("@chatroom") || this.value.capabilities.inlineTextMentions !== true)) {
       this.publish({ error: t("session.hubCannotSendInlineMentions") });
       return false;
@@ -1737,10 +1373,7 @@ export class HubSession {
       });
       return false;
     }
-    const target =
-      replyTo &&
-      (this.value.messages.find((message) => message.id === replyTo.id) ??
-        replyTo);
+    const target = replyTo && (this.value.messages.find((message) => message.id === replyTo.id) ?? replyTo);
     if (
       target &&
       (replyTo?.accountId !== account ||
@@ -1756,27 +1389,19 @@ export class HubSession {
       });
       return false;
     }
-    const quote = target
-      ? { messageId: target.id, serverId: target.serverId! }
-      : undefined;
+    const quote = target ? { messageId: target.id, serverId: target.serverId! } : undefined;
     const quotePreview = target
       ? messageSummary(
           target,
           target.direction === "outgoing"
             ? t("session.you")
-            : this.value.contacts.find(
-                (contact) => contact.id === target.senderId,
-              )?.displayName ?? target.senderId,
+            : (this.value.contacts.find((contact) => contact.id === target.senderId)?.displayName ?? target.senderId),
         )
       : undefined;
-    if (quotePreview && target?.type === 49 && target.appMessageType === 19)
-      quotePreview.text = quotedText(target).replace(/\s+/g, " ").slice(0, 240);
+    if (quotePreview && target?.type === 49 && target.appMessageType === 19) quotePreview.text = quotedText(target).replace(/\s+/g, " ").slice(0, 240);
     const key = crypto.randomUUID();
     this.publish({
-      sends: [
-        ...this.value.sends,
-        { key, text, threadId, ...(quote && { quote, quotePreview }), ...(mentions && { mentions }) },
-      ],
+      sends: [...this.value.sends, { key, text, threadId, ...(quote && { quote, quotePreview }), ...(mentions && { mentions }) }],
       error: null,
     });
     void this.readOnInteraction(account, threadId);
@@ -1791,26 +1416,14 @@ export class HubSession {
       if (this.current(account, generation)) {
         await this.acceptReceipt(intent, account, generation, key);
         // Re-read after admission: send.updated can beat the POST response.
-        await this.acceptReceipt(
-          await this.client.send(account, intent.id),
-          account,
-          generation,
-          key,
-        );
+        await this.acceptReceipt(await this.client.send(account, intent.id), account, generation, key);
       } else {
-        const sends = (this.pending.get(account) ?? []).map((send) =>
-          send.key === key ? { ...send, intent } : send,
-        );
+        const sends = (this.pending.get(account) ?? []).map((send) => (send.key === key ? { ...send, intent } : send));
         this.pending.set(account, sends);
         this.receipts?.write(account, sends);
       }
     } catch (error) {
-      if (
-        this.current(account, generation) &&
-        error instanceof NativeApiError &&
-        error.code === "auth_required"
-      )
-        this.signedOut(account);
+      if (this.current(account, generation) && error instanceof NativeApiError && error.code === "auth_required") this.signedOut(account);
       if (
         (quote || mentions) &&
         error instanceof NativeApiError &&
@@ -1824,7 +1437,15 @@ export class HubSession {
           "quote_target_ambiguous",
           "quote_content_unavailable",
           "quote_sender_unavailable",
-          "invalid_mentions", "invalid_mention_text", "mentions_require_group", "mention_member_unavailable", "mention_group_membership_unavailable", "mention_all_forbidden", "mention_all_permission_unavailable", "quote_mentions_unsupported", "invalid_request",
+          "invalid_mentions",
+          "invalid_mention_text",
+          "mentions_require_group",
+          "mention_member_unavailable",
+          "mention_group_membership_unavailable",
+          "mention_all_forbidden",
+          "mention_all_permission_unavailable",
+          "quote_mentions_unsupported",
+          "invalid_request",
         ].includes(error.code)
       ) {
         // These admission errors occur before an intent exists. Preserve the
@@ -1837,22 +1458,14 @@ export class HubSession {
             error: readableError(error),
           });
         } else {
-          const sends = (this.pending.get(account) ?? []).filter(
-            (send) => send.key !== key,
-          );
+          const sends = (this.pending.get(account) ?? []).filter((send) => send.key !== key);
           this.pending.set(account, sends);
           this.receipts?.write(account, sends);
         }
         return false;
       }
-      const update = (sends: PendingSend[]) =>
-        sends.map((send) =>
-          send.key === key
-            ? { ...send, uncertain: true, error: readableError(error) }
-            : send,
-        );
-      if (this.current(account, generation))
-        this.publish({ sends: update(this.value.sends) });
+      const update = (sends: PendingSend[]) => sends.map((send) => (send.key === key ? { ...send, uncertain: true, error: readableError(error) } : send));
+      if (this.current(account, generation)) this.publish({ sends: update(this.value.sends) });
       else {
         const sends = update(this.pending.get(account) ?? []);
         this.pending.set(account, sends);
@@ -1867,24 +1480,13 @@ export class HubSession {
     if (!account) return;
     const known = this.value.sends.find((send) => send.key === key)?.intent;
     try {
-      const receipt = known
-        ? await this.client.send(account, known.id)
-        : await this.client.sendByKey(account, key);
-      if (this.value.sends.find((send) => send.key === key)?.intent !== known)
-        return;
-      if ("clientId" in receipt)
-        await this.acceptReceipt(receipt, account, generation, key);
+      const receipt = known ? await this.client.send(account, known.id) : await this.client.sendByKey(account, key);
+      if (this.value.sends.find((send) => send.key === key)?.intent !== known) return;
+      if ("clientId" in receipt) await this.acceptReceipt(receipt, account, generation, key);
     } catch (error) {
-      if (
-        this.current(account, generation) &&
-        this.value.sends.find((send) => send.key === key)?.intent === known
-      )
+      if (this.current(account, generation) && this.value.sends.find((send) => send.key === key)?.intent === known)
         this.publish({
-          sends: this.value.sends.map((send) =>
-            send.key === key
-              ? { ...send, uncertain: true, error: readableError(error) }
-              : send,
-          ),
+          sends: this.value.sends.map((send) => (send.key === key ? { ...send, uncertain: true, error: readableError(error) } : send)),
         });
     }
   }
@@ -1895,30 +1497,18 @@ export class HubSession {
     if (!account || known?.state !== "queued") return;
     try {
       const receipt = await this.client.cancelSend(account, known.id);
-      if ("clientId" in receipt)
-        await this.acceptReceipt(receipt, account, generation, key);
+      if ("clientId" in receipt) await this.acceptReceipt(receipt, account, generation, key);
     } catch (error) {
-      if (
-        this.current(account, generation) &&
-        this.value.sends.find((send) => send.key === key)?.intent === known
-      )
+      if (this.current(account, generation) && this.value.sends.find((send) => send.key === key)?.intent === known)
         this.publish({
-          sends: this.value.sends.map((send) =>
-            send.key === key
-              ? { ...send, uncertain: true, error: readableError(error) }
-              : send,
-          ),
+          sends: this.value.sends.map((send) => (send.key === key ? { ...send, uncertain: true, error: readableError(error) } : send)),
         });
     }
   }
   dismissSend(key: string): void {
     this.publish({
       sends: this.value.sends.map((send) =>
-        send.key === key &&
-        (send.uncertain ||
-          ["failed", "rejected", "cancelled", "needs_review"].includes(
-            send.intent?.state ?? "",
-          ))
+        send.key === key && (send.uncertain || ["failed", "rejected", "cancelled", "needs_review"].includes(send.intent?.state ?? ""))
           ? { ...send, dismissed: true }
           : send,
       ),

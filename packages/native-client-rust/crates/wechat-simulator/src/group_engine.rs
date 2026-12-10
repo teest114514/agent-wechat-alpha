@@ -34,6 +34,30 @@ pub(super) fn pinyin_fields(text: &str) -> (String, String) {
     }
     (initials, quan_pin)
 }
+/// The ID of an account's next new group: derived from the account and how many groups
+/// it already has, not random, so a run that creates the same groups in the same order
+/// gets the same IDs, and the same avatars, which the simulator draws from the ID.
+fn new_room_id(db: &Connection, account: &str) -> Result<String> {
+    let mut sequence: i64 = db.query_row(
+        "SELECT COUNT(*) FROM groups WHERE account=?1",
+        [account],
+        |row| row.get(0),
+    )?;
+    loop {
+        let digest = Sha256::digest(format!("{account}:{sequence}").as_bytes());
+        let hex: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
+        let room = format!("simroom_{hex}@chatroom");
+        let taken: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM groups WHERE account=?1 AND room=?2)",
+            params![account, room],
+            |row| row.get(0),
+        )?;
+        if !taken {
+            return Ok(room);
+        }
+        sequence += 1;
+    }
+}
 fn label(username: &str) -> &str {
     match username {
         "sim_mei" => "Mei Chen",
@@ -42,10 +66,35 @@ fn label(username: &str) -> &str {
         _ => "Alex Morgan",
     }
 }
+/// Synthetic profile details for the seeded friends: gender (5), "What's Up"
+/// (21), country code (38), province (19), city (20), source (27) and added
+/// time (87).
+fn profile_fields(username: &str) -> Vec<Vec<u8>> {
+    let (sex, signature, region, source) = match username {
+        "sim_mei" => (2, "Coffee first.", ["US", "California", "San Francisco"], 3),
+        "sim_daniel" => (1, "", ["CN", "Shanghai", ""], 30),
+        _ => return vec![p::uint(5, 0)],
+    };
+    vec![
+        p::uint(5, sex),
+        p::bytes(21, signature.as_bytes()),
+        p::bytes(38, region[0].as_bytes()),
+        p::bytes(19, region[1].as_bytes()),
+        p::bytes(20, region[2].as_bytes()),
+        p::uint(27, source),
+        p::uint(87, 1_700_000_000),
+    ]
+}
 pub(super) fn contact(db: &Connection, account: &str, username: &str) -> Result<Vec<u8>> {
     let group = username.ends_with("@chatroom");
     let is_self = username == super::own(account);
-    let (remark, privacy) = if group || is_self {
+    let (remark, privacy) = if group {
+        db.query_row(
+            "SELECT remark,saved FROM groups WHERE account=?1 AND room=?2",
+            params![account, username],
+            |r| Ok((r.get(0)?, u64::from(r.get::<_, bool>(1)?))),
+        )?
+    } else if is_self {
         (String::new(), 0)
     } else {
         super::contacts::settings(db, account, username)?
@@ -64,7 +113,7 @@ pub(super) fn contact(db: &Connection, account: &str, username: &str) -> Result<
         p::uint(
             8,
             (if group {
-                2
+                2 | privacy
             } else if username == "filehelper" || is_self {
                 0
             } else {
@@ -108,11 +157,18 @@ pub(super) fn contact(db: &Connection, account: &str, username: &str) -> Result<
     fields.push(p::bytes(10, &p::bytes(1, remark.as_bytes())));
     fields.push(p::bytes(11, &p::bytes(1, remark_initials.as_bytes())));
     fields.push(p::bytes(12, &p::bytes(1, remark_quan_pin.as_bytes())));
-    for n in [5, 9, 13, 14] {
+    for n in [9, 13, 14] {
         fields.push(p::uint(n, 0));
     }
+    fields.extend(profile_fields(username));
     fields.push(p::bytes(6, &p::buffer(b"")));
     fields.push(p::bytes(2, &p::bytes(1, name.as_bytes())));
+    if !group && !is_self {
+        // Label IDs, once labels have been set for this contact (CGI 638).
+        if let Some(ids) = super::contacts::labels::label_set(db, account, username)? {
+            fields.push(p::bytes(61, ids.as_bytes()));
+        }
+    }
     if !is_self {
         fields.push(p::bytes(
             40,
@@ -187,7 +243,7 @@ pub(super) fn mutate(db: &mut Connection, session: &Session, rpc: &GroupRpc) -> 
                 "invalid_simulator_group_request"
             );
             let room = if create {
-                format!("simroom_{}@chatroom", uuid::Uuid::new_v4().simple())
+                new_room_id(&tx, &session.account)?
             } else if remove {
                 text(&fields, 4)?
             } else {
@@ -299,9 +355,10 @@ pub(super) fn mutate(db: &mut Connection, session: &Session, rpc: &GroupRpc) -> 
                     }
                     let flag = p::scalar(&payload, 8)?;
                     let group = room.ends_with("@chatroom");
+                    // A group's bit 0x1 is its save-to-contacts setting.
+                    let allowed = 0x200 | 0x800 | super::contacts::PRIVACY_MASKS | u64::from(group);
                     ensure!(
-                        flag & !(0x200 | 0x800 | super::contacts::PRIVACY_MASKS)
-                            == if group { 2 } else { 1 },
+                        flag & !allowed == if group { 2 } else { 1 },
                         "invalid_simulator_contact_flags"
                     );
                     if group
@@ -314,6 +371,13 @@ pub(super) fn mutate(db: &mut Connection, session: &Session, rpc: &GroupRpc) -> 
                         );
                     }
                     tx.execute("INSERT INTO thread_pins VALUES(?1,?2,?3) ON CONFLICT(account,username) DO UPDATE SET pinned=excluded.pinned",params![session.account,room,flag &0x800!=0])?;
+                    if group {
+                        // The full record carries the remark and the saved bit.
+                        tx.execute(
+                            "UPDATE groups SET remark=?3,saved=?4 WHERE account=?1 AND room=?2",
+                            params![session.account, room, sk(&payload, 10)?, flag & 1 != 0],
+                        )?;
+                    }
                     if !group {
                         tx.execute("INSERT INTO contact_notifications VALUES(?1,?2,?3) ON CONFLICT(account,username) DO UPDATE SET muted=excluded.muted", params![session.account,room,flag & 0x200 != 0])?;
                     }
@@ -361,13 +425,16 @@ pub(super) fn mutate(db: &mut Connection, session: &Session, rpc: &GroupRpc) -> 
         993 => {
             let room = text(&fields, 2)?;
             validate_destination(&tx, &session.account, &room)?;
+            // A publish carries text in field 3 and its XML in field 5; a
+            // clear sends both empty.
+            let announcement = text(&fields, 3)?;
             ensure!(
-                text(&fields, 3)?.is_empty(),
+                announcement.is_empty() == text(&fields, 5)?.is_empty(),
                 "unsupported_simulator_group_operation"
             );
             tx.execute(
-                "UPDATE groups SET announcement='' WHERE account=?1 AND room=?2",
-                params![session.account, room],
+                "UPDATE groups SET announcement=?3 WHERE account=?1 AND room=?2",
+                params![session.account, room, announcement],
             )?;
         }
         _ => bail!("unsupported_simulator_group_operation"),
@@ -410,6 +477,12 @@ pub(super) fn roster(db: &Connection, session: &Session, room: &str) -> Result<V
     }
     fields.push(p::bytes(4, &p::message(&data)?));
     p::message(&fields)
+}
+/// A CGI 168 reply carrying a synthetic invite code as an image, as WeChat
+/// normally answers. The payload is never a WeChat URL.
+pub(super) fn qr_code(room: &str) -> Result<Vec<u8>> {
+    let png = wechat_core::qr_png(&format!("agentwechat-simulator:group:{room}"))?;
+    p::message(&[p::bytes(1, &p::uint(1, 0)), p::bytes(2, &p::buffer(&png))])
 }
 pub(super) fn detail(db: &Connection, session: &Session, room: &str) -> Result<Vec<u8>> {
     check_session(db, session)?;

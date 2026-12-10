@@ -8,6 +8,8 @@ use wechat_profile::{
 };
 use wechat_protocol::wire::{AddMessage, SyncCommand};
 
+#[path = "sync_commands.rs"]
+mod commands;
 #[cfg(test)]
 #[path = "sync_replay_tests.rs"]
 mod sync_replay_tests;
@@ -16,16 +18,16 @@ mod sync_replay_tests;
 /// reporting this value never constitutes applying its native side effects.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct ProjectionBlocked {
+pub(super) struct ProjectionBlocked {
     command_id: i32,
     message_type: Option<i32>,
-    classification: &'static str,
+    pub(super) classification: &'static str,
     operation_ids: Vec<u32>,
     system_kind: Option<&'static str>,
     /// A label for the control's peer, never its identity; see [`peer_kind`].
     #[serde(skip_serializing_if = "Option::is_none")]
     peer_kind: Option<&'static str>,
-    reason: &'static str,
+    pub(super) reason: &'static str,
 }
 /// Blocker reasons for commands this build can't apply, where no later local
 /// work will change that: status and system controls with no supported effect
@@ -96,7 +98,7 @@ pub(crate) fn projection_blocker(error: &anyhow::Error) -> Option<Value> {
         .downcast_ref::<ProjectionBlocked>()
         .and_then(|value| serde_json::to_value(value).ok())
 }
-fn command_blocker(command: &SyncCommand) -> ProjectionBlocked {
+pub(super) fn command_blocker(command: &SyncCommand) -> ProjectionBlocked {
     // Linux 4.1.13.26 dispatch at 0x6226f90 (table 0x1f201bc) calls:
     // 1 -> 0x6227930 -> ModUserInfo constructor 0x7ca80a0;
     // 4 -> 0x6228370 -> DelContact constructor 0x7bfb450;
@@ -158,31 +160,34 @@ fn message_blocker(message: &AddMessage) -> ProjectionBlocked {
             content.len() <= 1024 * 1024
                 && !content.to_ascii_uppercase().contains("<!DOCTYPE")
                 && !content.to_ascii_uppercase().contains("<!ENTITY"),
-            "invalid_control_xml"
+            codes::INVALID_CONTROL_XML
         );
         let doc = roxmltree::Document::parse(content)?;
-        ensure!(doc.descendants().count() <= 4096, "invalid_control_xml");
+        ensure!(
+            doc.descendants().count() <= 4096,
+            codes::INVALID_CONTROL_XML
+        );
         let root = doc.root_element();
         if message.message_type == 51 {
             ensure!(
                 root.tag_name().name() == "msg" && root.tag_name().namespace().is_none(),
-                "invalid_control_xml"
+                codes::INVALID_CONTROL_XML
             );
             let mut ids = vec![];
             for op in root.children().filter(|node| node.is_element()) {
                 ensure!(
                     op.tag_name().name() == "op" && op.tag_name().namespace().is_none(),
-                    "invalid_control_xml"
+                    codes::INVALID_CONTROL_XML
                 );
-                let raw = op.attribute("id").context("invalid_control_xml")?;
+                let raw = op.attribute("id").context(codes::INVALID_CONTROL_XML)?;
                 ensure!(
                     !raw.is_empty() && raw.bytes().all(|byte| byte.is_ascii_digit()),
-                    "invalid_control_xml"
+                    codes::INVALID_CONTROL_XML
                 );
                 ids.push(raw.parse()?);
-                ensure!(ids.len() <= 64, "invalid_control_xml");
+                ensure!(ids.len() <= 64, codes::INVALID_CONTROL_XML);
             }
-            ensure!(!ids.is_empty(), "invalid_control_xml");
+            ensure!(!ids.is_empty(), codes::INVALID_CONTROL_XML);
             Ok((ids, None))
         } else {
             // Only known discriminator labels may enter an event. Arbitrary XML
@@ -217,22 +222,6 @@ fn message_blocker(message: &AddMessage) -> ProjectionBlocked {
     result
 }
 
-fn deleted_contact_username(payload: &[u8]) -> Result<String> {
-    use wechat_protocol::protobuf as p;
-    let fields = p::decode(payload)?;
-    let nested = p::decode(p::data(&fields, 1)?)?;
-    let username = std::str::from_utf8(p::data(&nested, 1)?)?.to_string();
-    identity(&username)?;
-    for number in [2, 3] {
-        if let Some(value) = p::optional(&fields, number)? {
-            let p::Value::Varint(value) = value else {
-                bail!("invalid_delete_contact_metadata")
-            };
-            u32::try_from(*value)?;
-        }
-    }
-    Ok(username)
-}
 fn contact_absent(reader: &wechat_profile::ProfileReader, username: &str) -> Result<bool> {
     // A hidden catalog entry still exists. Check the retained identity across
     // all categories before treating a deletion command as an absent-row no-op.
@@ -245,7 +234,7 @@ fn contact_absent(reader: &wechat_profile::ProfileReader, username: &str) -> Res
 
 fn identity(value: &str) -> Result<()> {
     if value.is_empty() || value.len() > 512 || value.chars().any(char::is_control) {
-        bail!("invalid_message_identity")
+        bail!(codes::INVALID_MESSAGE_IDENTITY)
     }
     Ok(())
 }
@@ -259,11 +248,11 @@ fn envelope(message: &AddMessage) -> Result<(String, &[u8])> {
             .windows(2)
             .take(513)
             .position(|p| p == b":\n")
-            .context("unsupported_group_sender_envelope")?;
+            .context(codes::UNSUPPORTED_GROUP_SENDER_ENVELOPE)?;
         let sender = std::str::from_utf8(&message.content[..end])?;
         identity(sender)?;
         if is_group_chat_id(sender) {
-            bail!("invalid_group_sender_envelope")
+            bail!(codes::INVALID_GROUP_SENDER_ENVELOPE)
         }
         Ok((sender.into(), &message.content[end + 2..]))
     } else {
@@ -282,7 +271,7 @@ pub(super) fn app_fields(content: &[u8]) -> Result<(u32, Option<String>)> {
         || text.to_ascii_uppercase().contains("<!DOCTYPE")
         || text.to_ascii_uppercase().contains("<!ENTITY")
     {
-        bail!("invalid_app_message_metadata")
+        bail!(codes::INVALID_APP_MESSAGE_METADATA)
     }
     let doc = roxmltree::Document::parse_with_options(
         text,
@@ -296,7 +285,7 @@ pub(super) fn app_fields(content: &[u8]) -> Result<(u32, Option<String>)> {
         .descendants()
         .any(|n| n.ancestors().take(34).count() > 32)
     {
-        bail!("invalid_app_message_metadata")
+        bail!(codes::INVALID_APP_MESSAGE_METADATA)
     }
     let root = doc.root_element();
     let app = if root.tag_name().name() == "appmsg" {
@@ -305,9 +294,9 @@ pub(super) fn app_fields(content: &[u8]) -> Result<(u32, Option<String>)> {
         let mut apps = root
             .children()
             .filter(|n| n.is_element() && n.tag_name().name() == "appmsg");
-        let app = apps.next().context("missing_app_message_metadata")?;
+        let app = apps.next().context(codes::MISSING_APP_MESSAGE_METADATA)?;
         if apps.next().is_some() {
-            bail!("ambiguous_app_message_metadata")
+            bail!(codes::AMBIGUOUS_APP_MESSAGE_METADATA)
         }
         app
     };
@@ -317,32 +306,29 @@ pub(super) fn app_fields(content: &[u8]) -> Result<(u32, Option<String>)> {
     let subtype = types
         .next()
         .and_then(|n| n.text())
-        .context("missing_app_message_type")?
+        .context(codes::MISSING_APP_MESSAGE_TYPE)?
         .parse::<u32>()?;
     if types.next().is_some() || subtype > i32::MAX as u32 {
-        bail!("invalid_app_message_type")
+        bail!(codes::INVALID_APP_MESSAGE_TYPE)
     }
     let mut titles = app
         .children()
         .filter(|n| n.is_element() && n.tag_name().name() == "title");
     let title = titles.next().and_then(|n| n.text()).map(str::to_owned);
     if titles.next().is_some() {
-        bail!("ambiguous_app_message_title")
+        bail!(codes::AMBIGUOUS_APP_MESSAGE_TITLE)
     }
     Ok((subtype, title))
 }
 fn fields(message: &AddMessage, body: &[u8], sort: i64) -> Result<(RawFields, String)> {
     if message.content.len() > 4 * 1024 * 1024 {
-        bail!("message_content_too_large")
+        bail!(codes::MESSAGE_CONTENT_TOO_LARGE)
     }
-    if !matches!(
-        message.message_type,
-        1 | 3 | 34 | 42 | 43 | 47 | 48 | 49 | 50 | 62 | 66 | 67 | 10000 | 11000
-    ) {
-        bail!("unsupported_message_projection_type")
+    if ![1, 3, 34, 42, 43, 47, 48, 49, 62, 66, 67, 10000, 11000].contains(&message.message_type) {
+        bail!(codes::UNSUPPORTED_MESSAGE_PROJECTION_TYPE)
     }
     if message.message_type == 48 && crate::locations::parse(std::str::from_utf8(body)?).is_none() {
-        bail!("invalid_location_metadata")
+        bail!(codes::INVALID_LOCATION_METADATA)
     }
     let (subtype, title) = if message.message_type == 49 {
         app_fields(body)?
@@ -376,7 +362,7 @@ fn fields(message: &AddMessage, body: &[u8], sort: i64) -> Result<(RawFields, St
             "server_seq",
             message
                 .server_sequence
-                .context("missing_verified_message_sequence")? as i64,
+                .context(codes::MISSING_VERIFIED_MESSAGE_SEQUENCE)? as i64,
         ),
         ("origin_source", 2),
         (
@@ -417,21 +403,6 @@ fn fields(message: &AddMessage, body: &[u8], sort: i64) -> Result<(RawFields, St
             std::str::from_utf8(body).unwrap_or_default(),
         ),
         49 => title.unwrap_or_default(),
-        50 => {
-            let summary = std::str::from_utf8(body).ok().and_then(|text| {
-                crate::message_summary::parse_call_message_summary(
-                    message.message_type.into(),
-                    text,
-                )
-            });
-            match summary {
-                Some(crate::MessageSummary::Call {
-                    display_text: Some(text),
-                    ..
-                }) => format!("[语音/视频通话] {text}"),
-                _ => "[语音/视频通话]".to_owned(),
-            }
-        }
         _ => String::new(),
     };
     Ok((fields, summary))
@@ -478,7 +449,7 @@ impl Core {
         if let Some(sealed) = self.store.runtime(account, &key)? {
             ensure!(
                 *self.vault.open_record(account, &key, &sealed)? == command.payload,
-                "sync_control_receipt_conflict"
+                codes::SYNC_CONTROL_RECEIPT_CONFLICT
             );
         } else {
             self.store.put_runtime(
@@ -494,11 +465,17 @@ impl Core {
         account: &str,
         command: &SyncCommand,
         receipt: &str,
-        origin: &str,
+        _origin: &str,
     ) -> Result<()> {
-        ensure!(command.id == 23, "unknown_sync_control_cannot_be_ignored");
+        ensure!(
+            command.id == 23,
+            codes::UNKNOWN_SYNC_CONTROL_CANNOT_BE_IGNORED
+        );
         self.retain_control_raw(account, command, receipt)?;
-        self.store.append_event_once(account, &format!("control-observed:{receipt}"), "account.control_observed", &json!({"commandId":23,"classification":"native_dispatcher_ignored","projection":"not_applicable_current_build","policy":"linux_4_1_13_26","origin":origin}))?;
+        self.count_sync(crate::SyncWork::ControlObserved {
+            projection: crate::ControlProjection::NotApplicable,
+            classification: "native_dispatcher_ignored",
+        });
         self.store.put_runtime(account, receipt, b"1")?;
         Ok(())
     }
@@ -548,23 +525,22 @@ impl Core {
     /// stay sealed under `sync-control:{receipt}` and a label of its kind,
     /// never its content, under `skipped-control:{receipt}`; both are kept for
     /// good, so a later version can find and apply skipped commands. The label
-    /// also feeds `wx store usage` (`skippedControls`) and an event.
-    fn skip_unsupported_command(
+    /// also feeds `wx store usage` (`skippedControls`), and the count is
+    /// reported under `/wx-dev/counts`.
+    pub(super) fn skip_unsupported_command(
         &self,
         account: &str,
         command: &SyncCommand,
         receipt: &str,
-        origin: &str,
+        _origin: &str,
         blocked: &ProjectionBlocked,
     ) -> Result<()> {
         self.retain_control_raw(account, command, receipt)?;
         let label = serde_json::to_value(blocked)?;
-        self.store.append_event_once(
-            account,
-            &format!("control-skipped:{receipt}"),
-            "account.control_observed",
-            &json!({"control":label,"origin":origin,"projection":"skipped"}),
-        )?;
+        self.count_sync(crate::SyncWork::ControlObserved {
+            projection: crate::ControlProjection::Skipped,
+            classification: blocked.classification,
+        });
         self.store.put_runtime(
             account,
             &format!("skipped-control:{receipt}"),
@@ -594,26 +570,6 @@ impl Core {
         blocked.reason = reason;
         self.skip_unsupported_command(account, command, receipt, origin, &blocked)
     }
-    /// Whether a business-account record has the contact type (0 to 4) the
-    /// business writer requires, from the record or the saved contact row.
-    fn business_contact_type_known(
-        &self,
-        account: &str,
-        username: &str,
-        patch: &ContactProjection,
-    ) -> Result<bool> {
-        let local_type = match patch.fields.get("local_type") {
-            Some(SqlValue::Integer(value)) => value.parse::<i64>().ok(),
-            Some(_) => None,
-            None => match self.profile_reader(account)?.contact(username) {
-                Ok(saved) => saved.local_type,
-                Err(wechat_profile::ProfileError::NotCached) => None,
-                Err(error) => return Err(error.into()),
-            },
-        };
-        Ok(matches!(local_type, Some(0..=4)))
-    }
-    #[expect(clippy::too_many_lines)]
     fn apply_sync_command_once(
         &self,
         account: &str,
@@ -622,25 +578,14 @@ impl Core {
         origin: &str,
         download_media: bool,
     ) -> Result<()> {
+        let step = commands::SyncStep {
+            account,
+            command,
+            receipt,
+            origin,
+        };
         if command.id == 4 {
-            // Native DelContact handler 0x6228370 calls 0x786f830. Lookup
-            // 0x786e260 returning no Contact jumps to 0x786fe54 without mutation.
-            // Ordinary existing rows use the supported membership/category transition.
-            // Other deletion paths remain blocked until their writer is supported.
-            self.account_state(account)?;
-            let username = deleted_contact_username(&command.payload)?;
-            if self.apply_received_contact_removal(account, &username, receipt, origin)? {
-                return Ok(());
-            }
-            if !contact_absent(&self.profile_reader(account)?, &username)? {
-                let mut blocked = command_blocker(command);
-                blocked.reason = "unsupported_existing_contact_deletion";
-                return Err(blocked.into());
-            }
-            self.retain_control_raw(account, command, receipt)?;
-            self.store.append_event_once(account, &format!("control-observed:{receipt}"), "account.control_observed", &json!({"commandId":4,"classification":"delete_contact_absent","projection":"no_change","policy":"linux_4_1_13_26","origin":origin}))?;
-            self.store.put_runtime(account, receipt, b"1")?;
-            return Ok(());
+            return self.apply_contact_deletion(step);
         }
         if command.id == 23 {
             // The pinned NewSync dispatcher 0x61e0180 (mask 0x100800000016)
@@ -651,793 +596,32 @@ impl Core {
             self.retain_ignored_sync_control(account, command, receipt, origin)?;
             return Ok(());
         }
-        if !matches!(command.id, 2 | 5) {
+        // Linux handles commands 2 and 17 alike: both carry a ModContact
+        // (dispatch 0x6226f90 to HandleRespContact 0x786c1e0).
+        if !matches!(command.id, 2 | 5 | 17) {
             return Err(command_blocker(command).into());
         }
         let state = self.account_state(account)?;
         let parsed = if command.id == 5 {
-            let mut message =
-                wechat_protocol::wire::decode_add_message(&command.payload, &state.own_username)?;
-            if self.apply_received_friend(account, &message, receipt)? {
+            let Some(message) = self.apply_message_controls(step, &state)? else {
                 return Ok(());
-            }
-            if crate::sticker_control::supported_sticker_control(&message, &state.own_username) {
-                // Acknowledged now; the reconciliation job scheduled after
-                // each sync reads the retained marker and refreshes stickers
-                // in the background instead of holding this batch.
-                self.retain_control_raw(account, command, receipt)?;
-                self.retain_sticker_refresh(account, receipt)?;
-                self.store.put_runtime(account, receipt, b"1")?;
-                return Ok(());
-            }
-            if let Some(recall) = crate::recalls::incoming_recall(&message, &state.own_username)? {
-                self.retain_control_raw(account, command, receipt)?;
-                self.apply_confirmed_recall_with_notice(
-                    account,
-                    &recall.thread,
-                    &recall.server,
-                    recall.recalled_at,
-                    recall.replacement_text.as_deref(),
-                    origin,
-                    receipt,
-                )?;
-                self.store.put_runtime(account, receipt, b"1")?;
-                return Ok(());
-            }
-            if let Some(read) =
-                super::read_control::parse_remote_thread_read(&message, &state.own_username)
-            {
-                let options = self.write_options(account, receipt)?;
-                let (location, keys) = self.profile_location_keys(account)?;
-                self.retain_control_raw(account, command, receipt)?;
-                let projection = wechat_profile::mark_read_thread(
-                    &location,
-                    &keys,
-                    &read.thread,
-                    read.through_time,
-                    &options,
-                )?;
-                self.store.append_event_once(
-                    account,
-                    &format!("remote-thread-read:{receipt}"),
-                    "thread.read-state",
-                    &json!({"threadId":read.thread,"readScope":"thread","origin":"remote_read","throughTime":read.through_time,"projection":projection}),
-                )?;
-                self.store.put_runtime(account, receipt, b"1")?;
-                return Ok(());
-            }
-            if let Some(read) =
-                super::read_control::parse_remote_thread_entry_read(&message, &state.own_username)
-            {
-                self.retain_control_raw(account, command, receipt)?;
-                self.apply_partial_thread_read(
-                    account,
-                    &read,
-                    receipt,
-                    super::read_control::PartialThreadRead::Entry,
-                )?;
-                // Linux 4.1.13.26: the entry worker returns for its built-in
-                // exclusions before doing anything, and for a group or a peer
-                // the shipped classifier leaves unclassified it only clears
-                // unread through the notification time. Classified peers can
-                // create a session row, and `notifymessage`-style aggregates
-                // and hidden sessions get an unread clear this writer skips,
-                // so those stay blocked.
-                if let Some(classification) = self.entry_read_completes(account, &read, receipt)? {
-                    self.store.append_event_once(
-                        account,
-                        &format!("control-no-local-effect:{receipt}"),
-                        "account.control_observed",
-                        &json!({"commandId":5,"messageType":51,"operationIds":[2],"classification":classification,"projection":"no_further_effect","policy":"linux_4_1_13_26","origin":origin}),
-                    )?;
-                    self.store.put_runtime(account, receipt, b"1")?;
-                    return Ok(());
-                }
-            }
-            if let Some(read) =
-                super::read_control::parse_remote_thread_exit_read(&message, &state.own_username)
-            {
-                self.retain_control_raw(account, command, receipt)?;
-                self.apply_partial_thread_read(
-                    account,
-                    &read,
-                    receipt,
-                    super::read_control::PartialThreadRead::Exit,
-                )?;
-                // Session exit has additional observer and auto-dismiss
-                // behavior. Retain the full command as blocked below, even
-                // after its independently journaled unread component is done.
-            }
-            if let Some(control) =
-                super::status_control::parse_no_local_effect_status(&message, &state.own_username)
-            {
-                self.retain_control_raw(account, command, receipt)?;
-                self.store.append_event_once(
-                    account,
-                    &format!("control-no-local-effect:{receipt}"),
-                    "account.control_observed",
-                    &json!({"commandId":5,"messageType":51,"operationIds":control.operation_ids(),"classification":control.classification(),"projection":"no_local_effect","policy":"linux_4_1_13_26","origin":origin}),
-                )?;
-                self.store.put_runtime(account, receipt, b"1")?;
-                return Ok(());
-            }
-            if let Some(control) =
-                super::system_control::parse_no_local_effect_system(&message, &state.own_username)
-            {
-                self.retain_control_raw(account, command, receipt)?;
-                self.store.append_event_once(
-                    account,
-                    &format!("control-no-local-effect:{receipt}"),
-                    "account.control_observed",
-                    &json!({"commandId":5,"messageType":10002,"classification":control.classification(),"projection":"no_local_effect","policy":"linux_4_1_13_26","origin":origin}),
-                )?;
-                self.store.put_runtime(account, receipt, b"1")?;
-                return Ok(());
-            }
-            if let Some(control) = crate::payments::parse_control(&message) {
-                self.retain_control_raw(account, command, receipt)?;
-                match self.apply_payment_control(
-                    account,
-                    &message,
-                    control,
-                    &state.own_username,
-                    receipt,
-                    origin,
-                )? {
-                    crate::payments::PaymentOutcome::Done => {
-                        self.store.put_runtime(account, receipt, b"1")?;
-                        return Ok(());
-                    }
-                    crate::payments::PaymentOutcome::Notice(content) => {
-                        // Saved below like a system notice, under the control's
-                        // own message identity.
-                        message.message_type = 10000;
-                        message.content = content.into_bytes();
-                    }
-                    crate::payments::PaymentOutcome::Unsupported => {}
-                }
-            }
-            if !matches!(
-                message.message_type,
-                1 | 3 | 34 | 42 | 43 | 47 | 48 | 49 | 50 | 62 | 66 | 67 | 10000 | 11000
-            ) {
-                // Skipped as handled; see `SKIPPED_BLOCKERS`.
-                return Err(message_blocker(&message).into());
-            }
+            };
             Some(message)
         } else {
             None
         };
         let options = self.write_options(account, receipt)?;
         let (location, keys) = self.profile_location_keys(account)?;
-        if command.id == 2 {
-            let contact = wechat_protocol::wire::decode_contact_record(&command.payload)?;
-            let fields_applied = format!("contact-fields:{receipt}");
-            let mute_applied = format!("contact-mute:{receipt}");
-            let pin_applied = format!("contact-pin:{receipt}");
-            if self.store.runtime(account, &fields_applied)?.is_none() {
-                self.invalidate_contact_pinning(account, &contact, receipt)?;
-                if self.contact_pin_superseded(account, &contact, receipt)? {
-                    // A newer revision of this contact exists, so this
-                    // record's values may be stale. Don't apply them or hold
-                    // the batch: acknowledge it and look the contact up in
-                    // the background for its current state.
-                    return self.acknowledge_contact_with_lookup(
-                        account,
-                        command,
-                        receipt,
-                        origin,
-                        &contact.username,
-                        "contact_pin_projection_superseded",
-                    );
-                }
-                self.invalidate_contact_privacy(account, &contact, receipt)?;
-            }
-            if self.store.runtime(account, &fields_applied)?.is_none()
-                && self.store.runtime(account, &mute_applied)?.is_none()
-            {
-                self.invalidate_contact_notifications(account, &contact, receipt)?;
-            }
-            let controlled = match wechat_protocol::controlled_contact_fields(&contact.raw) {
-                Ok(controlled) => controlled,
-                Err(_) => {
-                    // Controls this build can't read (an unknown field ID or
-                    // a malformed list) leave it unknown which fields they
-                    // cover, so none of this record is applied. Its uncertain
-                    // state stays marked above; an exact lookup supplies the
-                    // contact's current values in the background instead of
-                    // holding the batch. A group still gets its refresh.
-                    if contact.username.ends_with("@chatroom") {
-                        self.queue_incoming_group(account, &contact, receipt, origin)?;
-                    }
-                    return self.acknowledge_contact_with_lookup(
-                        account,
-                        command,
-                        receipt,
-                        origin,
-                        &contact.username,
-                        "contact_update_control_unreadable",
-                    );
-                }
-            };
-            let mute = super::metadata::contact_mute_patch(&contact)?;
-            let pin = super::metadata::contact_pin_patch(&contact)?;
-            let wire = wechat_protocol::protobuf::decode(&contact.raw)?;
-            let partial_mask = match wechat_protocol::protobuf::optional(&wire, 7)? {
-                Some(wechat_protocol::protobuf::Value::Varint(n)) => *n != u64::from(u32::MAX),
-                None => false,
-                _ => true,
-            };
-            if self.store.runtime(account, &fields_applied)?.is_none() {
-                let patch = self.upstream.contact_patch(&contact)?;
-                // The business-account writer needs a contact type of 0 to 4
-                // (from this record, else the saved row). Without one it
-                // refuses on every retry, so skip the record, with its raw
-                // bytes kept, before anything of it is written. The verify
-                // bit it also needs is the one that made this a business
-                // record. Any other refusal still blocks.
-                if crate::business_contacts::business_contact_patch(&contact)?.is_some()
-                    && !self.business_contact_type_known(account, &contact.username, &patch)?
-                {
-                    let mut blocked = command_blocker(command);
-                    blocked.classification = "contact_update";
-                    blocked.reason = "business_contact_unwritable";
-                    return self
-                        .skip_unsupported_command(account, command, receipt, origin, &blocked);
-                }
-                let pin_phase = self.store.runtime(account, &pin_applied)?;
-                let mut applied_pin = pin.is_some() && pin_phase.is_some();
-                let mut pin_changed = pin.is_some() && pin_phase.as_deref() == Some(b"changed");
-                if let Some(pinned) = pin {
-                    if !applied_pin {
-                        if let Some(projection) = wechat_profile::apply_contact_pin_patch(
-                            &location,
-                            &keys,
-                            &contact.username,
-                            pinned,
-                            false,
-                            self.contact_pin_time(account, receipt, None)?,
-                            &options,
-                        )? {
-                            pin_changed = projection.changed;
-                            self.store.put_runtime(
-                                account,
-                                &pin_applied,
-                                if pin_changed {
-                                    b"changed"
-                                } else {
-                                    b"unchanged"
-                                },
-                            )?;
-                            applied_pin = true;
-                        }
-                    }
-                }
-                if let Some(business) = crate::business_contacts::business_contact_patch(&contact)?
-                {
-                    wechat_profile::apply_contact_business_patch(
-                        &location, &keys, &patch, &business, &options,
-                    )?;
-                } else {
-                    wechat_profile::apply_contact_patch(&location, &keys, &patch, &options)?;
-                }
-                let mut applied_mute = false;
-                if let Some(muted) = mute {
-                    if self.store.runtime(account, &mute_applied)?.is_none()
-                        && wechat_profile::apply_contact_mute_patch(
-                            &location,
-                            &keys,
-                            &contact.username,
-                            muted,
-                            &options,
-                        )?
-                        .is_some()
-                    {
-                        // This receipt records application, not a second copy
-                        // of the preference. Legacy pending contact phases must
-                        // never replay an old mute over a later refresh.
-                        self.store.put_runtime(account, &mute_applied, b"1")?;
-                        applied_mute = true;
-                    }
-                }
-                self.settle_contact_privacy_projection(account, &contact, &patch, receipt)?;
-                let member = match patch.fields.get("flag") {
-                    Some(SqlValue::Integer(value)) => value.parse::<u64>().ok().map(|v| v & 1 != 0),
-                    _ => None,
-                };
-                if let Some(member) = member {
-                    self.settle_contact_relationship(account, &contact.username, member, receipt)?;
-                }
-                self.settle_contact_notifications(
-                    account,
-                    &contact,
-                    &patch,
-                    applied_mute,
-                    receipt,
-                )?;
-                self.settle_contact_pinning(account, &contact, &patch, applied_pin, receipt)?;
-                if pin_changed {
-                    self.store.append_event_once(
-                        account,
-                        &format!("contact-pin-event:{receipt}"),
-                        "thread.updated",
-                        &json!({"threadId":contact.username,"pinned":pin,"source":"remote_sync","origin":origin}),
-                    )?;
-                }
-                if contact.username.ends_with("@chatroom") {
-                    // Explicit native contact metadata establishes catalog presence.
-                    // Missing owner/roster fields remain NULL/preserved; a group seen
-                    // only in an AddMsg does not create this catalog row.
-                    wechat_profile::apply_group_patch(
-                        &location,
-                        &keys,
-                        &wechat_profile::GroupProjection {
-                            username: contact.username.clone(),
-                            fields: RawFields::new(),
-                            detail_fields: None,
-                            members: vec![],
-                            complete_roster: false,
-                        },
-                        &options,
-                    )?;
-                }
-                self.store.append_event_once(
-                    account,
-                    &format!("contact:{receipt}"),
-                    "contacts.updated",
-                    &json!({"contactId":contact.username,"origin":origin}),
-                )?;
-                if contact.username.ends_with("@chatroom") {
-                    self.mark_group_revision(account, &contact.username, receipt)?;
-                    self.store.append_event_once(account,&format!("group-fields:{receipt}"),"group.updated",&json!({"groupId":contact.username,"origin":origin,"source":"remote_sync","profileProjection":"partial"}))?;
-                }
-                self.store.put_runtime(account, &fields_applied, b"1")?;
-            }
-            // A queued group refresh writes the group's details by itself
-            // when it succeeds (`refresh_incoming_groups`); this command
-            // doesn't wait for it, and a refresh that gave up doesn't hold it.
-            if contact.username.ends_with("@chatroom") {
-                self.queue_incoming_group(account, &contact, receipt, origin)?;
-            }
-            let known_partial_mask = match wechat_protocol::protobuf::optional(&wire, 7)? {
-                Some(wechat_protocol::protobuf::Value::Varint(0x200)) => {
-                    mute.is_some() && self.store.runtime(account, &mute_applied)?.is_some()
-                }
-                Some(wechat_protocol::protobuf::Value::Varint(0x800)) => {
-                    pin.is_some() && self.store.runtime(account, &pin_applied)?.is_some()
-                }
-                Some(wechat_protocol::protobuf::Value::Varint(0xa00)) => {
-                    mute.is_some()
-                        && pin.is_some()
-                        && self.store.runtime(account, &mute_applied)?.is_some()
-                        && self.store.runtime(account, &pin_applied)?.is_some()
-                }
-                _ => false,
-            };
-            let unresolved_mask = partial_mask && !known_partial_mask;
-            if !controlled.is_empty() || unresolved_mask {
-                // Its other fields are saved above. Controlled fields, or an
-                // unresolved partial mask, aren't applied: the official client
-                // orders them against a stored field version agent-wechat
-                // doesn't map yet. An exact lookup refreshes the record in the
-                // background (a controlled remark included) instead of holding
-                // this batch; a controlled flag keeps its saved value.
-                // Uncertain notification and pin state stays marked
-                // unresolved, keeping notifications suppressed, until a newer
-                // known update settles it.
-                self.queue_remark_refresh(account, &contact.username, receipt)?;
-            }
-            self.store.put_runtime(account, receipt, b"1")?;
-            return Ok(());
-        }
-        let message = parsed.context("missing_parsed_message")?;
-        let (sender, body) = envelope(&message)?;
-        identity(&sender)?;
-        let sid = message
-            .server_message_id
-            .as_deref()
-            .context("missing_message_server_identity")?;
-        let recall = self.store.recall_marker(account, &message.peer, sid)?;
-        if let Some(marker) = recall
-            .as_ref()
-            .filter(|marker| !marker.awaits_sync_command())
-        {
-            if wechat_profile::find_projected_message(
-                &location,
-                &keys,
-                &message.peer,
-                sid,
-                &options,
-            )?
-            .is_some()
-            {
-                self.project_recall_marker(account, marker, receipt)?;
-                self.store.put_runtime(account, receipt, b"1")?;
-                return Ok(());
-            }
-        }
-        let incoming_voice = if message.message_type == 34 {
-            std::str::from_utf8(&message.content)
-                .ok()
-                .and_then(|text| crate::media::voice::parse_voice_xml(text, Some(&message.peer)))
-        } else {
-            None
+        let target = commands::ProfileTarget {
+            location: &location,
+            keys: &keys,
+            options: &options,
         };
-        let planned_sort = match wechat_profile::choose_message_sort_sequence(
-            &location,
-            &keys,
-            &message.peer,
-            sid,
-            message.created_at as i64,
-            &options,
-        ) {
-            Ok(sort) => sort,
-            // The profile already holds this server message, saved with a
-            // different time. Allow streaming voice updates (endflag=0 -> 1)
-            // and their crash-recovery or duplicate replays through; otherwise
-            // finish without holding the batch while keeping its raw bytes.
-            Err(wechat_profile::ProfileError::InvalidMetadata) => {
-                let Some(existing_id) = wechat_profile::find_projected_message(
-                    &location,
-                    &keys,
-                    &message.peer,
-                    sid,
-                    &options,
-                )?
-                else {
-                    return Err(wechat_profile::ProfileError::InvalidMetadata.into());
-                };
-                let expected_text = std::str::from_utf8(&message.content).ok();
-                let voice_update_candidate = message.message_type == 34
-                    && incoming_voice.is_some()
-                    && self
-                        .profile_reader(account)
-                        .and_then(|reader| {
-                            reader
-                                .message(&existing_id, Some(&state.own_username))
-                                .map_err(anyhow::Error::from)
-                        })
-                        .is_ok_and(|stored| {
-                            if stored.message_type != 34
-                                || stored.sender.as_deref().is_some_and(|s| s != sender)
-                            {
-                                return false;
-                            }
-                            let stored_streaming = stored
-                                .content
-                                .text
-                                .as_deref()
-                                .and_then(|t| {
-                                    crate::media::voice::parse_voice_xml(t, Some(&message.peer))
-                                })
-                                .is_some_and(|v| v.end_flag == Some(0));
-                            let incoming_streaming = incoming_voice
-                                .as_ref()
-                                .is_some_and(|v| v.end_flag == Some(0));
-                            let same_finalized = !stored_streaming
-                                && !incoming_streaming
-                                && expected_text.is_some()
-                                && stored.content.text.as_deref() == expected_text;
-                            stored_streaming || incoming_streaming || same_finalized
-                        });
-                if voice_update_candidate {
-                    0
-                } else {
-                    let blocked = ProjectionBlocked {
-                        command_id: command.id,
-                        message_type: Some(message.message_type),
-                        classification: "message",
-                        operation_ids: vec![],
-                        system_kind: None,
-                        peer_kind: None,
-                        reason: "message_already_in_profile",
-                    };
-                    return self
-                        .skip_unsupported_command(account, command, receipt, origin, &blocked);
-                }
-            }
-            Err(error) => return Err(error.into()),
-        };
-        let (stored_fields, summary) = fields(&message, body, planned_sort)?;
-        // Minimal cached identities do not manufacture friendship flags, owner,
-        // nickname, membership or a contact/group catalog entry from remote names.
-        for name in [&message.peer, &sender, &message.from, &message.to] {
-            identity(name)?;
-            wechat_profile::apply_contact_patch(
-                &location,
-                &keys,
-                &ContactProjection {
-                    username: name.clone(),
-                    fields: RawFields::new(),
-                },
-                &options,
-            )?;
+        if matches!(command.id, 2 | 17) {
+            return self.apply_contact_command(step, target);
         }
-        let existing =
-            wechat_profile::find_projected_message(&location, &keys, &message.peer, sid, &options)?;
-        let own_phase = format!("{receipt}:message-started");
-        let started = self.store.runtime(account, &own_phase)?.is_some();
-        let voice_phase = format!("{receipt}:voice-updated");
-        let voice_updated_by_intent = self.store.runtime(account, &voice_phase)?.is_some();
-        let expected_local_type = match stored_fields.get("local_type") {
-            Some(SqlValue::Integer(n)) => n.clone(),
-            _ => bail!("invalid_stored_message_type"),
-        };
-        let incoming_big_xml =
-            message.message_type == 49 && expected_local_type == ((40u64 << 32) | 49).to_string();
-        let mut already_expanded = false;
-        let mut voice_stream_updated = false;
-        let mut voice_stream_replay = false;
-        let mut already_finalized_voice = false;
-        let (source, created_by_intent) = if let Some(id) = existing {
-            let stored = self
-                .profile_reader(account)?
-                .message(&id, Some(&state.own_username))?;
-            let expected = std::str::from_utf8(&message.content)?;
-            already_expanded = if incoming_big_xml && stored.message_type == 49 {
-                let stored_subtype = stored
-                    .local_type
-                    .parse::<u64>()
-                    .ok()
-                    .map(|v| v >> 32)
-                    .unwrap_or(0);
-                let stub_inner = std::str::from_utf8(body)
-                    .ok()
-                    .and_then(super::big_xml::parse_stub)
-                    .and_then(|s| s.real_inner_type);
-                stored_subtype > 0
-                    && stored_subtype != 40
-                    && stub_inner.is_none_or(|inner| inner as u64 == stored_subtype)
-            } else {
-                false
-            };
-            if stored.sender.as_deref().is_some_and(|s| s != sender) {
-                bail!("message_sender_conflict")
-            }
-            if message.message_type == 34
-                && stored.message_type == 34
-                && stored.local_type == expected_local_type
-                && incoming_voice.is_some()
-            {
-                let stored_voice = stored.content.text.as_deref().and_then(|text| {
-                    crate::media::voice::parse_voice_xml(text, Some(&message.peer))
-                });
-                let stored_streaming = stored_voice.as_ref().is_some_and(|v| v.end_flag == Some(0));
-                let incoming_streaming = incoming_voice
-                    .as_ref()
-                    .is_some_and(|v| v.end_flag == Some(0));
-                if stored_streaming && stored.content.text.as_deref() != Some(expected) {
-                    // Persist before mutating `message_0.db` so a crash-recovery replay of
-                    // this receipt still queues media download and emits `message.updated`.
-                    self.store.put_runtime(account, &voice_phase, b"1")?;
-                    wechat_profile::apply_voice_message_update(
-                        &location,
-                        &keys,
-                        &message.peer,
-                        sid,
-                        expected,
-                        &options,
-                    )?;
-                    voice_stream_updated = true;
-                } else if !stored_streaming && incoming_streaming {
-                    // Out-of-order replay of a streaming chunk after finalization.
-                    already_finalized_voice = true;
-                } else if !stored_streaming
-                    && !incoming_streaming
-                    && stored.content.text.as_deref() == Some(expected)
-                {
-                    if voice_updated_by_intent {
-                        voice_stream_updated = true;
-                    } else {
-                        voice_stream_replay = true;
-                    }
-                }
-            }
-            let semantic_echo_matches = stored.local_type == expected_local_type
-                && stored.content.text.as_deref().is_some_and(|existing| {
-                    crate::contact_cards::contact_card_echo_matches(
-                        i64::from(message.message_type),
-                        &message.peer,
-                        stored.sender.as_deref(),
-                        existing,
-                        Some(&sender),
-                        expected,
-                    ) || (message.message_type == 48
-                        && crate::runtime::forwards::location_echo_matches(
-                            &message.peer,
-                            stored.sender.as_deref(),
-                            existing,
-                            Some(&sender),
-                            expected,
-                        ))
-                        || (message.message_type == 49
-                            && crate::runtime::forwards::app_msg_echo_matches(
-                                &message.peer,
-                                stored.sender.as_deref(),
-                                existing,
-                                Some(&sender),
-                                expected,
-                            ))
-                });
-            if !voice_stream_updated
-                && !already_finalized_voice
-                && !voice_stream_replay
-                && (stored.create_time != message.created_at as i64
-                    || (!already_expanded
-                        && !semantic_echo_matches
-                        && (stored.content.text.as_deref() != Some(expected)
-                            || stored.local_type != expected_local_type)))
-            {
-                bail!("message_identity_conflict")
-            }
-            (id, started)
-        } else {
-            // Persist before the first profile transaction. A retry can distinguish its
-            // own interrupted row from an independently imported native observation.
-            self.store.put_runtime(account, &own_phase, b"1")?;
-            let applied = wechat_profile::apply_message_projection(
-                &location,
-                &keys,
-                &MessageProjection {
-                    peer: message.peer.clone(),
-                    sender: sender.clone(),
-                    from: message.from.clone(),
-                    to: message.to.clone(),
-                    server_message_id: sid.into(),
-                    fields: stored_fields,
-                    packed_other_fields: vec![88, 0],
-                },
-                &options,
-            )?;
-            (applied.source_id, true)
-        };
-        if let Some(marker) = recall.as_ref() {
-            self.project_recall_marker(account, marker, receipt)?;
-            wechat_profile::apply_message_session_projection(
-                &location,
-                &keys,
-                &MessageSessionProjection {
-                    source: source.clone(),
-                    peer: message.peer.clone(),
-                    summary: self.projected_sync_recall_preview(account, marker)?,
-                    outgoing: message.outgoing,
-                    unread: false,
-                    sender: None,
-                    sender_display: None,
-                    created_by_this_intent: created_by_intent,
-                },
-                &options,
-            )?;
-            let id = crate::message_id(&source)?;
-            self.store.append_event_once(account,&format!("message:{id}"),"message.committed",&json!({"messageId":id,"threadId":message.peer,"origin":origin,"direction":if message.outgoing{"outgoing"}else{"incoming"}}))?;
-            self.store.put_runtime(account, receipt, b"1")?;
-            return Ok(());
-        }
-        let voice_cancelled = message.message_type == 34
-            && incoming_voice
-                .as_ref()
-                .is_some_and(|v| v.cancel_flag == Some(1));
-        let voice_streaming = message.message_type == 34
-            && incoming_voice
-                .as_ref()
-                .is_some_and(|v| v.end_flag == Some(0) && v.cancel_flag != Some(1));
-        let voice_incomplete = voice_streaming || voice_cancelled;
-        if message.message_type == 34
-            && !voice_incomplete
-            && !already_finalized_voice
-            && !message.inline_data.is_empty()
-        {
-            let voice_format = incoming_voice.as_ref().and_then(|v| v.voice_format);
-            let advertised = incoming_voice.as_ref().and_then(|v| v.length).unwrap_or(0);
-            if crate::media::voice::is_usable_inline_voice(
-                &message.inline_data,
-                advertised,
-                voice_format,
-            ) {
-                let normalized = crate::media::voice::normalize_encoded_voice(
-                    message.inline_data.clone(),
-                    voice_format,
-                );
-                wechat_profile::cache_voice_projection(
-                    &location,
-                    &keys,
-                    &source,
-                    &message.peer,
-                    &normalized,
-                    &options,
-                )?;
-            }
-        }
-        if !already_expanded {
-            wechat_profile::apply_message_session_projection(
-                &location,
-                &keys,
-                &MessageSessionProjection {
-                    source: source.clone(),
-                    peer: message.peer.clone(),
-                    summary,
-                    outgoing: message.outgoing,
-                    unread: origin != "profile_import",
-                    sender: Some(sender.clone()),
-                    sender_display: None,
-                    created_by_this_intent: created_by_intent,
-                },
-                &options,
-            )?;
-        }
-        let id = crate::message_id(&source)?;
-        let mut defer_commit = false;
-        if incoming_big_xml && !already_expanded && origin != "profile_import" {
-            defer_commit =
-                self.queue_big_xml_expansion(account, &message, body, &sender, &id, origin)?;
-        }
-        let streaming_key = streaming_voice_key(&id);
-        if voice_streaming && !already_finalized_voice && origin != "profile_import" {
-            let now = chrono::Utc::now().timestamp();
-            let recent_for_deferral = origin == "live"
-                || now.saturating_sub(message.created_at as i64) < STREAMING_VOICE_SETTLE_SECS;
-            if recent_for_deferral {
-                // Defer `message.committed` for up to STREAMING_VOICE_SETTLE_SECS while
-                // waiting for `endflag="1"` (or `cancelflag="1"`). If no final update
-                // arrives, `settle_stale_streaming_voices` emits `message.committed`
-                // and exposes any pending asset once the bounded window expires.
-                if let Some(raw) = self.store.runtime(account, &streaming_key)? {
-                    if let Ok(existing) = serde_json::from_slice::<PendingStreamingVoice>(&raw) {
-                        if !existing.settled && now < existing.settle_after {
-                            defer_commit = true;
-                        }
-                    }
-                } else {
-                    let pending = PendingStreamingVoice {
-                        message_id: id.clone(),
-                        thread_id: message.peer.clone(),
-                        origin: origin.to_string(),
-                        direction: if message.outgoing {
-                            "outgoing".into()
-                        } else {
-                            "incoming".into()
-                        },
-                        settle_after: now.saturating_add(STREAMING_VOICE_SETTLE_SECS),
-                        settled: false,
-                    };
-                    self.store.put_runtime(
-                        account,
-                        &streaming_key,
-                        &serde_json::to_vec(&pending)?,
-                    )?;
-                    defer_commit = true;
-                }
-            }
-        } else if message.message_type == 34 {
-            self.store.clear_runtime(account, &streaming_key)?;
-        }
-        if download_media
-            && !defer_commit
-            && !voice_cancelled
-            && !already_finalized_voice
-            && matches!(message.message_type, 3 | 34 | 43 | 47 | 49)
-            && origin != "profile_import"
-        {
-            self.queue_received_media(account, &id)?;
-        }
-        if !defer_commit {
-            self.store.append_event_once(account,&format!("message:{id}"),"message.committed",&json!({"messageId":id,"threadId":message.peer,"origin":origin,"direction":if message.outgoing{"outgoing"}else{"incoming"}}))?;
-            if voice_stream_updated {
-                let version = crate::media::digest(&message.content);
-                self.store.append_event_once(account,&format!("voice-updated:{id}:{version}"),"message.updated",&json!({"messageId":id,"threadId":message.peer,"origin":origin,"direction":if message.outgoing{"outgoing"}else{"incoming"}}))?;
-            }
-        }
-        self.record_payment_message(
-            account,
-            &message,
-            &sender,
-            body,
-            &state.own_username,
-            receipt,
-            origin,
-        )?;
-        self.store.put_runtime(account, receipt, b"1")?;
-        Ok(())
+        let message = parsed.context(codes::MISSING_PARSED_MESSAGE)?;
+        self.apply_message_command(step, target, &state, message, download_media)
     }
 
     /// Whether a streaming type-34 voice message (`endflag="0"`) is still inside its
@@ -1497,13 +681,12 @@ impl Core {
                 self.store.append_event_once(
                     account,
                     &format!("message:{}", pending.message_id),
-                    "message.committed",
-                    &json!({
-                        "messageId": pending.message_id,
-                        "threadId": pending.thread_id,
-                        "origin": pending.origin,
-                        "direction": pending.direction,
-                    }),
+                    &crate::MessageCommittedEvent {
+                        direction: pending.direction,
+                        message_id: pending.message_id.clone(),
+                        origin: pending.origin.clone(),
+                        thread_id: pending.thread_id.clone(),
+                    },
                 )?;
                 settled += 1;
             }
@@ -1571,7 +754,7 @@ struct PendingStreamingVoice {
     message_id: String,
     thread_id: String,
     origin: String,
-    direction: String,
+    direction: crate::MessageDirection,
     settle_after: i64,
     #[serde(default)]
     settled: bool,
@@ -1626,15 +809,6 @@ mod tests {
             assert!(!contact_absent(&reader, name).unwrap());
         }
         assert_eq!(std::fs::read(path).unwrap(), before);
-        use wechat_protocol::protobuf as p;
-        let payload = p::message(&[
-            p::bytes(1, &p::bytes(1, b"synthetic")),
-            p::uint(2, 0),
-            p::uint(3, 1),
-        ])
-        .unwrap();
-        assert_eq!(deleted_contact_username(&payload).unwrap(), "synthetic");
-        assert!(deleted_contact_username(&p::bytes(1, b"not nested")).is_err());
     }
     #[test]
     fn control_ignored_policy_seals_raw_once_and_never_extends_to_other_commands() {
@@ -1650,14 +824,13 @@ mod tests {
             core.retain_ignored_sync_control("one", &command, "receipt", "catchup")
                 .unwrap();
         }
+        assert!(store.events("one", 0, 100).unwrap().is_empty());
         assert_eq!(
-            store
-                .events("one", 0, 100)
-                .unwrap()
-                .iter()
-                .filter(|e| e.kind == "account.control_observed")
-                .count(),
-            1
+            core.sync_counts().get(&crate::SyncWork::ControlObserved {
+                projection: crate::ControlProjection::NotApplicable,
+                classification: "native_dispatcher_ignored",
+            }),
+            Some(&2)
         );
         let raw = store
             .runtime("one", "sync-control:receipt")
@@ -1813,22 +986,6 @@ mod tests {
         );
     }
     #[test]
-    fn projected_call_preview_uses_typed_display_text_with_a_plain_fallback() {
-        let mut message = example();
-        message.message_type = 50;
-        message.content =
-            b"member:\n<voipmsg><VoIPBubbleMsg><msg>Call ended</msg></VoIPBubbleMsg></voipmsg>"
-                .to_vec();
-        let (_, body) = envelope(&message).unwrap();
-        let (_, summary) = fields(&message, body, 100000).unwrap();
-        assert_eq!(summary, "[语音/视频通话] Call ended");
-
-        message.content = b"member:\n<unknown/>".to_vec();
-        let (_, body) = envelope(&message).unwrap();
-        let (_, summary) = fields(&message, body, 100000).unwrap();
-        assert_eq!(summary, "[语音/视频通话]");
-    }
-    #[test]
     fn malformed_group_or_app_metadata_and_unmapped_sequence_fail() {
         let mut message = example();
         message.content = b"<msg/>".to_vec();
@@ -1878,7 +1035,7 @@ impl Core {
         let (text, source_xml) = text_source;
         identity(destination)?;
         if text.is_empty() || text.len() > 64 * 1024 || source_xml.len() > 256 * 1024 {
-            bail!("invalid_accepted_text")
+            bail!(codes::INVALID_ACCEPTED_TEXT)
         }
         let options = self.write_options(account, receipt)?;
         let (location, keys) = self.profile_location_keys(account)?;
@@ -1918,7 +1075,7 @@ impl Core {
                             Some(&state.own_username),
                         ) != crate::mentions(Some(source_xml), Some(&state.own_username))))
             {
-                bail!("accepted_message_identity_conflict")
+                bail!(codes::ACCEPTED_MESSAGE_IDENTITY_CONFLICT)
             }
             source
         } else {
@@ -1974,9 +1131,9 @@ impl Core {
         } else {
             None
         };
-        wechat_profile::apply_message_session_projection(
-            &location,
-            &keys,
+        crate::message_sessions::project_message_session(
+            (&location, &keys, &options),
+            recalled.is_some(),
             &MessageSessionProjection {
                 source: source.clone(),
                 peer: destination.into(),
@@ -1991,20 +1148,26 @@ impl Core {
                 sender_display: None,
                 created_by_this_intent: true,
             },
-            &options,
         )?;
         let id = crate::message_id(&source)?;
-        self.store.append_event_once(account,&format!("message:{id}"),"message.committed",&json!({"messageId":id,"threadId":destination,"origin":"local_send","direction":"outgoing"}))?;
+        let event = crate::MessageCommittedEvent {
+            direction: crate::MessageDirection::Outgoing,
+            message_id: id.clone(),
+            origin: "local_send".into(),
+            thread_id: destination.to_owned(),
+        };
+        self.store
+            .append_event_once(account, &format!("message:{id}"), &event)?;
         self.store.put_runtime(account, receipt, b"1")?;
         Ok(source)
     }
 }
 
 #[cfg(test)]
-mod encrypted_roundtrip {
+pub(crate) mod encrypted_roundtrip {
     use super::*;
     use wechat_protocol::protobuf as p;
-    pub(super) fn state() -> AccountState {
+    pub(crate) fn state() -> AccountState {
         AccountState {
             schema: 1,
             device: DeviceProfile {
@@ -2030,7 +1193,7 @@ mod encrypted_roundtrip {
             short_host: "short.weixin.qq.com".into(),
         }
     }
-    pub(super) fn add(
+    pub(crate) fn add(
         kind: u32,
         from: &str,
         to: &str,
@@ -2069,9 +1232,7 @@ mod encrypted_roundtrip {
         let store = Arc::new(Store::open(&root).unwrap());
         store.create_account("one").unwrap();
         let core = Core::new(store.clone(), None).unwrap();
-        core.configure_profile_format_key(&[9; 16]).unwrap();
-        core.install_login_state("one", &state(), None).unwrap();
-        core.ensure_managed_profile("one", &state()).unwrap();
+        core.test_managed_profile("one", &state()).unwrap();
         let pin = "<msg><location x='12.5' y='-45.25' scale='15' label='Example address' poiname='Example park' maptype='supplied' poiid='example-poi' cityname='retained-extra'/></msg>";
         let group_pin = format!("member:\n{}", pin.replace("Example address", ""));
         let batch = wechat_protocol::wire::SyncBatch {
@@ -2217,9 +1378,7 @@ mod encrypted_roundtrip {
         let store = Arc::new(Store::open(&root).unwrap());
         store.create_account("one").unwrap();
         let core = Core::new(store.clone(), None).unwrap();
-        core.configure_profile_format_key(&[9; 16]).unwrap();
-        core.install_login_state("one", &state(), None).unwrap();
-        core.ensure_managed_profile("one", &state()).unwrap();
+        core.test_managed_profile("one", &state()).unwrap();
         let key_file: Value = serde_json::from_slice(
             &std::fs::read(store.keys_file("one").unwrap().unwrap()).unwrap(),
         )
@@ -2304,13 +1463,22 @@ mod encrypted_roundtrip {
         // An upgrade must be able to finish an original batch that the older
         // implementation retained, without deleting or replacing its bytes.
         store.block_sync("one", "empty-handoff").unwrap();
-        store.append_event_once("one", &format!("control-observed:{receipt}"), "account.control_observed", &json!({"control":{"commandId":5,"messageType":51,"operationIds":[11]},"projection":"blocked"})).unwrap();
         assert!(store.pending_cursor_projection("one").unwrap());
+        let checkpoints = || {
+            core.sync_counts()
+                .get(&crate::SyncWork::ProfileCheckpoint)
+                .copied()
+        };
+        let published = checkpoints().unwrap_or_default();
         let result = core.recover_projection("one").unwrap();
+        // Recovery publishes the sync position exactly once.
+        assert_eq!(checkpoints(), Some(published + 1));
         assert_eq!(result["projectedCommands"], 11);
         assert_eq!(result["pendingCommands"], 0);
         assert_eq!(store.pending_sync_count("one").unwrap(), 0);
         assert!(!store.pending_cursor_projection("one").unwrap());
+        // Sealed with a fresh nonce, so a second publication would change it.
+        let projected = store.runtime("one", "projected-cursor").unwrap().unwrap();
         for (index, command) in batch.commands.iter().enumerate() {
             let receipt = format!("projected:empty-handoff:{index}");
             assert!(store.runtime("one", &receipt).unwrap().is_some());
@@ -2365,53 +1533,35 @@ mod encrypted_roundtrip {
             .unwrap();
         }
         let events = store.events("one", 0, 100).unwrap();
-        let observed: Vec<_> = events
+        assert!(events.is_empty());
+        let no_local = |classification: &'static str| {
+            core.sync_counts()
+                .get(&crate::SyncWork::ControlObserved {
+                    projection: crate::ControlProjection::NoLocalEffect,
+                    classification,
+                })
+                .copied()
+                .unwrap_or(0)
+        };
+        let total_no_local: u64 = core
+            .sync_counts()
             .iter()
-            .filter(|event| {
-                event.kind == "account.control_observed"
-                    && event.data["projection"] == "no_local_effect"
+            .filter_map(|(work, count)| match work {
+                crate::SyncWork::ControlObserved {
+                    projection: crate::ControlProjection::NoLocalEffect,
+                    ..
+                } => Some(*count),
+                _ => None,
             })
-            .collect();
-        assert_eq!(observed.len(), 11);
-        assert_eq!(observed[0].data["operationIds"], json!([11]));
+            .sum();
+        assert_eq!(total_no_local, 11);
+        assert_eq!(no_local("empty_handoff_master_list"), 1);
+        assert_eq!(no_local("wechat_out_without_handler"), 1);
+        assert_eq!(no_local("update_wxa_usage_list_without_handler"), 1);
+        assert_eq!(no_local("delete_messages_without_handler"), 1);
         assert_eq!(
-            observed[0].data["classification"],
-            "empty_handoff_master_list"
-        );
-        assert_eq!(observed[1].data["operationIds"], json!([23]));
-        assert_eq!(
-            observed[8].data["classification"],
-            "wechat_out_without_handler"
-        );
-        assert_eq!(
-            observed[9].data["classification"],
-            "update_wxa_usage_list_without_handler"
-        );
-        assert_eq!(
-            observed[10].data["classification"],
-            "delete_messages_without_handler"
-        );
-        assert_eq!(observed[10].data["operationIds"], json!([9]));
-        for event in observed {
-            let value = event.data.to_string();
-            assert!(
-                !value.contains("synthetic_self")
-                    && !value.contains("packageId")
-                    && !value.contains("synthetic-device")
-                    && !value.contains("private-")
-                    && !value.contains("<arg")
-            );
-        }
-        assert!(!events.iter().any(|event| matches!(
-            event.kind.as_str(),
-            "message.committed" | "thread.read-state"
-        )));
-        assert_eq!(
-            events
-                .iter()
-                .filter(|event| event.kind == "sync.committed")
-                .count(),
-            1
+            store.runtime("one", "projected-cursor").unwrap(),
+            Some(projected)
         );
         let conflicting = add(
             51,
@@ -2434,9 +1584,7 @@ mod encrypted_roundtrip {
         let store = Arc::new(Store::open(&temporary.path().join("data")).unwrap());
         store.create_account("one").unwrap();
         let core = Core::new(store.clone(), None).unwrap();
-        core.configure_profile_format_key(&[9; 16]).unwrap();
-        core.install_login_state("one", &state(), None).unwrap();
-        core.ensure_managed_profile("one", &state()).unwrap();
+        core.test_managed_profile("one", &state()).unwrap();
         let batch = wechat_protocol::wire::SyncBatch {
             code: 0,
             flags: 0,
@@ -2461,9 +1609,7 @@ mod encrypted_roundtrip {
             ],
             continuation: false,
         };
-        let result = core
-            .commit_sync_batch("one", batch.clone(), "fixture", "fixture")
-            .unwrap();
+        let result = core.commit_sync_batch("one", batch.clone()).unwrap();
         // 4 no-effect controls, 8 skipped as handled, 1 message.
         assert_eq!(result["projection"]["projectedCommands"], 13);
         assert_eq!(result["projection"]["pendingCommands"], 0);
@@ -2513,9 +1659,7 @@ mod encrypted_roundtrip {
             )],
             ..batch
         };
-        let result = core
-            .commit_sync_batch("one", later, "fixture", "fixture")
-            .unwrap();
+        let result = core.commit_sync_batch("one", later).unwrap();
         assert_eq!(result["projection"]["projectedCommands"], 1);
         assert_eq!(result["projection"]["pendingCommands"], 0);
         assert_eq!(
@@ -2530,18 +1674,21 @@ mod encrypted_roundtrip {
                 .count(),
             2
         );
-        let observed = |projection: &str| {
-            events
+        let observed = |target: crate::ControlProjection| -> u64 {
+            core.sync_counts()
                 .iter()
-                .filter(|event| {
-                    event.kind == "account.control_observed"
-                        && event.data["projection"] == projection
+                .filter_map(|(work, count)| match work {
+                    crate::SyncWork::ControlObserved { projection, .. }
+                        if *projection == target =>
+                    {
+                        Some(*count)
+                    }
+                    _ => None,
                 })
-                .count()
+                .sum()
         };
-        assert_eq!(observed("no_local_effect"), 4);
-        assert_eq!(observed("skipped"), 8);
-        assert_eq!(observed("blocked"), 0);
+        assert_eq!(observed(crate::ControlProjection::NoLocalEffect), 4);
+        assert_eq!(observed(crate::ControlProjection::Skipped), 8);
         assert!(!events
             .iter()
             .any(|event| event.kind == "projection.blocked"));
@@ -2563,9 +1710,7 @@ mod encrypted_roundtrip {
         store.create_account("one").unwrap();
         let core = Core::new(store.clone(), None).unwrap();
         let state = state();
-        core.configure_profile_format_key(&[9; 16]).unwrap();
-        core.install_login_state("one", &state, None).unwrap();
-        core.ensure_managed_profile("one", &state).unwrap();
+        core.test_managed_profile("one", &state).unwrap();
         let keys_path = store.keys_file("one").unwrap().unwrap();
         let key_file: Value = serde_json::from_slice(&std::fs::read(keys_path).unwrap()).unwrap();
         let key = key_file["databases"]
@@ -2763,9 +1908,7 @@ mod encrypted_roundtrip {
         let store = Arc::new(Store::open(&temporary.path().join("data")).unwrap());
         store.create_account("one").unwrap();
         let core = Core::new(store.clone(), None).unwrap();
-        core.configure_profile_format_key(&[9; 16]).unwrap();
-        core.install_login_state("one", &state(), None).unwrap();
-        core.ensure_managed_profile("one", &state()).unwrap();
+        core.test_managed_profile("one", &state()).unwrap();
         // An earlier version left session exit blocking; the other two were
         // applied.
         let exit = add(51, "synthetic_self", "peer",
@@ -2900,9 +2043,7 @@ mod encrypted_roundtrip {
         let store = Arc::new(Store::open(&temporary.path().join("data")).unwrap());
         store.create_account("one").unwrap();
         let core = Core::new(store.clone(), None).unwrap();
-        core.configure_profile_format_key(&[9; 16]).unwrap();
-        core.install_login_state("one", &state(), None).unwrap();
-        core.ensure_managed_profile("one", &state()).unwrap();
+        core.test_managed_profile("one", &state()).unwrap();
         let commands = [
             SyncCommand {
                 id: 1,
@@ -2962,19 +2103,18 @@ mod encrypted_roundtrip {
                 .unwrap();
         }
         let events = store.events("one", 0, 100).unwrap();
+        assert!(events.is_empty());
+        let usage = store.storage_usage("one").unwrap();
         assert_eq!(
-            events
+            usage
+                .skipped_controls
                 .iter()
-                .filter(|event| event.kind == "account.control_observed"
-                    && event.data["projection"] == "skipped")
-                .count(),
+                .map(|row| row.commands)
+                .sum::<i64>(),
             4
         );
-        assert!(!events.iter().any(|event| event.kind == "message.committed"));
-        let labels = serde_json::to_string(&store.storage_usage("one").unwrap()).unwrap();
-        for text in [serde_json::to_string(&events).unwrap(), labels] {
-            assert!(!text.contains("private"), "{text}");
-        }
+        let labels = serde_json::to_string(&usage).unwrap();
+        assert!(!labels.contains("private"), "{labels}");
         // A recall in a form this build doesn't accept (here, too many nodes)
         // still holds its batch instead of leaving the message visible.
         let recall = format!(
@@ -3005,9 +2145,7 @@ mod encrypted_roundtrip {
         let store = Arc::new(Store::open(&temporary.path().join("data")).unwrap());
         store.create_account("one").unwrap();
         let core = Core::new(store.clone(), None).unwrap();
-        core.configure_profile_format_key(&[9; 16]).unwrap();
-        core.install_login_state("one", &state(), None).unwrap();
-        core.ensure_managed_profile("one", &state()).unwrap();
+        core.test_managed_profile("one", &state()).unwrap();
         core.apply_sync_command(
             "one",
             &add(1, "peer", "synthetic_self", b"First copy", 950, 100),
@@ -3039,16 +2177,21 @@ mod encrypted_roundtrip {
     }
 
     #[test]
-    fn a_business_record_the_writer_refuses_is_skipped_with_its_bytes_kept() {
+    fn a_business_record_without_flags_is_saved_with_contact_type_0() {
         let temporary = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::open(&temporary.path().join("data")).unwrap());
         store.create_account("one").unwrap();
         let core = Core::new(store.clone(), None).unwrap();
-        core.configure_profile_format_key(&[9; 16]).unwrap();
-        core.install_login_state("one", &state(), None).unwrap();
-        core.ensure_managed_profile("one", &state()).unwrap();
-        // A new business account (verify bit 8) with no contact type: the
-        // business writer needs a type of 0 to 4 and refuses the row.
+        core.test_managed_profile("one", &state()).unwrap();
+        let local_type = || {
+            core.profile_reader("one")
+                .unwrap()
+                .contact("gh_synthetic_business")
+                .unwrap()
+                .local_type
+        };
+        // A new business account (verify bit 8) with no flags: Linux derives
+        // contact type 0, which the business writer accepts.
         let command = SyncCommand {
             id: 2,
             payload: p::message(&[
@@ -3059,24 +2202,12 @@ mod encrypted_roundtrip {
         };
         core.apply_sync_command("one", &command, "projected:biz-fixture:0", "live")
             .unwrap();
-        let label: Value = serde_json::from_slice(
-            &store
-                .runtime("one", "skipped-control:projected:biz-fixture:0")
-                .unwrap()
-                .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(label["reason"], "business_contact_unwritable");
-        let key = "sync-control:projected:biz-fixture:0";
-        assert_eq!(
-            *core
-                .vault
-                .open_record("one", key, &store.runtime("one", key).unwrap().unwrap())
-                .unwrap(),
-            command.payload
-        );
-        // With a full flag the record carries contact type 1, and the business
-        // writer saves it normally.
+        assert!(store
+            .runtime("one", "skipped-control:projected:biz-fixture:0")
+            .unwrap()
+            .is_none());
+        assert_eq!(local_type(), Some(0));
+        // With a full flag the record carries contact type 1.
         let complete = SyncCommand {
             id: 2,
             payload: p::message(&[
@@ -3089,18 +2220,7 @@ mod encrypted_roundtrip {
         };
         core.apply_sync_command("one", &complete, "projected:biz-fixture:1", "live")
             .unwrap();
-        assert!(store
-            .runtime("one", "skipped-control:projected:biz-fixture:1")
-            .unwrap()
-            .is_none());
-        assert_eq!(
-            core.profile_reader("one")
-                .unwrap()
-                .contact("gh_synthetic_business")
-                .unwrap()
-                .local_type,
-            Some(1)
-        );
+        assert_eq!(local_type(), Some(1));
     }
 
     #[test]
@@ -3109,9 +2229,7 @@ mod encrypted_roundtrip {
         let store = Arc::new(Store::open(&temporary.path().join("data")).unwrap());
         store.create_account("one").unwrap();
         let core = Core::new(store.clone(), None).unwrap();
-        core.configure_profile_format_key(&[9; 16]).unwrap();
-        core.install_login_state("one", &state(), None).unwrap();
-        core.ensure_managed_profile("one", &state()).unwrap();
+        core.test_managed_profile("one", &state()).unwrap();
         let control = add(
             10002,
             "weixin",
@@ -3154,9 +2272,7 @@ mod encrypted_roundtrip {
         let store = Arc::new(Store::open(&temporary.path().join("data")).unwrap());
         store.create_account("one").unwrap();
         let core = Core::new(store.clone(), None).unwrap();
-        core.configure_profile_format_key(&[9; 16]).unwrap();
-        core.install_login_state("one", &state(), None).unwrap();
-        core.ensure_managed_profile("one", &state()).unwrap();
+        core.test_managed_profile("one", &state()).unwrap();
         // Nothing blocked: nothing to retry.
         core.retry_blocked_projection("one").await;
         let batch = wechat_protocol::wire::SyncBatch {
@@ -3285,9 +2401,7 @@ mod encrypted_roundtrip {
         let store = Arc::new(Store::open(&temporary.path().join("data")).unwrap());
         store.create_account("one").unwrap();
         let core = Core::new(store.clone(), None).unwrap();
-        core.configure_profile_format_key(&[9; 16]).unwrap();
-        core.install_login_state("one", &state(), None).unwrap();
-        core.ensure_managed_profile("one", &state()).unwrap();
+        core.test_managed_profile("one", &state()).unwrap();
         let key_file: Value = serde_json::from_slice(
             &std::fs::read(store.keys_file("one").unwrap().unwrap()).unwrap(),
         )
@@ -3437,6 +2551,26 @@ mod encrypted_roundtrip {
                     .unwrap(),
             )
             .unwrap();
+        assert_eq!(
+            core.sync_counts()
+                .get(&crate::SyncWork::ControlObserved {
+                    projection: crate::ControlProjection::NoFurtherEffect,
+                    classification: "ordinary_session_entry",
+                })
+                .copied()
+                .unwrap_or(0),
+            if operation == 2 { 2 } else { 0 }
+        );
+        assert_eq!(
+            core.sync_counts()
+                .get(&crate::SyncWork::ControlObserved {
+                    projection: crate::ControlProjection::NoFurtherEffect,
+                    classification: "excluded_session_entry",
+                })
+                .copied()
+                .unwrap_or(0),
+            if operation == 2 { 1 } else { 0 }
+        );
         drop(core);
         let core = Core::new(store.clone(), None).unwrap();
         core.configure_profile_format_key(&[9; 16]).unwrap();
@@ -3475,22 +2609,10 @@ mod encrypted_roundtrip {
                 .count(),
             2
         );
-        assert_eq!(
-            events
-                .iter()
-                .filter(|event| event.kind == "account.control_observed"
-                    && event.data["classification"] == "ordinary_session_entry")
-                .count(),
-            if operation == 2 { 2 } else { 0 }
-        );
-        assert_eq!(
-            events
-                .iter()
-                .filter(|event| event.kind == "account.control_observed"
-                    && event.data["classification"] == "excluded_session_entry")
-                .count(),
-            if operation == 2 { 1 } else { 0 }
-        );
+        assert!(!core
+            .sync_counts()
+            .keys()
+            .any(|work| matches!(work, crate::SyncWork::ControlObserved { .. })));
         // What was skipped outlives the event log, as labels only.
         let record: Value = serde_json::from_slice(
             &store
@@ -3525,13 +2647,8 @@ mod encrypted_roundtrip {
             0
         );
         // With nothing left blocking, recovery saves the sync position.
-        assert_eq!(
-            events
-                .iter()
-                .filter(|event| event.kind == "sync.committed")
-                .count(),
-            1
-        );
+        assert!(!store.pending_cursor_projection("one").unwrap());
+        assert!(store.runtime("one", "projected-cursor").unwrap().is_some());
     }
     #[test]
     #[expect(clippy::too_many_lines)]
@@ -3541,9 +2658,7 @@ mod encrypted_roundtrip {
         store.create_account("one").unwrap();
         let core = Core::new(store.clone(), None).unwrap();
         let state = state();
-        core.configure_profile_format_key(&[9; 16]).unwrap();
-        core.install_login_state("one", &state, None).unwrap();
-        core.ensure_managed_profile("one", &state).unwrap();
+        core.test_managed_profile("one", &state).unwrap();
         let mut commands = vec![];
         for (name, flag) in [
             ("peer", 1),
@@ -3872,9 +2987,7 @@ mod encrypted_roundtrip {
             created_at: 300,
             client_id: 123,
             share: Some(share),
-            quote: None,
-            mentions: None,
-            contact_card: None,
+            ..Default::default()
         };
         let sealed = core
             .vault
@@ -3983,7 +3096,7 @@ impl Core {
             || outgoing_source
                 .is_some_and(|s| message_type != 49 || s.len() > 64 * 1024 || s.contains('\0'))
         {
-            bail!("invalid_accepted_media")
+            bail!(codes::INVALID_ACCEPTED_MEDIA)
         }
         let options = self.write_options(account, receipt)?;
         let (location, keys) = self.profile_location_keys(account)?;
@@ -4054,7 +3167,7 @@ impl Core {
                             != crate::mentions(Some(source), Some(&state.own_username))
                     }))
             {
-                bail!("accepted_media_identity_conflict")
+                bail!(codes::ACCEPTED_MEDIA_IDENTITY_CONFLICT)
             }
             source
         } else {
@@ -4124,9 +3237,9 @@ impl Core {
         } else {
             None
         };
-        wechat_profile::apply_message_session_projection(
-            &location,
-            &keys,
+        crate::message_sessions::project_message_session(
+            (&location, &keys, &options),
+            recalled.is_some(),
             &MessageSessionProjection {
                 source: source.clone(),
                 peer: destination.into(),
@@ -4141,10 +3254,16 @@ impl Core {
                 sender_display: None,
                 created_by_this_intent: true,
             },
-            &options,
         )?;
         let id = crate::message_id(&source)?;
-        self.store.append_event_once(account,&format!("message:{id}"),"message.committed",&json!({"messageId":id,"threadId":destination,"origin":"local_send","direction":"outgoing"}))?;
+        let event = crate::MessageCommittedEvent {
+            direction: crate::MessageDirection::Outgoing,
+            message_id: id.clone(),
+            origin: "local_send".into(),
+            thread_id: destination.to_owned(),
+        };
+        self.store
+            .append_event_once(account, &format!("message:{id}"), &event)?;
         self.store.put_runtime(account, receipt, b"1")?;
         Ok(source)
     }
@@ -4162,673 +3281,5 @@ mod recall_tests;
 mod business_sync_tests;
 
 #[cfg(test)]
-mod automatic_voice_tests {
-    use super::encrypted_roundtrip::{add, state};
-    use super::*;
-    fn fixture() -> (tempfile::TempDir, Arc<Store>, Arc<Core>) {
-        let temporary = tempfile::tempdir().unwrap();
-        let store = Arc::new(Store::open(&temporary.path().join("data")).unwrap());
-        store.create_account("one").unwrap();
-        let core = Core::new(store.clone(), None).unwrap();
-        core.configure_profile_format_key(&[9; 16]).unwrap();
-        core.install_login_state("one", &state(), None).unwrap();
-        core.ensure_managed_profile("one", &state()).unwrap();
-        (temporary, store, core)
-    }
-    fn voice(server: u64) -> SyncCommand {
-        add(
-            34,
-            "peer",
-            "synthetic_self",
-            b"<msg><voicemsg length='32' voicelength='1000'/></msg>",
-            server,
-            100,
-        )
-    }
-    #[test]
-    fn received_media_uses_each_advertised_variant_size_and_keeps_thumbnails_automatic() {
-        let (_temporary, store, core) = fixture();
-        store
-            .set_account_settings(
-                "one",
-                &wechat_store::AccountSettings {
-                    auto_download_max_bytes: 100,
-                },
-            )
-            .unwrap();
-        for (server, kind, content, expected) in [
-            (300, 3, "<msg><img aeskey='09090909090909090909090909090909' cdnmidimgurl='synthetic-standard' length='100' cdnbigimgurl='synthetic-original' hdlength='101' cdnthumburl='synthetic-thumb' cdnthumbaeskey='09090909090909090909090909090909'/></msg>", vec!["standard", "thumbnail"]),
-            (301, 43, "<msg><videomsg aeskey='09090909090909090909090909090909' cdnvideourl='synthetic-video' length='100' cdnrawvideourl='synthetic-original-video' cdnrawvideoaeskey='09090909090909090909090909090909' rawlength='101' cdnthumburl='synthetic-video-thumb' cdnthumbaeskey='09090909090909090909090909090909'/></msg>", vec!["normal", "thumbnail"]),
-            (302, 49, "<msg><appmsg><title>small.txt</title><type>6</type><appattach><totallen>80</totallen><cdnattachurl>synthetic-file</cdnattachurl><aeskey>09090909090909090909090909090909</aeskey></appattach></appmsg></msg>", vec!["original"]),
-            (303, 3, "<msg><img aeskey='09090909090909090909090909090909' cdnmidimgurl='unknown-standard' cdnbigimgurl='unknown-original' cdnthumburl='unknown-thumb' cdnthumbaeskey='09090909090909090909090909090909'/></msg>", vec!["thumbnail"]),
-            (304, 49, "<msg><appmsg><title>unknown.txt</title><type>6</type><appattach><cdnattachurl>unknown-file</cdnattachurl><aeskey>09090909090909090909090909090909</aeskey></appattach></appmsg></msg>", vec![]),
-            (305, 3, "<msg><img aeskey='09090909090909090909090909090909' cdnbigimgurl='small-original' hdlength='100'/></msg>", vec!["original"]),
-            (306, 43, "<msg><videomsg cdnrawvideourl='small-original-video' cdnrawvideoaeskey='09090909090909090909090909090909' rawlength='100'/></msg>", vec!["original"]),
-        ] {
-            core.apply_received_sync_command("one", &add(kind, "peer", "synthetic_self", content.as_bytes(), server, 100), &format!("media-{server}"), "live").unwrap();
-            let mut qualities = store.runtime_prefix("one", "received-media:", 100).unwrap().iter().filter_map(|(_, bytes)| {
-                let pending: Value = serde_json::from_slice(bytes).unwrap();
-                let id = pending["request"]["assetId"].as_str().unwrap();
-                let asset = core.media_asset("one", id).unwrap();
-                let message = core.message("one", asset.message_id.as_deref().unwrap()).unwrap();
-                (message["serverId"].as_str().and_then(|id| id.parse::<u64>().ok()) == Some(server)).then(|| pending["request"]["quality"].as_str().unwrap().to_owned())
-            }).collect::<Vec<_>>();
-            qualities.sort();
-            let mut expected = expected;
-            expected.sort();
-            assert_eq!(qualities, expected, "server {server}");
-        }
-        assert!(store.queued_media_jobs("one").unwrap().is_empty());
-    }
-    #[test]
-    fn lowering_the_limit_before_admission_prevents_a_pending_automatic_transfer() {
-        let (_temporary, store, core) = fixture();
-        core.apply_received_sync_command("one", &add(3, "peer", "synthetic_self", b"<msg><img aeskey='09090909090909090909090909090909' cdnmidimgurl='synthetic-standard' length='100'/></msg>", 300, 100), "lower-limit", "live").unwrap();
-        assert_eq!(
-            store
-                .runtime_prefix("one", "received-media:", 100)
-                .unwrap()
-                .len(),
-            1
-        );
-        store
-            .set_account_settings(
-                "one",
-                &wechat_store::AccountSettings {
-                    auto_download_max_bytes: 0,
-                },
-            )
-            .unwrap();
-        store.put_runtime("one", "desired", b"connected").unwrap();
-        store
-            .put_runtime(
-                "one",
-                "validated-generation",
-                core.ownership_generation.as_bytes(),
-            )
-            .unwrap();
-        assert_eq!(core.admit_received_media("one").unwrap(), 0);
-        assert!(store
-            .runtime_prefix("one", "received-media:", 100)
-            .unwrap()
-            .is_empty());
-        assert!(store.queued_media_jobs("one").unwrap().is_empty());
-    }
-    #[test]
-    fn received_voice_queues_one_bound_playback_download_without_a_client() {
-        let (_temporary, store, core) = fixture();
-        core.apply_received_sync_command("one", &voice(200), "voice-first", "live")
-            .unwrap();
-        core.apply_received_sync_command("one", &voice(200), "voice-replay", "catchup")
-            .unwrap();
-        let queued = store.runtime_prefix("one", "received-voice:", 100).unwrap();
-        assert_eq!(queued.len(), 1);
-        let value: Value = serde_json::from_slice(&queued[0].1).unwrap();
-        assert_eq!(value["request"]["quality"], "normal");
-        let id = value["request"]["assetId"].as_str().unwrap();
-        let asset = core.media_asset("one", id).unwrap();
-        assert_eq!(asset.kind, crate::MediaKind::Voice);
-        assert_eq!(asset.variant, crate::MediaVariant::Normal);
-        assert!(store.queued_media_jobs("one").unwrap().is_empty());
-    }
-    #[test]
-    fn local_repair_profile_import_and_non_voice_messages_do_not_queue_network_work() {
-        let (_temporary, store, core) = fixture();
-        core.apply_sync_command("one", &voice(200), "voice-repair", "live")
-            .unwrap();
-        core.apply_received_sync_command("one", &voice(201), "voice-import", "profile_import")
-            .unwrap();
-        core.apply_received_sync_command(
-            "one",
-            &add(1, "peer", "synthetic_self", b"Text", 202, 100),
-            "text",
-            "live",
-        )
-        .unwrap();
-        assert!(store
-            .runtime_prefix("one", "received-voice:", 100)
-            .unwrap()
-            .is_empty());
-    }
-    #[test]
-    fn automatic_voice_queue_survives_restart_and_cancelled_jobs_are_not_restarted() {
-        let (temporary, store, core) = fixture();
-        core.apply_received_sync_command("one", &voice(200), "voice-first", "live")
-            .unwrap();
-        let queued = store.runtime_prefix("one", "received-voice:", 100).unwrap();
-        let value: Value = serde_json::from_slice(&queued[0].1).unwrap();
-        let asset = value["request"]["assetId"].as_str().unwrap().to_owned();
-        let key = format!("download:{asset}");
-        let (mut row, _) = store
-            .create_media_job(
-                "one",
-                "cancelled-voice",
-                &key,
-                &format!("{:x}", Sha256::digest(asset.as_bytes())),
-                "download",
-                &json!({"assetId":asset}),
-                b"",
-            )
-            .unwrap();
-        row.state = "cancelled".into();
-        row.cancel_requested = true;
-        store.save_media_job("one", &row).unwrap();
-        drop(core);
-        drop(store);
-        let reopened = Arc::new(Store::open(&temporary.path().join("data")).unwrap());
-        let core = Core::new(reopened.clone(), None).unwrap();
-        assert_eq!(
-            reopened
-                .runtime_prefix("one", "received-voice:", 100)
-                .unwrap()
-                .len(),
-            1
-        );
-        reopened
-            .put_runtime("one", "desired", b"connected")
-            .unwrap();
-        reopened
-            .put_runtime(
-                "one",
-                "validated-generation",
-                core.ownership_generation.as_bytes(),
-            )
-            .unwrap();
-        assert_eq!(core.admit_received_media("one").unwrap(), 1);
-        assert!(reopened
-            .events("one", 0, 100)
-            .unwrap()
-            .iter()
-            .any(|event| event.kind == "media.auto-download" && event.data["kind"] == "voice"));
-        assert_eq!(
-            reopened.media_job("one", "cancelled-voice").unwrap().state,
-            "cancelled"
-        );
-        assert!(reopened
-            .runtime_prefix("one", "received-voice:", 100)
-            .unwrap()
-            .is_empty());
-    }
-    #[tokio::test]
-    async fn automatic_voice_waits_for_queue_capacity_and_keeps_the_pending_receipt() {
-        let (_temporary, store, core) = fixture();
-        core.apply_received_sync_command("one", &voice(200), "voice-first", "live")
-            .unwrap();
-        store.put_runtime("one", "desired", b"connected").unwrap();
-        store
-            .put_runtime(
-                "one",
-                "validated-generation",
-                core.ownership_generation.as_bytes(),
-            )
-            .unwrap();
-        for index in 0..100 {
-            store
-                .create_media_job(
-                    "one",
-                    &format!("full-{index}"),
-                    &format!("full-{index}"),
-                    &"0".repeat(64),
-                    "download",
-                    &Value::Null,
-                    b"",
-                )
-                .unwrap();
-        }
-        assert_eq!(core.admit_received_media("one").unwrap(), 0);
-        assert_eq!(
-            store
-                .runtime_prefix("one", "received-voice:", 100)
-                .unwrap()
-                .len(),
-            1
-        );
-        assert_eq!(store.queued_media_jobs("one").unwrap().len(), 100);
-    }
-    #[test]
-    fn recalled_voice_and_disconnected_accounts_never_start_automatic_transfers() {
-        let (_temporary, store, core) = fixture();
-        core.apply_received_sync_command("one", &voice(200), "voice-first", "live")
-            .unwrap();
-        store
-            .put_runtime("one", "desired", b"disconnected")
-            .unwrap();
-        assert_eq!(core.admit_received_media("one").unwrap(), 0);
-        assert_eq!(
-            store
-                .runtime_prefix("one", "received-voice:", 100)
-                .unwrap()
-                .len(),
-            1
-        );
-        core.apply_sync_command("one", &add(10002, "peer", "synthetic_self", b"<sysmsg type='revokemsg'><revokemsg><session>peer</session><msgid>12</msgid><newmsgid>200</newmsgid><replacemsg>Recalled</replacemsg><revoketime>0</revoketime></revokemsg></sysmsg>", 999, 110), "voice-recall", "live").unwrap();
-        store.put_runtime("one", "desired", b"connected").unwrap();
-        store
-            .put_runtime(
-                "one",
-                "validated-generation",
-                core.ownership_generation.as_bytes(),
-            )
-            .unwrap();
-        for _ in 0..3 {
-            assert_eq!(core.admit_received_media("one").unwrap(), 0);
-        }
-        assert!(store.queued_media_jobs("one").unwrap().is_empty());
-        assert!(store
-            .runtime_prefix("one", "received-voice:", 100)
-            .unwrap()
-            .is_empty());
-    }
-    #[test]
-    fn malformed_voice_metadata_does_not_block_projection_or_create_network_work() {
-        let (_temporary, store, core) = fixture();
-        core.apply_received_sync_command(
-            "one",
-            &add(
-                34,
-                "peer",
-                "synthetic_self",
-                b"<msg><voicemsg length='0'/></msg>",
-                200,
-                100,
-            ),
-            "bad-voice",
-            "live",
-        )
-        .unwrap();
-        assert!(store
-            .runtime_prefix("one", "received-voice:", 100)
-            .unwrap()
-            .is_empty());
-        assert!(store.runtime("one", "bad-voice").unwrap().is_some());
-        assert!(store
-            .events("one", 0, 200)
-            .unwrap()
-            .iter()
-            .any(
-                |event| event.kind == "media.auto-download" && event.data["state"] == "unavailable"
-            ));
-    }
-    #[test]
-    fn streaming_voice_updates_in_place_from_endflag_zero_to_one_and_queues_on_completion() {
-        let (_temporary, store, core) = fixture();
-        // `add(34, ...)` includes inline SILK bytes; endflag=0 must not cache them into VoiceInfo.
-        let partial = add(
-            34,
-            "peer",
-            "synthetic_self",
-            b"<msg><voicemsg voiceformat='4' length='6000' voicelength='1200' endflag='0'/></msg>",
-            250,
-            100,
-        );
-        core.apply_received_sync_command("one", &partial, "voice-stream-0", "live")
-            .unwrap();
-        // Streaming endflag=0 defers `message.committed`, queues no auto-download,
-        // and exposes no downloadable assets yet.
-        assert!(store
-            .runtime_prefix("one", "received-voice:", 100)
-            .unwrap()
-            .is_empty());
-        assert!(!store
-            .events("one", 0, 200)
-            .unwrap()
-            .iter()
-            .any(|e| e.kind == "message.committed"));
-        let partial_msg_id = core.messages("one", "peer", Some(10), None).unwrap()["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|m| m["serverId"].as_str() == Some("250"))
-            .unwrap()["id"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        assert!(core
-            .media_assets("one", &partial_msg_id)
-            .unwrap()
-            .is_empty());
-
-        let finalized = add(
-            34,
-            "peer",
-            "synthetic_self",
-            b"<msg><voicemsg voiceformat='4' length='18432' voicelength='3400' endflag='1' voiceurl='cdn-id' aeskey='0102030405060708090a0b0c0d0e0f10'/></msg>",
-            250,
-            102,
-        );
-        core.apply_received_sync_command("one", &finalized, "voice-stream-1", "live")
-            .unwrap();
-        let queued = store.runtime_prefix("one", "received-voice:", 100).unwrap();
-        assert_eq!(queued.len(), 1);
-        let value: Value = serde_json::from_slice(&queued[0].1).unwrap();
-        let asset = core
-            .media_asset("one", value["request"]["assetId"].as_str().unwrap())
-            .unwrap();
-        assert_eq!(asset.advertised_byte_length, Some(18432));
-        let events = store.events("one", 0, 200).unwrap();
-        assert!(events.iter().any(|e| e.kind == "message.committed"));
-        assert!(events.iter().any(|e| e.kind == "message.updated"));
-
-        // Crash-recovery replay of the finalized receipt after message_0.db was updated
-        // (with receipt missing but voice-updated marker present) must still succeed
-        // without skipping as `message_already_in_profile`.
-        store.clear_runtime("one", "voice-stream-1").unwrap();
-        core.apply_received_sync_command("one", &finalized, "voice-stream-1", "live")
-            .unwrap();
-        assert!(store.runtime("one", "voice-stream-1").unwrap().is_some());
-        assert!(store
-            .runtime_prefix("one", "skipped-control:", 100)
-            .unwrap()
-            .is_empty());
-
-        // Out-of-order replay of endflag=0 (even with origin="live") after endflag=1
-        // must be a no-op and must not create a new deferral marker or hide finalized assets.
-        core.apply_received_sync_command("one", &partial, "voice-stream-replay-0", "live")
-            .unwrap();
-        assert!(store
-            .runtime_prefix("one", STREAMING_VOICE_PREFIX, 100)
-            .unwrap()
-            .is_empty());
-        assert_eq!(
-            core.media_assets("one", asset.message_id.as_deref().unwrap())
-                .unwrap()
-                .len(),
-            2
-        );
-        assert_eq!(
-            store
-                .runtime_prefix("one", "received-voice:", 100)
-                .unwrap()
-                .len(),
-            1
-        );
-        let source = crate::source_message_id(asset.message_id.as_deref().unwrap()).unwrap();
-        let stored = core
-            .profile_reader("one")
-            .unwrap()
-            .message(&source, Some("synthetic_self"))
-            .unwrap();
-        assert!(stored
-            .content
-            .text
-            .as_deref()
-            .unwrap()
-            .contains("length='18432'"));
-    }
-
-    #[test]
-    fn stale_streaming_voice_settles_after_bounded_delay_and_old_catchup_commits_immediately() {
-        let (_temporary, store, core) = fixture();
-        // Live streaming voice whose final endflag="1" never arrives.
-        let stalled = add(
-            34,
-            "peer",
-            "synthetic_self",
-            b"<msg><voicemsg voiceformat='4' length='4096' voicelength='1500' endflag='0'/></msg>",
-            260,
-            100,
-        );
-        core.apply_received_sync_command("one", &stalled, "voice-stalled-0", "live")
-            .unwrap();
-        let now = chrono::Utc::now().timestamp();
-        assert_eq!(core.settle_stale_streaming_voices("one", now).unwrap(), 0);
-        assert!(!store
-            .events("one", 0, 200)
-            .unwrap()
-            .iter()
-            .any(|e| e.kind == "message.committed"));
-
-        // If the profile is temporarily unreadable when the settle window expires,
-        // the marker must be retained and retried once readable again.
-        let profile_root = store.account("one").unwrap().profile_path;
-        let hidden = profile_root.with_extension("away");
-        std::fs::rename(&profile_root, &hidden).unwrap();
-        core.profile_readers.lock().unwrap().remove("one");
-        assert_eq!(
-            core.settle_stale_streaming_voices("one", now + STREAMING_VOICE_SETTLE_SECS + 1)
-                .unwrap(),
-            0
-        );
-        assert_eq!(
-            store
-                .runtime_prefix("one", STREAMING_VOICE_PREFIX, 100)
-                .unwrap()
-                .len(),
-            1
-        );
-        assert!(!store
-            .events("one", 0, 200)
-            .unwrap()
-            .iter()
-            .any(|e| e.kind == "message.committed"));
-        std::fs::rename(&hidden, &profile_root).unwrap();
-        core.profile_readers.lock().unwrap().remove("one");
-
-        // Once the profile is readable and the bounded 90-second window passes,
-        // settlement emits `message.committed`, queues auto-download, exposes
-        // pending assets, and removes the marker.
-        assert_eq!(
-            core.settle_stale_streaming_voices("one", now + STREAMING_VOICE_SETTLE_SECS + 1)
-                .unwrap(),
-            1
-        );
-        assert!(store
-            .events("one", 0, 200)
-            .unwrap()
-            .iter()
-            .any(|e| e.kind == "message.committed"));
-        let queued = store.runtime_prefix("one", "received-voice:", 100).unwrap();
-        assert_eq!(queued.len(), 1);
-        let msg_id = core.messages("one", "peer", Some(10), None).unwrap()["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|m| m["serverId"].as_str() == Some("260"))
-            .unwrap()["id"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        let assets = core.media_assets("one", &msg_id).unwrap();
-        assert_eq!(assets.len(), 2);
-        assert!(assets.iter().all(|a| a.state == "pending"));
-        assert!(store
-            .runtime_prefix("one", STREAMING_VOICE_PREFIX, 100)
-            .unwrap()
-            .is_empty());
-
-        // A zero-length stalled streaming voice settles cleanly with message.committed and no assets.
-        let zero_stalled = add(
-            34,
-            "peer",
-            "synthetic_self",
-            b"<msg><voicemsg voiceformat='4' length='0' voicelength='0' endflag='0'/></msg>",
-            261,
-            101,
-        );
-        core.apply_received_sync_command("one", &zero_stalled, "voice-stalled-zero", "live")
-            .unwrap();
-        assert_eq!(
-            core.settle_stale_streaming_voices("one", now + STREAMING_VOICE_SETTLE_SECS + 1)
-                .unwrap(),
-            1
-        );
-        let zero_msg_id = core.messages("one", "peer", Some(10), None).unwrap()["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|m| m["serverId"].as_str() == Some("261"))
-            .unwrap()["id"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        assert!(core.media_assets("one", &zero_msg_id).unwrap().is_empty());
-
-        // An already-old endflag="0" message arriving on catchup commits immediately without waiting.
-        let old_catchup = add(
-            34,
-            "peer",
-            "synthetic_self",
-            b"<msg><voicemsg voiceformat='4' length='2048' voicelength='900' endflag='0'/></msg>",
-            262,
-            102,
-        );
-        core.apply_received_sync_command("one", &old_catchup, "voice-old-catchup", "catchup")
-            .unwrap();
-        assert!(store
-            .runtime_prefix("one", STREAMING_VOICE_PREFIX, 100)
-            .unwrap()
-            .is_empty());
-        let catchup_msg_id = core.messages("one", "peer", Some(10), None).unwrap()["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|m| m["serverId"].as_str() == Some("262"))
-            .unwrap()["id"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        assert!(store
-            .events("one", 0, 200)
-            .unwrap()
-            .iter()
-            .any(|e| e.kind == "message.committed"
-                && e.data["messageId"].as_str() == Some(catchup_msg_id.as_str())));
-        assert_eq!(core.media_assets("one", &catchup_msg_id).unwrap().len(), 2);
-    }
-
-    #[test]
-    fn incoming_contact_cards_project_across_types_and_reconcile_server_rewritten_echoes() {
-        let (_dir, store, core) = fixture();
-        // Direct type 42 personal card
-        let dm_card = add(
-            42,
-            "peer",
-            "synthetic_self",
-            b"<msg username=\"v3_tok@stranger\" nickname=\"Lin Mei\" city=\"San Francisco\" province=\"California\" antispamticket=\"v4_ticket@stranger\" scene=\"17\" />",
-            301,
-            1000,
-        );
-        core.apply_received_sync_command("one", &dm_card, "card-dm-42", "live")
-            .unwrap();
-
-        // Group type 42 Official Account card with sender:\n envelope
-        let group_card = add(
-            42,
-            "room@chatroom",
-            "synthetic_self",
-            b"peer:\n<msg username=\"gh_example\" nickname=\"Example News\" certflag=\"24\" certinfo=\"Official updates\" />",
-            302,
-            1001,
-        );
-        core.apply_received_sync_command("one", &group_card, "card-group-42", "live")
-            .unwrap();
-
-        // Direct type 66 (WeCom) and type 67 (Customer Support) cards
-        let wecom_card = add(
-            66,
-            "peer",
-            "synthetic_self",
-            b"<msg username=\"worker@openim\" nickname=\"Chen Wei\" openimdesc=\"Acme Corp\" />",
-            303,
-            1002,
-        );
-        core.apply_received_sync_command("one", &wecom_card, "card-dm-66", "live")
-            .unwrap();
-        let cs_card = add(
-            67,
-            "peer",
-            "synthetic_self",
-            b"<msg username=\"support@kefu.openim\" nickname=\"Support Desk\" openimdesc=\"Acme Support\" />",
-            304,
-            1003,
-        );
-        core.apply_received_sync_command("one", &cs_card, "card-dm-67", "live")
-            .unwrap();
-
-        let dm_items = core.messages("one", "peer", Some(20), None).unwrap()["items"]
-            .as_array()
-            .unwrap()
-            .clone();
-        assert_eq!(dm_items.len(), 3);
-        assert!(dm_items
-            .iter()
-            .any(|m| m["serverId"] == "301" && m["summary"]["cardKind"] == "personal"));
-        assert!(dm_items
-            .iter()
-            .any(|m| m["serverId"] == "303" && m["summary"]["cardKind"] == "wecom"));
-        assert!(dm_items
-            .iter()
-            .any(|m| m["serverId"] == "304" && m["summary"]["cardKind"] == "customer_support"));
-
-        let group_items = core
-            .messages("one", "room@chatroom", Some(20), None)
-            .unwrap()["items"]
-            .as_array()
-            .unwrap()
-            .clone();
-        assert_eq!(group_items.len(), 1);
-        assert_eq!(group_items[0]["summary"]["cardKind"], "official_account");
-        assert_eq!(group_items[0]["summary"]["nickname"], "Example News");
-
-        // Send-then-sync-echo reconciliation: locally projected outgoing card XML followed by
-        // a server-rewritten NewSync echo (dropping <?xml ...?> and rewriting username/ticket)
-        // must reconcile cleanly instead of stalling sync with message_identity_conflict.
-        let local_xml = "<?xml version=\"1.0\"?>\n<msg username=\"wxid_friend\" nickname=\"Alice\" antispamticket=\"\" scene=\"17\" />";
-        core.project_accepted_media(
-            "one",
-            "peer",
-            42,
-            local_xml,
-            "[Contact card] Alice",
-            1010,
-            "305",
-            "send-card-305",
-        )
-        .unwrap();
-        let echoed_card = add(
-            42,
-            "synthetic_self",
-            "peer",
-            b"<msg username=\"v3_echoed@stranger\" nickname=\"Alice\" antispamticket=\"v4_echoed@stranger\" scene=\"17\" />",
-            305,
-            1010,
-        );
-        core.apply_received_sync_command("one", &echoed_card, "card-echo-305", "live")
-            .unwrap();
-        assert!(store.pending_sync("one").unwrap().is_empty());
-
-        // Mismatched cards with the same identity tuple must still fail with
-        // message_identity_conflict (different nickname or different non-stranger username).
-        let wrong_nick = add(
-            42,
-            "synthetic_self",
-            "peer",
-            b"<msg username=\"v3_other@stranger\" nickname=\"Bob\" antispamticket=\"v4_other@stranger\" scene=\"17\" />",
-            305,
-            1010,
-        );
-        let err = core
-            .apply_received_sync_command("one", &wrong_nick, "card-echo-305-bad-nick", "live")
-            .unwrap_err();
-        assert!(
-            err.to_string().contains("message_identity_conflict"),
-            "unexpected error: {err:#}"
-        );
-
-        let wrong_user = add(
-            42,
-            "synthetic_self",
-            "peer",
-            b"<msg username=\"wxid_other\" nickname=\"Alice\" antispamticket=\"\" scene=\"17\" />",
-            305,
-            1010,
-        );
-        let err = core
-            .apply_received_sync_command("one", &wrong_user, "card-echo-305-bad-user", "live")
-            .unwrap_err();
-        assert!(
-            err.to_string().contains("message_identity_conflict"),
-            "unexpected error: {err:#}"
-        );
-    }
-}
+#[path = "sync_automatic_voice_tests.rs"]
+mod automatic_voice_tests;

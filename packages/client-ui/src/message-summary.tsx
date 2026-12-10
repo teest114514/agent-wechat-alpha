@@ -1,31 +1,14 @@
 import { useEffect, useState } from "react";
-import {
-  ArrowLeftRight,
-  Building2,
-  ChevronRight,
-  FileText,
-  FileUp,
-  Gift,
-  Grid2x2,
-  MapPin,
-  Megaphone,
-  Phone,
-  Radio,
-  Receipt,
-  UserRound,
-  Video,
-} from "lucide-react";
+import { ArrowLeftRight, Building2, ChevronRight, FileText, Gift, Grid2x2, MapPin, Megaphone, Phone, Radio, Receipt, UserRound, Video } from "lucide-react";
 import type { MessageSummary } from "@agent-wechat/shared";
 import type { Connection } from "./connection.ts";
 import { cardAvatarCacheFor } from "./card-avatar-cache.ts";
 import { HubAvatar } from "./avatars.tsx";
-import { Avatar } from "./ui.tsx";
+import { Avatar, Icon } from "./ui.tsx";
+import { fileSize } from "./file-size.ts";
 import { t } from "./i18n.ts";
 import { emojiText } from "./emoji-text.ts";
-import {
-  contactCardSubline,
-  type ContactCardSummary,
-} from "./contact-card-helpers.ts";
+import { contactCardSubline, type ContactCardSummary } from "./contact-card-helpers.ts";
 import {
   callOutcomeText,
   contactCardLabel,
@@ -48,18 +31,9 @@ const MISSED_CALL_OUTCOMES = new Set([
   "not_answered_by_peer",
 ]);
 
-export function useMessageCardAvatar(
-  connection: Connection | undefined,
-  account: string | undefined,
-  messageId: string | undefined,
-  enabled: boolean,
-): string {
+export function useMessageCardAvatar(connection: Connection | undefined, account: string | undefined, messageId: string | undefined, enabled: boolean): string {
   const client = connection?.session.client;
-  const [url, setUrl] = useState<string>(() =>
-    enabled && client && account && messageId
-      ? cardAvatarCacheFor(client).peek(account, messageId)
-      : "",
-  );
+  const [url, setUrl] = useState<string>(() => (enabled && client && account && messageId ? cardAvatarCacheFor(client).peek(account, messageId) : ""));
 
   useEffect(() => {
     if (!enabled || !client || !account || !messageId) {
@@ -89,22 +63,12 @@ export function MessageCardAvatar({
   cardKind: ContactCardSummary["cardKind"];
   name: string;
 }) {
-  const proxyUrl = useMessageCardAvatar(
-    connection,
-    account,
-    messageId,
-    !!connection && !!account && !!messageId && !contactId && avatarAvailable === true,
-  );
+  const proxyUrl = useMessageCardAvatar(connection, account, messageId, !!connection && !!account && !!messageId && !contactId && avatarAvailable === true);
 
   if (connection && account && contactId) {
     return (
       <span className="summary-contact-avatar" aria-hidden="true">
-        <HubAvatar
-          connection={connection}
-          account={account}
-          username={contactId}
-          name={name}
-        />
+        <HubAvatar connection={connection} account={account} username={contactId} name={name} />
       </span>
     );
   }
@@ -115,10 +79,7 @@ export function MessageCardAvatar({
       </span>
     );
   }
-  const Icon =
-    cardKind === "wecom" || cardKind === "customer_support"
-      ? Building2
-      : UserRound;
+  const Icon = cardKind === "wecom" || cardKind === "customer_support" ? Building2 : UserRound;
   return (
     <span className="summary-card-icon" aria-hidden="true">
       <Icon size={18} />
@@ -147,9 +108,7 @@ export function ContactCardSurface({
 }) {
   const displayName =
     summary.nickname?.trim() ||
-    (summary.username?.trim() && !summary.username.trim().endsWith("@stranger")
-      ? summary.username.trim()
-      : undefined) ||
+    (summary.username?.trim() && !summary.username.trim().endsWith("@stranger") ? summary.username.trim() : undefined) ||
     contactCardLabel(summary.cardKind);
   const subline = contactCardSubline(summary);
   const interactive = !!onClick;
@@ -168,29 +127,15 @@ export function ContactCardSurface({
         <div className="summary-card-copy">
           <span className="summary-card-title">
             <span>{emojiText(displayName)}</span>
-            {summary.verified && (
-              <span className="summary-badge is-verified">
-                {t("messageSummary.verified")}
-              </span>
-            )}
-            {summary.organization?.trim() && (
-              <span className="summary-badge is-org">
-                {emojiText(summary.organization.trim())}
-              </span>
-            )}
+            {summary.verified && <span className="summary-badge is-verified">{t("messageSummary.verified")}</span>}
+            {summary.organization?.trim() && <span className="summary-badge is-org">{emojiText(summary.organization.trim())}</span>}
           </span>
           {subline && <span className="summary-card-sub">{emojiText(subline)}</span>}
         </div>
       </div>
       <div className="summary-card-foot">
         <span>{contactCardLabel(summary.cardKind)}</span>
-        {interactive && (
-          <ChevronRight
-            size={13}
-            className="summary-card-chevron"
-            aria-hidden="true"
-          />
-        )}
+        {interactive && <ChevronRight size={13} className="summary-card-chevron" aria-hidden="true" />}
       </div>
     </>
   );
@@ -207,13 +152,7 @@ export function ContactCardSurface({
       </button>
     );
   }
-  return (
-    <div
-      className={`bubble summary-card summary-contact-card${className ? ` ${className}` : ""}`}
-    >
-      {content}
-    </div>
-  );
+  return <div className={`bubble summary-card summary-contact-card${className ? ` ${className}` : ""}`}>{content}</div>;
 }
 
 export function MessageSummaryCard({
@@ -239,18 +178,14 @@ export function MessageSummaryCard({
           connection={connection}
           account={account}
           messageId={messageId}
-          onClick={
-            messageId && onOpenContactCard
-              ? () => onOpenContactCard(messageId, summary)
-              : undefined
-          }
+          // A Channels account is not a WeChat contact, so its card has no details to open or add.
+          onClick={messageId && onOpenContactCard && summary.cardKind !== "channels" ? () => onOpenContactCard(messageId, summary) : undefined}
         />
       );
     }
 
     case "call": {
-      const missed =
-        summary.outcome != null && MISSED_CALL_OUTCOMES.has(summary.outcome);
+      const missed = summary.outcome != null && MISSED_CALL_OUTCOMES.has(summary.outcome);
       const Icon = summary.media === "video" ? Video : Phone;
       return (
         <div className={`bubble summary-call${missed ? " is-missed" : ""}`}>
@@ -263,18 +198,13 @@ export function MessageSummaryCard({
     }
 
     case "transfer": {
-      const settled =
-        summary.status === "accepted" ||
-        summary.status === "accepted_delayed" ||
-        summary.status === "rejected" ||
-        summary.status === "expired";
-      const pending =
-        summary.status === "pending" || summary.status === "pending_delayed";
+      const settled = summary.status === "accepted" || summary.status === "accepted_delayed" || summary.status === "rejected" || summary.status === "expired";
+      const pending = summary.status === "pending" || summary.status === "pending_delayed";
       const badgeClass = pending
         ? "summary-badge is-pending"
         : summary.status === "accepted" || summary.status === "accepted_delayed"
-        ? "summary-badge is-settled"
-        : "summary-badge";
+          ? "summary-badge is-settled"
+          : "summary-badge";
       return (
         <div className={`bubble summary-card summary-transfer${settled ? " is-settled" : ""}`}>
           <div className="summary-card-body">
@@ -282,15 +212,9 @@ export function MessageSummaryCard({
               <ArrowLeftRight size={17} />
             </span>
             <div className="summary-card-copy">
-              {summary.amountText?.trim() && (
-                <span className="summary-card-amount">{summary.amountText.trim()}</span>
-              )}
-              {summary.memo?.trim() && (
-                <span className="summary-card-memo">{emojiText(summary.memo.trim())}</span>
-              )}
-              <span className="summary-card-sub">
-                {transferStatusText(summary.status, direction)}
-              </span>
+              {summary.amountText?.trim() && <span className="summary-card-amount">{summary.amountText.trim()}</span>}
+              {summary.memo?.trim() && <span className="summary-card-memo">{emojiText(summary.memo.trim())}</span>}
+              <span className="summary-card-sub">{transferStatusText(summary.status, direction)}</span>
             </div>
           </div>
           <div className="summary-card-foot">
@@ -302,10 +226,7 @@ export function MessageSummaryCard({
     }
 
     case "red_packet": {
-      const settled =
-        summary.status === "opened" ||
-        summary.status === "all_opened" ||
-        summary.status === "expired";
+      const settled = summary.status === "opened" || summary.status === "all_opened" || summary.status === "expired";
       return (
         <div className={`bubble summary-card summary-redpacket${settled ? " is-settled" : ""}`}>
           <div className="summary-card-body">
@@ -313,20 +234,14 @@ export function MessageSummaryCard({
               <Gift size={18} />
             </span>
             <div className="summary-card-copy">
-              <span className="summary-card-title">
-                {emojiText(summary.greeting?.trim() || t("messageSummary.redPacket"))}
-              </span>
-              <span className="summary-card-sub">
-                {redPacketStatusText(summary.status)}
-              </span>
+              <span className="summary-card-title">{emojiText(summary.greeting?.trim() || t("messageSummary.redPacket"))}</span>
+              <span className="summary-card-sub">{redPacketStatusText(summary.status)}</span>
             </div>
           </div>
           <div className="summary-card-foot">
             <span>{t("messageSummary.redPacket")}</span>
             <span className="summary-badge is-redpacket">
-              {summary.status === "expired"
-                ? t("messageSummary.statusExpired")
-                : t("messageSummary.statusReadOnly")}
+              {summary.status === "expired" ? t("messageSummary.statusExpired") : t("messageSummary.statusReadOnly")}
             </span>
           </div>
         </div>
@@ -341,12 +256,8 @@ export function MessageSummaryCard({
               <Receipt size={17} />
             </span>
             <div className="summary-card-copy">
-              <span className="summary-card-title">
-                {emojiText(summary.title?.trim() || t("messageSummary.splitBill"))}
-              </span>
-              <span className="summary-card-sub">
-                {splitBillInvolvementText(summary.involvement)}
-              </span>
+              <span className="summary-card-title">{emojiText(summary.title?.trim() || t("messageSummary.splitBill"))}</span>
+              <span className="summary-card-sub">{splitBillInvolvementText(summary.involvement)}</span>
             </div>
           </div>
           <div className="summary-card-foot">
@@ -368,21 +279,11 @@ export function MessageSummaryCard({
                 <span>{emojiText(appName)}</span>
               </div>
             )}
-            <span className="summary-card-title">
-              {emojiText(title || appName || t("messageSummary.miniProgram"))}
-            </span>
-            {summary.description?.trim() && (
-              <span className="summary-card-sub">
-                {emojiText(summary.description.trim())}
-              </span>
-            )}
+            <span className="summary-card-title">{emojiText(title || appName || t("messageSummary.miniProgram"))}</span>
+            {summary.description?.trim() && <span className="summary-card-sub">{emojiText(summary.description.trim())}</span>}
           </div>
           <div className="summary-card-foot">
-            <span>
-              {summary.isProfileCard
-                ? t("messageSummary.miniProgramCard")
-                : t("messageSummary.miniProgram")}
-            </span>
+            <span>{summary.isProfileCard ? t("messageSummary.miniProgramCard") : t("messageSummary.miniProgram")}</span>
             <span>{t("messageSummary.statusReadOnly")}</span>
           </div>
         </div>
@@ -393,14 +294,8 @@ export function MessageSummaryCard({
       return (
         <div className="bubble summary-card summary-note">
           <div className="summary-card-stack">
-            <span className="summary-card-title">
-              {emojiText(summary.title?.trim() || t("messageSummary.note"))}
-            </span>
-            {summary.excerpt?.trim() && (
-              <span className="summary-card-sub">
-                {emojiText(summary.excerpt.trim())}
-              </span>
-            )}
+            <span className="summary-card-title">{emojiText(summary.title?.trim() || t("messageSummary.note"))}</span>
+            {summary.excerpt?.trim() && <span className="summary-card-sub">{emojiText(summary.excerpt.trim())}</span>}
           </div>
           <div className="summary-card-foot">
             <span className="summary-card-head">
@@ -417,15 +312,11 @@ export function MessageSummaryCard({
           <div className="summary-card-stack">
             {summary.hostName?.trim() && (
               <div className="summary-card-head">
-                {summary.liveStatus !== "ended" && (
-                  <span className="summary-live-dot" aria-hidden="true" />
-                )}
+                {summary.liveStatus !== "ended" && <span className="summary-live-dot" aria-hidden="true" />}
                 <span>{emojiText(summary.hostName.trim())}</span>
               </div>
             )}
-            <span className="summary-card-title">
-              {emojiText(summary.title?.trim() || t("messageSummary.channelsLive"))}
-            </span>
+            <span className="summary-card-title">{emojiText(summary.title?.trim() || t("messageSummary.channelsLive"))}</span>
           </div>
           <div className="summary-card-foot">
             <span className="summary-card-head">
@@ -450,18 +341,20 @@ export function MessageSummaryCard({
         </div>
       );
 
-    case "file_upload":
+    case "file_upload": {
+      // The sender is still uploading; the file replaces this card under the same message, so it has no actions.
+      const name = summary.filename?.trim() || t("media.attachment");
+      const detail = [summary.size != null ? fileSize(summary.size) : null, t("messageSummary.uploading")].filter(Boolean).join(" · ");
       return (
-        <div className="bubble summary-card summary-notice">
-          <div className="summary-card-stack">
-            <span className="summary-notice-kicker">
-              <FileUp size={13} aria-hidden="true" />
-              {t("messageSummary.fileUpload")}
-            </span>
-            {summary.filename?.trim() && <span>{emojiText(summary.filename.trim())}</span>}
-          </div>
+        <div className="bubble attachment-file summary-file-upload" title={t("messageSummary.fileUpload")}>
+          <Icon name="file" />
+          <span>
+            <strong>{emojiText(name)}</strong>
+            <small>{detail}</small>
+          </span>
         </div>
       );
+    }
 
     case "group_announcement":
       return (

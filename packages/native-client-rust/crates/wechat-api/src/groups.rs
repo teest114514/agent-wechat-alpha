@@ -1,14 +1,26 @@
+//! Group routes: saved groups and members, live member lookups, refreshes, and
+//! group and chat changes. Every handler reaches the account through
+//! `GroupAccount`.
 use super::*;
+use crate::actions::started;
 use wechat_core::GroupMutation;
+use wechat_error::codes;
 
 pub(super) fn routes() -> Router<App> {
     Router::new()
-        .api_route("/v1/accounts/{a}/groups", post(create))
-        .api_route("/v1/accounts/{a}/groups/{id}", axum::routing::patch(rename))
+        .api_route("/v1/accounts/{a}/groups", get(list).post(create))
+        .api_route("/v1/accounts/{a}/groups/{id}", get(group).patch(update))
+        .api_route("/v1/accounts/{a}/groups/{id}/refresh", post(refresh))
+        .api_route("/v1/accounts/{a}/groups/{id}/qr-code", get(qr_code))
         .api_route("/v1/accounts/{a}/groups/{id}/leave", post(leave))
+        .api_route("/v1/accounts/{a}/groups/{room}/lookup", get(lookup))
         .api_route(
             "/v1/accounts/{a}/groups/{room}/members",
-            post(add).delete(remove),
+            get(members).post(add).delete(remove),
+        )
+        .api_route(
+            "/v1/accounts/{a}/groups/{id}/members/refresh",
+            post(refresh_members),
         )
         .api_route(
             "/v1/accounts/{a}/groups/{id}/members/{username}",
@@ -20,7 +32,7 @@ pub(super) fn routes() -> Router<App> {
         )
         .api_route(
             "/v1/accounts/{a}/groups/{id}/announcement",
-            axum::routing::delete(clear_announcement),
+            axum::routing::delete(clear_announcement).put(set_announcement),
         )
         .api_route(
             "/v1/accounts/{a}/threads/{id}/notifications",
@@ -28,9 +40,116 @@ pub(super) fn routes() -> Router<App> {
         )
         .api_route("/v1/accounts/{a}/threads/{id}/pin", axum::routing::put(pin))
         .api_route(
-            "/v1/accounts/{a}/group-mutations/by-idempotency-key",
-            get(by_key),
+            "/v1/accounts/{a}/threads/{id}/fold",
+            axum::routing::put(fold),
         )
+        .api_route("/v1/accounts/{a}/group-sync", post(sync))
+}
+async fn list(
+    State(app): State<App>,
+    Extension(c): Extension<Claims>,
+    Path(a): Path<String>,
+    Query(q): Query<PageQuery>,
+) -> ApiResult<Response> {
+    c.require(Some(&a), "read")?;
+    let q = q.catalog()?;
+    let (value, timing) = app.core.groups(&a).list(q).await.map_err(ApiError::from)?;
+    Ok(timed_response(
+        checked::<contracts::NativePage<contracts::NativeGroup>>(value)?,
+        timing,
+    ))
+}
+async fn group(
+    State(app): State<App>,
+    Extension(c): Extension<Claims>,
+    Path((a, id)): Path<(String, String)>,
+) -> ApiResult<Json<Value>> {
+    c.require(Some(&a), "read")?;
+    let value = app.core.groups(&a).get(&id).await.map_err(ApiError::from)?;
+    checked::<contracts::NativeGroup>(value)
+}
+async fn members(
+    State(app): State<App>,
+    Extension(c): Extension<Claims>,
+    Path((a, room)): Path<(String, String)>,
+    Query(q): Query<PageQuery>,
+) -> ApiResult<Json<Value>> {
+    c.require(Some(&a), "read")?;
+    let q = q.catalog()?;
+    Ok(Json(contracts::checked::<
+        contracts::NativePage<contracts::NativeGroupMember>,
+    >(
+        app.core
+            .groups(&a)
+            .members(&room, q)
+            .await
+            .map_err(ApiError::from)?,
+    )?))
+}
+/// Options for looking up one group.
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RoomQuery {
+    /// The member-list version you already know. Defaults to 0.
+    #[serde(default)]
+    version: u32,
+}
+async fn lookup(
+    State(app): State<App>,
+    Extension(c): Extension<Claims>,
+    Path((a, room)): Path<(String, String)>,
+    Query(q): Query<RoomQuery>,
+) -> ApiResult<Json<Value>> {
+    c.require(Some(&a), "read")?;
+    Ok(Json(app.core.groups(&a).lookup(&room, q.version).await?))
+}
+async fn refresh(
+    State(app): State<App>,
+    Extension(c): Extension<Claims>,
+    Path((a, id)): Path<(String, String)>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    c.require(Some(&a), "read")?;
+    started(app.core.groups(&a).refresh(&id)?)
+}
+/// The header that carries the code's text when WeChat sent it.
+const QR_CODE_URL_HEADER: &str = "x-qr-code-url";
+async fn qr_code(
+    State(app): State<App>,
+    Extension(c): Extension<Claims>,
+    Path((a, id)): Path<(String, String)>,
+) -> ApiResult<Response> {
+    // The code lets anyone who scans it join, so it needs the scope that
+    // changes membership.
+    c.require(Some(&a), "admin")?;
+    let image = app.core.groups(&a).qr_code(&id).await?;
+    let mut response = (
+        [
+            ("content-type", image.media_type),
+            ("cache-control", "private, no-store"),
+        ],
+        image.bytes,
+    )
+        .into_response();
+    if let Some(url) = image.url.and_then(|url| url.parse().ok()) {
+        response.headers_mut().insert(QR_CODE_URL_HEADER, url);
+    }
+    Ok(response)
+}
+async fn refresh_members(
+    State(app): State<App>,
+    Extension(c): Extension<Claims>,
+    Path((a, id)): Path<(String, String)>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    c.require(Some(&a), "read")?;
+    started(app.core.groups(&a).refresh_members(&id, 0)?)
+}
+async fn sync(
+    State(app): State<App>,
+    Extension(c): Extension<Claims>,
+    Path(a): Path<String>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    c.require(Some(&a), "read")?;
+    started(app.core.groups(&a).sync(10)?)
 }
 async fn submit(
     app: App,
@@ -40,8 +159,17 @@ async fn submit(
     action: GroupMutation,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     c.require(Some(&a), "admin")?;
-    let key = idempotency_key(&headers)?;
-    let op = app.core.mutate_group(&a, action, key).await?;
+    // A settings change sets a value: repeating it leaves the same result and
+    // shows nothing to anyone, so any Idempotency-Key is ignored and each
+    // request is its own attempt. Changes others can see keep their key.
+    let generated;
+    let key = if wechat_core::group_change_is_repeatable(&action) {
+        generated = format!("generated:{:032x}", rand::random::<u128>());
+        generated.as_str()
+    } else {
+        idempotency_key(&headers)?
+    };
+    let op = app.core.groups(&a).mutate(action, key).await?;
     Ok((
         StatusCode::ACCEPTED,
         checked::<contracts::NativeOperation>(
@@ -68,24 +196,29 @@ async fn create(
     )
     .await
 }
-async fn rename(
+async fn update(
     State(app): State<App>,
     Extension(c): Extension<Claims>,
     Path((a, id)): Path<(String, String)>,
     headers: HeaderMap,
-    Json(input): Json<contracts::NativeGroupNameRequest>,
+    Json(input): Json<contracts::NativeGroupUpdate>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    submit(
-        app,
-        c,
-        a,
-        headers,
-        GroupMutation::Rename {
+    let action = match (input.name, input.remark, input.saved_to_contacts) {
+        (Some(name), None, None) => GroupMutation::Rename { group_id: id, name },
+        // An empty string clears the remark; one of only spaces is a mistake.
+        (None, Some(remark), None) if remark.is_empty() || !remark.trim().is_empty() => {
+            GroupMutation::Remark {
+                group_id: id,
+                remark: remark.trim().to_owned(),
+            }
+        }
+        (None, None, Some(saved)) => GroupMutation::SaveToContacts {
             group_id: id,
-            name: input.name,
+            saved,
         },
-    )
-    .await
+        _ => return Err(anyhow::Error::from(codes::INVALID_GROUP_OPERATION).into()),
+    };
+    submit(app, c, a, headers, action).await
 }
 async fn leave(
     State(app): State<App>,
@@ -152,6 +285,21 @@ async fn my_name(
     )
     .await
 }
+async fn set_announcement(
+    State(app): State<App>,
+    Extension(c): Extension<Claims>,
+    Path((a, id)): Path<(String, String)>,
+    headers: HeaderMap,
+    Json(input): Json<contracts::NativeGroupAnnouncementRequest>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let text = input
+        .text
+        .replace("\r\n", "\n")
+        .trim_matches([' ', '\n', '\r'])
+        .to_owned();
+    let action = GroupMutation::SetAnnouncement { group_id: id, text };
+    submit(app, c, a, headers, action).await
+}
 async fn clear_announcement(
     State(app): State<App>,
     Extension(c): Extension<Claims>,
@@ -205,6 +353,25 @@ async fn pin(
     )
     .await
 }
+async fn fold(
+    State(app): State<App>,
+    Extension(c): Extension<Claims>,
+    Path((a, id)): Path<(String, String)>,
+    headers: HeaderMap,
+    Json(input): Json<contracts::NativeThreadFoldRequest>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    submit(
+        app,
+        c,
+        a,
+        headers,
+        GroupMutation::Fold {
+            thread_id: id,
+            folded: input.folded,
+        },
+    )
+    .await
+}
 async fn member(
     State(app): State<App>,
     Extension(c): Extension<Claims>,
@@ -213,105 +380,12 @@ async fn member(
     c.require(Some(&a), "read")?;
     let value = app
         .core
-        .read(&a.clone(), move |core| {
-            core.group_member(&a, &id, &username)
-        })
+        .groups(&a)
+        .member(&id, &username)
         .await
         .map_err(ApiError::from)?;
     checked::<contracts::NativeGroupMemberLookup>(value)
 }
-/// Options for finding a group change by its idempotency key.
-#[derive(Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub(super) struct GroupMutationKeyQuery {
-    /// The `Idempotency-Key` the group change was submitted with.
-    key: String,
-}
-async fn by_key(
-    State(app): State<App>,
-    Extension(c): Extension<Claims>,
-    Path(a): Path<String>,
-    Query(q): Query<GroupMutationKeyQuery>,
-) -> ApiResult<Json<Value>> {
-    c.require(Some(&a), "admin")?;
-    let op = app
-        .core
-        .store
-        .group_mutation_by_key(&a, &q.key, None)?
-        .ok_or(ApiError(StatusCode::NOT_FOUND, "not_found"))?
-        .operation;
-    checked::<contracts::NativeOperation>(serde_json::to_value(op).map_err(anyhow::Error::from)?)
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use axum::{body::Body, http::Request};
-    use tower::ServiceExt;
-    #[tokio::test]
-    async fn every_group_mutation_requires_account_admin_and_a_key() {
-        let temp = tempfile::tempdir().unwrap();
-        let store = Arc::new(Store::open(&temp.path().join("data")).unwrap());
-        store.create_account("one").unwrap();
-        let token = "0123456789abcdef0123456789abcdef";
-        let read = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned();
-        store
-            .issue_token(
-                "reader",
-                &format!("{:x}", Sha256::digest(read.as_bytes())),
-                &["one".into()],
-                &["read".into()],
-                None,
-            )
-            .unwrap();
-        let app = crate::router(Core::new(store, None).unwrap(), token);
-        for (method, path, body) in [
-            ("POST", "groups", json!({"members":["peer"]})),
-            ("PATCH", "groups/room%40chatroom", json!({"name":"New"})),
-            ("POST", "groups/room%40chatroom/leave", json!({})),
-            (
-                "POST",
-                "groups/room%40chatroom/members",
-                json!({"members":["peer"]}),
-            ),
-            (
-                "DELETE",
-                "groups/room%40chatroom/members",
-                json!({"members":["peer"]}),
-            ),
-            (
-                "PUT",
-                "groups/room%40chatroom/my-name",
-                json!({"displayName":"Me"}),
-            ),
-            ("DELETE", "groups/room%40chatroom/announcement", json!({})),
-            (
-                "PUT",
-                "threads/room%40chatroom/notifications",
-                json!({"muted":true}),
-            ),
-            ("PUT", "threads/room%40chatroom/pin", json!({"pinned":true})),
-            ("PUT", "threads/peer/pin", json!({"pinned":false})),
-        ] {
-            for (bearer, key, status) in [
-                (&read, Some("key"), StatusCode::FORBIDDEN),
-                (&token.to_string(), None, StatusCode::BAD_REQUEST),
-            ] {
-                let mut request = Request::builder()
-                    .method(method)
-                    .uri(format!("/v1/accounts/one/{path}"))
-                    .header("authorization", format!("Bearer {bearer}"))
-                    .header("content-type", "application/json");
-                if let Some(key) = key {
-                    request = request.header("idempotency-key", key);
-                }
-                let response = app
-                    .clone()
-                    .oneshot(request.body(Body::from(body.to_string())).unwrap())
-                    .await
-                    .unwrap();
-                assert_eq!(response.status(), status, "{method} {path}");
-            }
-        }
-    }
-}
+#[path = "groups_tests.rs"]
+mod tests;

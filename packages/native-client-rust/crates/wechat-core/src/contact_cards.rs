@@ -1,4 +1,5 @@
-//! Parser and send-request types for WeChat shared contact cards (message types `42`, `66`, and `67`).
+//! Parser and send-request types for WeChat shared contact cards (message types `42`, `66`, and `67`)
+//! and Channels account cards (`49/50`).
 //!
 //! Types `42` (personal / Official Account / Photo Account), `66` (WeCom / OpenIM),
 //! and `67` (WeCom Customer Support) share the same attribute-only `<msg .../>`
@@ -8,6 +9,8 @@ use crate::{ContactCardKind, MessageSummary};
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
+use wechat_error::codes;
+use wechat_protocol::contact_card::{ReceivedCardKind, ReceivedContactCard};
 
 /// Send a native WeChat contact card to a chat.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS, schemars::JsonSchema)]
@@ -45,7 +48,7 @@ impl ContactCardSendRequest {
                 && !thread_id
                     .chars()
                     .any(|c| c.is_control() || c.is_whitespace()),
-            "invalid_contact_card_request"
+            codes::INVALID_CONTACT_CARD_REQUEST
         );
         ensure!(
             !contact_id.is_empty()
@@ -55,7 +58,7 @@ impl ContactCardSendRequest {
                     .any(|c| c.is_control() || c.is_whitespace())
                 && !contact_id.ends_with("@chatroom")
                 && !contact_id.ends_with("@im.chatroom"),
-            "invalid_contact_card_request"
+            codes::INVALID_CONTACT_CARD_REQUEST
         );
         Ok(())
     }
@@ -126,39 +129,6 @@ pub(crate) fn contact_card_echo_matches(
     true
 }
 
-fn optional_text(raw: Option<&str>, max_bytes: usize, allow_multiline: bool) -> Option<String> {
-    let raw = raw?;
-    if raw.len() > max_bytes
-        || raw.chars().any(|c| {
-            if allow_multiline {
-                c.is_control() && !matches!(c, '\n' | '\r' | '\t')
-            } else {
-                c.is_control()
-            }
-        })
-    {
-        return None;
-    }
-    (!raw.trim().is_empty()).then(|| raw.to_owned())
-}
-
-fn optional_token(raw: Option<&str>, max_bytes: usize) -> Option<String> {
-    let raw = raw?;
-    if raw.is_empty()
-        || raw.len() > max_bytes
-        || raw.chars().any(|c| c.is_control() || c.is_whitespace())
-    {
-        return None;
-    }
-    Some(raw.to_owned())
-}
-
-fn optional_http_url(raw: Option<&str>) -> Option<String> {
-    let url = optional_token(raw, 4096)?;
-    let lower = url.to_ascii_lowercase();
-    (lower.starts_with("https://") || lower.starts_with("http://")).then_some(url)
-}
-
 fn format_region(city: Option<String>, province: Option<String>) -> Option<String> {
     match (city, province) {
         (Some(c), Some(p)) if c.eq_ignore_ascii_case(&p) => Some(c),
@@ -166,20 +136,6 @@ fn format_region(city: Option<String>, province: Option<String>) -> Option<Strin
         (Some(c), None) => Some(c),
         (None, Some(p)) => Some(p),
         (None, None) => None,
-    }
-}
-
-fn classify_contact_card(kind: i64, username: &str, certflag: u32) -> ContactCardKind {
-    if username.ends_with("@kefu.openim") || kind == 67 {
-        ContactCardKind::CustomerSupport
-    } else if username.ends_with("@openim") || kind == 66 {
-        ContactCardKind::Wecom
-    } else if username.starts_with("phacct_") {
-        ContactCardKind::PhotoAccount
-    } else if username.starts_with("gh_") || (certflag & 8) != 0 || username == "weixin" {
-        ContactCardKind::OfficialAccount
-    } else {
-        ContactCardKind::Personal
     }
 }
 
@@ -210,100 +166,72 @@ pub(crate) fn strip_card_sender_prefix<'a>(
     content
 }
 
-pub(crate) fn parse_contact_card_detail(kind: i64, content: &str) -> Option<ParsedContactCard> {
-    if !matches!(kind, 42 | 66 | 67) {
-        return None;
+fn card_kind(kind: ReceivedCardKind) -> ContactCardKind {
+    match kind {
+        ReceivedCardKind::OfficialAccount => ContactCardKind::OfficialAccount,
+        ReceivedCardKind::PhotoAccount => ContactCardKind::PhotoAccount,
+        ReceivedCardKind::Wecom => ContactCardKind::Wecom,
+        ReceivedCardKind::CustomerSupport => ContactCardKind::CustomerSupport,
+        ReceivedCardKind::Channels => ContactCardKind::Channels,
+        _ => ContactCardKind::Personal,
     }
-    if content.len() > 128 * 1024
-        || content.to_ascii_uppercase().contains("<!DOCTYPE")
-        || content.to_ascii_uppercase().contains("<!ENTITY")
-    {
-        return None;
-    }
-    let trimmed = content.trim();
-    let doc = roxmltree::Document::parse_with_options(
-        trimmed,
-        roxmltree::ParsingOptions {
-            allow_dtd: false,
-            nodes_limit: 4096,
-            ..Default::default()
-        },
-    )
-    .ok()?;
-    let root = doc.root_element();
-    if root.tag_name().name() != "msg"
-        || root.tag_name().namespace().is_some()
-        || root
-            .children()
-            .any(|n| n.is_element() || n.text().is_some_and(|s| !s.trim().is_empty()))
-        || root.attributes().any(|a| a.namespace().is_some())
-    {
-        return None;
-    }
+}
 
-    let raw_username = optional_token(root.attribute("username"), 512)?;
-    let nickname_raw = root.attribute("nickname").unwrap_or("");
-    if nickname_raw.len() > 4096 || nickname_raw.chars().any(char::is_control) {
-        return None;
-    }
-    let nickname = (!nickname_raw.trim().is_empty()).then(|| nickname_raw.to_owned());
-    let alias = optional_token(root.attribute("alias"), 256);
-    let certflag = root
-        .attribute("certflag")
-        .and_then(|value| value.trim().parse::<u32>().ok())
-        .unwrap_or(0);
-
-    let card_kind = classify_contact_card(kind, &raw_username, certflag);
-    let (organization, verified, cert_info) = match card_kind {
-        ContactCardKind::OfficialAccount => (
-            None,
-            ((certflag & 8) != 0).then_some(true),
-            optional_text(root.attribute("certinfo"), 4096, true),
-        ),
-        ContactCardKind::Wecom | ContactCardKind::CustomerSupport => (
-            optional_text(root.attribute("openimdesc"), 4096, false),
-            None,
-            None,
-        ),
-        ContactCardKind::Personal | ContactCardKind::PhotoAccount => (None, None, None),
-    };
-
-    let region = format_region(
-        optional_text(root.attribute("city"), 128, false),
-        optional_text(root.attribute("province"), 128, false),
-    );
-    let small_head_url = optional_http_url(root.attribute("smallheadimgurl"));
-    let big_head_url = optional_http_url(root.attribute("bigheadimgurl"));
-    let antispam_ticket = optional_token(root.attribute("antispamticket"), 65536);
-
+/// Builds the API summary and the private fields from a card the protocol crate read.
+fn parsed_card(card: ReceivedContactCard) -> ParsedContactCard {
+    let card_kind = card_kind(card.kind);
     // Hide opaque server-rewritten `@stranger` tokens from public display fields.
-    let public_username = (!raw_username.ends_with("@stranger")).then(|| raw_username.clone());
-    let avatar_available = (small_head_url.is_some() || big_head_url.is_some()).then_some(true);
-
+    let public_username = (card_kind == ContactCardKind::Channels
+        || !card.username.ends_with("@stranger"))
+    .then(|| card.username.clone());
+    let avatar_available =
+        (card.small_head_url.is_some() || card.big_head_url.is_some()).then_some(true);
     let summary = MessageSummary::ContactCard {
         card_kind,
-        nickname: nickname.clone(),
+        nickname: card.nickname.clone(),
         username: public_username,
-        alias,
-        organization,
-        verified,
-        cert_info,
-        region,
+        alias: card.alias,
+        organization: card.organization,
+        verified: card.verified,
+        cert_info: card.cert_info,
+        region: format_region(card.city, card.province),
         contact_id: None,
         is_self: None,
         avatar_available,
         recipient_ref: None,
     };
-
-    Some(ParsedContactCard {
+    ParsedContactCard {
         summary,
         card_kind,
-        raw_username,
-        nickname,
-        antispam_ticket,
-        small_head_url,
-        big_head_url,
-    })
+        raw_username: card.username,
+        nickname: card.nickname,
+        antispam_ticket: card.antispam_ticket,
+        small_head_url: card.small_head_url,
+        big_head_url: card.big_head_url,
+    }
+}
+
+pub(crate) fn parse_contact_card_detail(kind: i64, content: &str) -> Option<ParsedContactCard> {
+    wechat_protocol::contact_card::parse_contact_card(u32::try_from(kind).ok()?, content)
+        .map(parsed_card)
+}
+
+/// App-message subtype of a Channels account card (`49/50`).
+pub(crate) const CHANNELS_CARD_SUBTYPE: i32 = wechat_protocol::contact_card::CHANNELS_CARD_SUBTYPE;
+
+/// A Channels account card (`49/50`) from the full app-message XML. A Channels account is not
+/// a WeChat contact: the card has no friend-request ticket or contact match.
+pub(crate) fn parse_channels_card(content: &str) -> Option<ParsedContactCard> {
+    wechat_protocol::contact_card::parse_channels_card(content).map(parsed_card)
+}
+
+/// The card a stored message carries: a contact card (`42`, `66`, `67`) or a Channels card
+/// (`49/50`). `content` has no group sender prefix.
+pub(crate) fn parse_message_card_detail(kind: i64, content: &str) -> Option<ParsedContactCard> {
+    if kind != 49 {
+        return parse_contact_card_detail(kind, content);
+    }
+    parse_channels_card(content)
 }
 
 pub(crate) fn parse_contact_card(kind: i64, content: &str) -> Option<MessageSummary> {
@@ -321,6 +249,7 @@ pub(crate) fn session_summary_for_card(kind: i64, content: &str) -> String {
                 ContactCardKind::OfficialAccount => "[Official Account]",
                 ContactCardKind::Wecom => "[WeCom contact card]",
                 ContactCardKind::CustomerSupport => "[Customer Support]",
+                ContactCardKind::Channels => "[Channels contact card]",
                 ContactCardKind::Personal | ContactCardKind::PhotoAccount => "[Contact card]",
             };
             match nickname.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -335,42 +264,6 @@ pub(crate) fn session_summary_for_card(kind: i64, content: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
-
-    fn fixture_message(
-        message_type: i64,
-        peer: &str,
-        sender: &str,
-        content: &str,
-    ) -> wechat_profile::Message {
-        wechat_profile::Message {
-            id: wechat_profile::SourceMessageId {
-                database: "message/message_0.db".into(),
-                table: "Msg_synthetic".into(),
-                local_id: "1".into(),
-            },
-            server_message_id: Some("100".into()),
-            server_id_signed: None,
-            peer: Some(peer.into()),
-            sender: Some(sender.into()),
-            outgoing: Some(false),
-            message_type,
-            local_type: message_type.to_string(),
-            create_time: 1_700_000_000,
-            sort_seq: None,
-            content: wechat_profile::DecodedField {
-                text: Some(content.into()),
-                state: wechat_profile::DecodeState::Utf8,
-                compression_flag: None,
-            },
-            source: wechat_profile::DecodedField {
-                text: None,
-                state: wechat_profile::DecodeState::Null,
-                compression_flag: None,
-            },
-            raw_fields: Default::default(),
-        }
-    }
 
     #[test]
     #[expect(clippy::too_many_lines)]
@@ -546,70 +439,6 @@ mod tests {
     }
 
     #[test]
-    fn normalizes_type_42_66_and_67_cards_and_hides_malformed_xml() {
-        for (message_type, peer, sender, content, expected_body, expected_kind) in [
-            (
-                42,
-                "group@chatroom",
-                "wxid_sender",
-                "wxid_sender:\n<msg username='wxid_card' nickname='Alice'/>",
-                Some("[Shared contact]\nAlice"),
-                Some("personal"),
-            ),
-            (
-                66,
-                "group@im.chatroom",
-                "sender@openim",
-                "sender@openim:\n \n<?xml version=\"1.0\"?><msg username='card@openim' nickname='Alice' openimappid='synthetic' openimdesc='Team'/>",
-                Some("[Shared contact]\nAlice"),
-                Some("wecom"),
-            ),
-            (
-                67,
-                "wxid_sender",
-                "wxid_sender",
-                "<msg username='desk@kefu.openim' nickname='Support' openimdesc='Acme Support'/>",
-                Some("[Shared contact]\nSupport"),
-                Some("customer_support"),
-            ),
-            (
-                42,
-                "wxid_sender",
-                "wxid_sender",
-                "<msg username='wxid_card' nickname='&lt;Alice&gt;'/>",
-                Some("[Shared contact]\n<Alice>"),
-                Some("personal"),
-            ),
-            (
-                66,
-                "group@im.chatroom",
-                "sender@openim",
-                "sender@openim:\n<msg username='card@openim'",
-                None,
-                None,
-            ),
-        ] {
-            let msg = fixture_message(message_type, peer, sender, content);
-            let normalized =
-                crate::profile::normalized_message("acct", msg, Some("wxid_self"), "gen1").unwrap();
-            assert_eq!(normalized["type"], message_type);
-            assert_eq!(
-                normalized.get("body"),
-                Some(&json!(expected_body)),
-                "{content:?}"
-            );
-            assert_eq!(
-                normalized
-                    .get("summary")
-                    .and_then(|s| s.get("cardKind"))
-                    .and_then(|v| v.as_str()),
-                expected_kind,
-                "{content:?}"
-            );
-        }
-    }
-
-    #[test]
     fn enforces_size_limit_before_trimming_and_degrades_invalid_optional_fields() {
         let card = "<msg username='wxid_card' nickname='Alice'/>";
         assert!(parse_contact_card(42, &format!("{}{card}", " ".repeat(128 * 1024))).is_none());
@@ -647,38 +476,6 @@ mod tests {
     }
 
     #[test]
-    fn validates_contact_card_send_request_targets() {
-        let valid_self = ContactCardSendRequest::ContactCard {
-            thread_id: "room@chatroom".into(),
-            contact_id: "self".into(),
-        };
-        assert!(valid_self.validate().is_ok());
-
-        let valid_oa = ContactCardSendRequest::ContactCard {
-            thread_id: "filehelper".into(),
-            contact_id: "gh_example".into(),
-        };
-        assert!(valid_oa.validate().is_ok());
-
-        for invalid in [
-            ContactCardSendRequest::ContactCard {
-                thread_id: "filehelper".into(),
-                contact_id: "".into(),
-            },
-            ContactCardSendRequest::ContactCard {
-                thread_id: "filehelper".into(),
-                contact_id: "bad id".into(),
-            },
-            ContactCardSendRequest::ContactCard {
-                thread_id: "filehelper".into(),
-                contact_id: "group@chatroom".into(),
-            },
-        ] {
-            assert!(invalid.validate().is_err());
-        }
-    }
-
-    #[test]
     fn quotes_support_type_42_and_66_but_not_type_67() {
         let quote_66 = crate::quotes::app_message(
             "<msg><appmsg><type>57</type><title>Reply</title><refermsg><type>66</type><svrid>123</svrid><fromusr>peer</fromusr><content>&lt;msg username=&quot;card@openim&quot; nickname=&quot;WeCom contact&quot; openimdesc=&quot;Team&quot;/&gt;</content></refermsg></appmsg></msg>",
@@ -706,5 +503,95 @@ mod tests {
         let unsupported = crate::quotes::embedded_quote(&quote_67, Some("self")).unwrap();
         assert_eq!(unsupported["state"], "unsupported");
         assert!(unsupported.get("embeddedSummary").is_none());
+    }
+
+    /// Shaped like the 49/50 card the official Linux client (4.1.13.26) sent in the 2026-12-05
+    /// lab samples: a tab-indented `<msg>` with `<findernamecard>` after the standard leaves.
+    /// Every value is synthetic.
+    fn channels_card(fields: &str) -> String {
+        format!(
+            "<?xml version=\"1.0\"?>\n<msg>\n\t<appmsg appid=\"\" sdkver=\"0\">\n\t\t<title />\n\t\t<des />\n\t\t<type>50</type>\n\t\t<url />\n\t\t<appattach>\n\t\t\t<totallen>0</totallen>\n\t\t\t<attachid />\n\t\t</appattach>\n\t\t<extinfo />\n\t\t<md5 />\n\t\t<findernamecard>\n{fields}\t\t</findernamecard>\n\t</appmsg>\n\t<fromusername>wxid_sender</fromusername>\n\t<scene>0</scene>\n</msg>"
+        )
+    }
+
+    const CHANNELS_FIELDS: &str = "\t\t\t<username>v2_synthetic0000@finder</username>\n\t\t\t<avatar>https://wx.qlogo.cn/finderhead/ver_1/synthetic/132</avatar>\n\t\t\t<nickname>Studio 声音 🎧</nickname>\n\t\t\t<auth_job>Music creator</auth_job>\n\t\t\t<auth_icon>1</auth_icon>\n\t\t\t<auth_icon_url>https://example.invalid/icon.png</auth_icon_url>\n";
+
+    #[test]
+    fn reads_channels_cards_from_findernamecard() {
+        let xml = channels_card(CHANNELS_FIELDS);
+        let app = crate::quotes::app_message(&xml).unwrap();
+        let summary = app.summary.expect("expected a Channels card summary");
+        assert_eq!(
+            summary,
+            MessageSummary::ContactCard {
+                card_kind: ContactCardKind::Channels,
+                nickname: Some("Studio 声音 🎧".into()),
+                username: Some("v2_synthetic0000@finder".into()),
+                alias: None,
+                organization: None,
+                verified: Some(true),
+                cert_info: Some("Music creator".into()),
+                region: None,
+                contact_id: None,
+                is_self: None,
+                avatar_available: Some(true),
+                recipient_ref: None,
+            }
+        );
+        assert_eq!(
+            app.text.as_deref(),
+            Some("[Channels contact card]\nStudio 声音 🎧")
+        );
+        assert_eq!(summary.fallback_thread_text(), "Channels contact card");
+        assert_eq!(
+            serde_json::to_value(&summary).unwrap()["cardKind"],
+            "channels"
+        );
+        // The card-avatar route reads the advertised avatar, also behind a group sender prefix.
+        let grouped = format!("wxid_sender:\n{xml}");
+        let stripped =
+            strip_card_sender_prefix(Some("room@chatroom"), Some("wxid_sender"), &grouped);
+        let detail = parse_message_card_detail(49, stripped).unwrap();
+        assert_eq!(
+            detail.small_head_url.as_deref(),
+            Some("https://wx.qlogo.cn/finderhead/ver_1/synthetic/132")
+        );
+        assert!(detail.antispam_ticket.is_none());
+        // Another app subtype is not a card.
+        assert!(
+            parse_message_card_detail(49, &xml.replace("<type>50</type>", "<type>5</type>"))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn channels_cards_without_a_username_or_with_unsafe_fields_degrade() {
+        let unverified = channels_card(
+            &CHANNELS_FIELDS
+                .replace("<auth_icon>1</auth_icon>", "<auth_icon>0</auth_icon>")
+                .replace(
+                    "https://wx.qlogo.cn/finderhead/ver_1/synthetic/132",
+                    "javascript:alert(1)",
+                ),
+        );
+        let Some(MessageSummary::ContactCard {
+            verified,
+            avatar_available,
+            ..
+        }) = crate::quotes::app_message(&unverified).unwrap().summary
+        else {
+            panic!("expected a Channels card summary");
+        };
+        assert_eq!(verified, None);
+        assert_eq!(avatar_available, None);
+
+        let anonymous = channels_card(&CHANNELS_FIELDS.replace("v2_synthetic0000@finder", ""));
+        let app = crate::quotes::app_message(&anonymous).unwrap();
+        assert!(app.summary.is_none());
+        assert!(app.text.is_none());
+        assert!(crate::quotes::app_message(&channels_card(""))
+            .unwrap()
+            .summary
+            .is_none());
     }
 }

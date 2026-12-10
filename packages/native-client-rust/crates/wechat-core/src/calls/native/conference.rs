@@ -2,9 +2,10 @@
 use super::*;
 use crate::{
     call_types::{CallConferenceInvitation, CallInvitationStatus, CallParticipant},
-    calls::notifications::IncomingNotification,
+    calls::notifications::{IncomingNotification, INVITE_RETENTION},
 };
 use wechat_calls::session::{ConferenceCreateTarget, ConferenceSession, ConferenceTarget};
+use wechat_error::codes;
 use wechat_protocol::calls::incoming::{ConferenceJoinContext, NotificationPayload};
 
 mod receive;
@@ -48,7 +49,11 @@ pub(super) struct Pending {
     invitation_id: String,
     context: ConferenceJoinContext,
     note: Arc<IncomingNotification>,
+    /// End of the ring limit: the invitation can be joined until then.
     expires: Instant,
+    /// The locator is kept until then, after the ring limit, so a redelivered
+    /// copy that is still fresh cannot become a new invitation.
+    retained: Instant,
     withdrawn: AtomicBool,
     spent: AtomicBool,
 }
@@ -75,16 +80,20 @@ fn failure_code(error: &anyhow::Error) -> &'static str {
         let code = match cause.to_string().as_str() {
             "Call authority changed during host operation" => "authority_changed",
             "Call account lineage changed" => "lineage_changed",
-            "session_superseded" => "session_superseded",
-            "auth_required" => "auth_required",
+            text if text == codes::SESSION_SUPERSEDED.as_str() => {
+                codes::SESSION_SUPERSEDED.as_str()
+            }
+            text if text == codes::AUTH_REQUIRED.as_str() => codes::AUTH_REQUIRED.as_str(),
             "Call accepted policy changed" => "policy_changed",
             "Current call state not accepted" => "current_state_unaccepted",
             "Unexpected call host state change" => "host_state_changed",
             "Call account changed beyond its cookie" => "concurrent_state_changed",
             "Call accepted credentials changed" => "credentials_changed",
             "Selected call host route unsupported" => "host_route_unsupported",
-            "invalid_call_action" => "journal_route_rejected",
-            "call_needs_review" => "cleanup_blocked_by_uncertain_action",
+            text if text == codes::INVALID_CALL_ACTION.as_str() => "journal_route_rejected",
+            text if text == codes::CALL_NEEDS_REVIEW.as_str() => {
+                "cleanup_blocked_by_uncertain_action"
+            }
             "Conference entry no longer current" => "entry_expired",
             "Call control request was not submitted" => "admission_revoked",
             "Call host outcome unknown" => "host_outcome_unknown",
@@ -128,9 +137,10 @@ pub(super) fn observe(inner: &Inner, note: Arc<IncomingNotification>, ttl: Durat
     let Ok(mut pending) = inner.conferences.lock() else {
         return;
     };
-    // Keep withdrawn/spent locators until their original deadline. A delayed
-    // retransmission cannot give that same room a new invitation identity.
-    pending.retain(|_, item| item.note.lease.current() && Instant::now() < item.expires);
+    // Keep withdrawn, spent and expired locators for as long as a copy of the
+    // invitation could still arrive fresh. A delayed retransmission cannot give
+    // that same room a new invitation identity.
+    pending.retain(|_, item| item.note.lease.current() && Instant::now() < item.retained);
     match &note.control.payload {
         NotificationPayload::Invite(_) => {
             let Ok(context) = note.control.carrier.conference_join_context() else {
@@ -160,6 +170,7 @@ pub(super) fn observe(inner: &Inner, note: Arc<IncomingNotification>, ttl: Durat
                 context,
                 note,
                 expires: Instant::now() + ttl.min(Duration::from_secs(60)),
+                retained: Instant::now() + ttl.max(INVITE_RETENTION),
                 withdrawn: AtomicBool::new(false),
                 spent: AtomicBool::new(false),
             });
@@ -677,7 +688,7 @@ mod tests {
             ])
             .unwrap();
             let message = wire::decode_add_message(&original, &own).unwrap();
-            let control = crate::calls::incoming::decode_system_control(&message)
+            let control = wechat_protocol::calls::system_message::decode_system_control(&message)
                 .unwrap()
                 .unwrap();
             Arc::new(IncomingNotification {
@@ -707,8 +718,6 @@ mod tests {
                         }],
                         continuation: false,
                     },
-                    "synthetic",
-                    "synthetic",
                 )
                 .unwrap();
         }

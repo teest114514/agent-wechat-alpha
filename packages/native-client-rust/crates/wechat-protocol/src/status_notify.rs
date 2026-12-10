@@ -9,19 +9,26 @@ use super::*;
 pub(crate) const CGI: u16 = 251;
 pub(crate) const PATH: &str = "/cgi-bin/micromsg-bin/statusnotify";
 
+/// Frozen conversation read-session notification boundary for `statusnotify`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionReadNotification {
+    /// Target peer or group username.
     pub peer_username: String,
+    /// Decimal server message ID of the last read message.
     pub last_message_server_id: String,
+    /// Creation timestamp (Unix seconds) of that message.
     pub last_message_create_time: u32,
     /// A stable request identity retained with the durable frozen boundary.
     pub client_message_id: String,
 }
 
+/// Decoded response from `statusnotify`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionReadReply {
+    /// Service return code from `BaseResponse`.
     pub service_code: i32,
+    /// Whether `service_code == 0`.
     pub accepted: bool,
 }
 
@@ -76,21 +83,6 @@ pub(crate) fn response(bytes: &[u8]) -> Result<SessionReadReply> {
         service_code: code,
         accepted: code == 0,
     })
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl NativeClient {
-    /// Submit once, with no renewal, retry, or login fallback. A caller must
-    /// retain the boundary and request identity before invoking this method.
-    #[doc(hidden)]
-    pub(crate) fn notify_read_session_snapshot(
-        &self,
-        state: &mut AccountState,
-        notification: &SessionReadNotification,
-    ) -> Result<SessionReadReply> {
-        let body = request(state, notification)?;
-        response(&self.authenticated_rpc(state, CGI, PATH, &body)?)
-    }
 }
 
 #[cfg(test)]

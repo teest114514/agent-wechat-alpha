@@ -110,6 +110,24 @@ A new message arrives as a `message.committed` event whose `data` holds `message
 
 Other events report changes to saved data. For example, `group.updated` fires when a saved group's name, notification setting, announcement or members change. Re-read the group when it arrives.
 
+A Moments notice (a like, comment, reply or mention on your posts or comments) arrives as `moment_notice.committed` once it is saved. Its `data` is the notice as `GET /moment-notices` returns it, with the same `id`, so you don't need to fetch it. `moment_notice.removed` carries the `id`, `momentId` and `commentId` of a notice that a deleted comment took off the list; ignore an `id` you haven't seen.
+
+### Event kinds
+
+| Kind | When it fires | What to do |
+| --- | --- | --- |
+| `message.committed`, `message.updated`, `message.recalled` | A message was saved, changed or recalled | Fetch the message by `messageId` when there is one. A `change` of `file_upload_removed` means the message is gone |
+| `thread.updated`, `thread.read-state` | A chat's list entry or read state changed | Re-read the chat by `threadId` |
+| `group.updated` | A group's details or members changed | Re-read the group by `groupId` |
+| `contact.updated`, `contacts.labels.updated` | A contact or the label list changed | Re-read the contact by `contactId` when it is set, or the labels |
+| `friend_request.updated` | A friend request arrived or changed | Re-read the friend requests |
+| `account.updated`, `account.connection`, `account.settings_updated` | Sign-in, connection or daemon settings changed | Re-read the account |
+| `operation.updated`, `send.updated`, `job.updated`, `media.ready` | An operation, send or media job moved on, or an attachment became readable (a contact, avatar, label or group refresh or sync announces only its final state) | Read it by `id` or `assetId` |
+| `favorites.sync`, `sticker-collections.changed`, `metadata.changed` | Favorites, stickers or fetched contact and group details were saved | Re-read what changed |
+| `moment_notice.committed`, `moment_notice.removed` | A Moments notice was saved or removed | Use the notice in `data` |
+
+[`interfaces/http/events.txt`](https://github.com/thisnick/agent-wechat/blob/main/interfaces/http/events.txt) lists every field of each kind's `data`, generated from the code. The TypeScript SDK types them too: `knownEvent(event)` returns an event that narrows on `kind`. Kinds marked `diagnostic` there report what the daemon did; their data may change without notice, so don't build on them. Ignore any kind or field you don't know: newer daemons add them.
+
 - **Start point.** Without a cursor the stream starts at the beginning of the log. Add `?newest=true` to receive only events from now on.
 - **Resume.** After a disconnect or restart, reconnect with `?after=CURSOR` or the standard `Last-Event-ID` header, and the daemon replays what you missed.
 - **Acknowledge.** `POST /consumers/{name}/ack` with `{"cursor": "..."}` records how far a named consumer has processed. An ack never marks a message read.
@@ -126,7 +144,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/jso
   "$WX/accounts/$ACCOUNT/sends"
 ```
 
-The reply is `202` with a send. Poll `GET /sends/{id}`, or look it up by key with `GET /sends/by-idempotency-key?key=...`. Media sends are jobs: stage the bytes with `POST /uploads`, send the source ID, and poll `GET /jobs/{id}`. Other slow work, such as sign-in, returns an operation to poll at `GET /operations/{id}`. Closing your request does not cancel it.
+The reply is `202` with a send. Poll `GET /sends/{id}`, or look it up by key with `GET /sends/by-idempotency-key?key=...`. Media sends are jobs: stage the bytes with `POST /uploads`, send the source ID, and poll `GET /media-jobs/{id}`. Other slow work, such as sign-in, returns an operation to poll at `GET /account-operations/{id}`. Closing your request does not cancel it. These two routes were called `/jobs/{id}` and `/operations/{id}` before, and the older paths still work.
 
 A send in state `needs_review` has an unknown outcome: WeChat may have accepted it. Check the chat; don't resend with a new key. [Sends and recovery](/how-it-works/sends/) explains the states.
 
@@ -142,5 +160,6 @@ A send in state `needs_review` has an unknown outcome: WeChat may have accepted 
 - **Retry with the same idempotency key.** After a timeout or an unclear result from a send or other change, repeat the request with the key you used. A new key can send or apply it twice.
 - **`unknown` doesn't mean a friend or a personal account.** A contact's `relation` is `friend` or `non_contact` when the saved data establishes it, and `unknown` when it can't. A peer's `classification` can be `unknown` or missing. Don't treat either as a friend, personal-account or Official Account signal.
 - **A forwarded chat history can arrive late.** Its card may show up after later messages, and when its body is fetched afterward you get a `message.updated` event. Fetch `GET /messages/{messageId}` again to read the update.
+- **A file can replace its upload notice.** While the sender uploads a file, the chat holds an upload notice (`summary.kind` `file_upload`); asking for its attachment returns `file_upload_pending`. When the file arrives, the same message ID becomes the file and you get `message.updated` with `change: "file_upload_completed"`, not a second `message.committed`. In the rare case that the file was already saved, or was recalled before it arrived, the notice is deleted instead and you get `message.updated` with `change: "file_upload_removed"`; the message no longer exists.
 - A media `state` can be `pending`, `available`, `failed`, `cancelled`, `expired` or `unsupported`. `retryable` says whether asking again can still work: a failed image, voice note or sticker can be requested again. See [Send and download attachments](/use/media/).
 </Aside>

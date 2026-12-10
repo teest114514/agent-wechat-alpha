@@ -1,19 +1,8 @@
 use super::*;
+use wechat_error::codes;
 
-fn event(tx: &rusqlite::Transaction<'_>, kind: &str, value: &Value) -> Result<()> {
-    let sequence: i64 =
-        tx.query_row("SELECT COALESCE(MAX(sequence),0)+1 FROM events", [], |r| {
-            r.get(0)
-        })?;
-    tx.execute(
-        "INSERT INTO events VALUES(?1,?2,?3,?4)",
-        params![
-            sequence,
-            kind,
-            serde_json::to_string(value)?,
-            chrono::Utc::now().to_rfc3339()
-        ],
-    )?;
+fn event(tx: &rusqlite::Transaction<'_>, data: &impl EventData) -> Result<()> {
+    crate::insert_event_now(tx, data)?;
     crate::trim_events(tx)?;
     Ok(())
 }
@@ -32,11 +21,11 @@ impl Store {
             let tx = db.transaction()?;
             let existing: Option<(String,String,String,String,String)> = tx.query_row("SELECT kind,state,result_json,created_at,updated_at FROM operations WHERE id=?1", [&op.id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional()?;
             if let Some((kind,state,result,created_at,updated_at)) = existing {
-                if kind != op.kind { bail!("idempotency_conflict"); }
+                if kind != op.kind { bail!(codes::IDEMPOTENCY_CONFLICT); }
                 return Ok((Operation { id: op.id.clone(), account_id: op.account_id.clone(),kind,state,result:serde_json::from_str(&result)?,created_at,updated_at }, false));
             }
             let pending: Option<Vec<u8>> = tx.query_row("SELECT value FROM runtime WHERE key='logout-pending'", [], |r| r.get(0)).optional()?;
-            if pending.is_some() { bail!("operation_in_progress"); }
+            if pending.is_some() { bail!(codes::OPERATION_IN_PROGRESS); }
             for (key,value) in [("logged-out",epoch),("logout-epoch",epoch),("desired",b"disconnected".as_slice()),("logout-pending",op.id.as_bytes())] {
                 tx.execute("INSERT INTO runtime VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![key,value])?;
             }
@@ -50,8 +39,15 @@ impl Store {
             for id in queued {crate::outbox::event(&tx,&super::read_send(&tx,&op.account_id,&id)?)?;}
             crate::media::cancel_queued_media_for_logout(&tx,&op.account_id)?;
             tx.execute("INSERT INTO operations VALUES(?1,?2,?3,?4,?5,?6)", params![op.id,op.kind,op.state,serde_json::to_string(&op.result)?,op.created_at,op.updated_at])?;
-            event(&tx,"account.updated",&serde_json::json!({"accountId":op.account_id,"authentication":"logged_out","autoLoginSuppressed":true}))?;
-            event(&tx,"operation.updated",&serde_json::json!({"id":op.id,"kind":op.kind,"state":op.state}))?;
+            let signed_out = AccountUpdatedEvent {
+                account_id: op.account_id.clone(),
+                authentication: Some("logged_out".into()),
+                auto_login_suppressed: Some(true),
+                connection: None,
+                own_nickname: None,
+            };
+            event(&tx, &signed_out)?;
+            event(&tx, &OperationUpdatedEvent::of(op))?;
             tx.commit()?;
             Ok((op.clone(),true))
         })
@@ -91,11 +87,7 @@ impl Store {
                     [op.id.as_bytes()],
                 )?;
             }
-            event(
-                &tx,
-                "operation.updated",
-                &serde_json::json!({"id":op.id,"kind":op.kind,"state":op.state}),
-            )?;
+            event(&tx, &OperationUpdatedEvent::of(op))?;
             tx.commit()?;
             Ok(())
         })

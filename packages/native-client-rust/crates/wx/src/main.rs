@@ -1,6 +1,8 @@
+mod contact_labels_cli;
 mod contact_requests_cli;
 use anyhow::{bail, Context, Result};
 use clap::{Args, FromArgMatches, Parser, Subcommand};
+use contact_requests_cli::{ContactPrivacyOptions, ContactRemarkOptions};
 use serde_json::{json, Value};
 #[cfg(all(unix, test))]
 use std::os::unix::fs::MetadataExt;
@@ -14,24 +16,44 @@ use wechat_core::Core;
 mod calls_cli;
 mod cli_help;
 mod client_actions;
+mod media_cli;
+use media_cli::private_media_output;
+mod article_cli;
 mod completions;
 mod config;
 mod connection;
 mod daemon;
 mod doctor;
 mod doctor_discovery;
+mod downloads_cli;
 mod events;
+mod favorites_cli;
+mod groups_cli;
+use groups_cli::GroupCommand;
+mod chats_cli;
+use chats_cli::ChatCommand;
 mod feedback;
+mod job_commands;
+use job_commands::{MediaJobAction, MediaJobsCommand, OperationAction};
 mod login;
+mod messages_send_args;
+mod moments_cli;
 mod outcome;
 mod output;
 mod parent_watch;
 mod port_owner;
 mod profile_cli;
 mod profile_export;
+mod renamed_routes;
+mod run_account;
+mod run_commands;
+mod run_startup;
 mod service;
 mod settings;
 mod stickers_cli;
+mod transfer_commands;
+mod wait;
+use messages_send_args::MessageSendArgs;
 use outcome::{failure, set_exit};
 use output::Output;
 
@@ -102,6 +124,11 @@ enum Command {
     Stickers {
         #[command(subcommand)]
         command: stickers_cli::StickerCommand,
+    },
+    /// Read saved Favorites and their tags; add chat messages, remove favorites and change tags.
+    Favorites {
+        #[command(subcommand)]
+        command: favorites_cli::FavoriteCommand,
     },
     /// Show the CLI version, build target and API capabilities.
     Version,
@@ -178,20 +205,27 @@ enum Command {
         #[arg(long, default_value_t = 30, conflicts_with = "detach")]
         wait: u64,
     },
+    /// List transfers still waiting for their receiver.
+    Transfers {
+        #[command(subcommand)]
+        command: transfer_commands::TransfersCommand,
+    },
     /// Find chats and change their read state and settings.
     Chats {
         #[command(subcommand)]
         command: ChatCommand,
     },
-    /// Inspect background jobs and repair local profile writes.
-    Jobs {
+    /// Inspect, cancel or retry media jobs: file, image, video and voice sends, downloads and sticker work.
+    #[command(alias = "jobs")]
+    MediaJobs {
         #[command(subcommand)]
-        command: JobsAction,
+        command: MediaJobsCommand,
     },
-    /// Inspect, cancel or retry account operations.
-    Operations {
+    /// Inspect or cancel account operations: sign-in, sync, recall, forward, contact and group changes, and media writeback repair.
+    #[command(alias = "operations")]
+    AccountOperations {
         #[command(subcommand)]
-        command: ResourceAction,
+        command: OperationAction,
     },
     /// Sign the selected account in or out of WeChat.
     Auth {
@@ -212,7 +246,7 @@ enum Command {
     Contacts {
         #[command(subcommand)]
         command: Option<ContactCommand>,
-        /// Only list contacts whose name or ID contains this text.
+        /// Only list contacts whose name, remark, ID, label, description or name/remark pinyin (full or initials) contains this text.
         #[arg(long)]
         search: Option<String>,
         /// Continue from the next-page cursor of the previous result.
@@ -223,12 +257,18 @@ enum Command {
     Groups {
         #[command(subcommand)]
         command: Option<GroupCommand>,
-        /// Only list groups whose name or ID contains this text.
+        /// Only list groups whose name, remark, ID or name/remark pinyin (full or initials) contains this text.
         #[arg(long)]
         search: Option<String>,
         /// Continue from the next-page cursor of the previous result.
         #[arg(long)]
         cursor: Option<String>,
+    },
+    /// Read the Moments feed, albums, posts and notices, save their photos and
+    /// videos, like or comment on posts, and post and delete your own posts.
+    Moments {
+        #[command(subcommand)]
+        command: moments_cli::MomentsCommand,
     },
     /// Read or send messages and retrieve their attachments.
     Messages {
@@ -359,45 +399,6 @@ enum AccountCommand {
     Disconnect,
 }
 #[derive(Subcommand)]
-enum JobsAction {
-    #[command(flatten)]
-    Resource(ResourceAction),
-    /// Repair local profile writes using saved bytes and receipts.
-    RepairWriteback {
-        /// Repair at most this many saved items in one run (1 to 100).
-        #[arg(long, default_value_t = 25)]
-        limit: usize,
-        /// Return as soon as the work is queued instead of waiting for it.
-        #[arg(long)]
-        detach: bool,
-        /// Seconds to wait for completion; the work keeps running after the wait ends.
-        #[arg(long, default_value_t = 30, conflicts_with = "detach")]
-        wait: u64,
-    },
-}
-#[derive(Subcommand)]
-enum ResourceAction {
-    #[command(alias = "status")]
-    /// Show the current result and state of an item by ID.
-    Get {
-        /// ID printed when the job, operation or login attempt was started.
-        id: String,
-    },
-    /// Request cancellation of an item by ID.
-    Cancel {
-        /// ID printed when the job, operation or login attempt was started.
-        id: String,
-    },
-    /// Retry an eligible failed item by ID.
-    Retry {
-        /// ID printed when the job, operation or login attempt was started.
-        id: String,
-        /// Reuse a completed file upload whose message submission never started.
-        #[arg(long)]
-        reuse_completed_upload: bool,
-    },
-}
-#[derive(Subcommand)]
 enum ContactCommand {
     /// List saved contacts with optional pagination.
     List {
@@ -414,32 +415,44 @@ enum ContactCommand {
 
     /// Discover a person on WeChat by WeChat ID. Phone lookup is unverified.
     Search {
-        /// Discovery query, distinct from local contacts find.
+        /// Discovery query, distinct from local contacts find. A WeCom person's ID ends in `@openim`.
         query: String,
+        /// Group (`@chatroom`) the WeCom person is a member of, to find them there.
+        #[arg(long)]
+        group: Option<String>,
+    },
+    /// List, refresh, create, rename or delete the account's contact labels (tags).
+    Labels {
+        #[command(subcommand)]
+        command: contact_labels_cli::ContactLabelCommand,
     },
     /// Inspect, send, accept or locally delete friend-request conversations.
     Requests {
         #[command(subcommand)]
         command: ContactRequestCommand,
     },
-    /// Change a contact's privacy settings or remark; keep omitted settings.
-    #[command(group(clap::ArgGroup::new("contact_change").args(["chats_only", "hide_my_posts", "hide_their_posts", "remark", "clear_remark"]).required(true).multiple(true)))]
+    /// Change a contact's privacy settings, remark, labels, star or block; keep omitted settings.
+    #[command(group(clap::ArgGroup::new("contact_change").args(["chats_only", "hide_my_posts", "hide_their_posts", "remark", "clear_remark", "labels", "clear_labels", "starred", "blocked"]).required(true).multiple(true)))]
     Set {
         /// Exact existing contact ID.
         id: String,
+        #[command(flatten)]
+        marks: contact_requests_cli::ContactMarkOptions,
         #[command(flatten)]
         privacy: ContactPrivacyOptions,
         #[command(flatten)]
         remark: ContactRemarkOptions,
         #[command(flatten)]
-        options: MutationOptions,
+        labels: contact_labels_cli::ContactLabelOptions,
+        #[command(flatten)]
+        options: SettingOptions,
     },
     /// Remove this account's contact relationship while preserving chat history.
     Remove {
-        /// Exact existing ordinary contact ID.
+        /// Exact existing contact ID, ordinary or WeCom.
         id: String,
         #[command(flatten)]
-        options: MutationOptions,
+        options: SettingOptions,
     },
 
     #[command(flatten)]
@@ -450,29 +463,6 @@ enum ContactCommand {
         #[arg(required = true, num_args = 1..=2)]
         ids: Vec<String>,
     },
-}
-
-#[derive(Args, Clone, Default)]
-struct ContactRemarkOptions {
-    /// Set your private name for this contact; outer spaces are removed. Change privacy in a separate command.
-    #[arg(long, conflicts_with_all = ["clear_remark", "chats_only", "hide_my_posts", "hide_their_posts"])]
-    remark: Option<String>,
-    /// Clear your private name for this contact.
-    #[arg(long, conflicts_with_all = ["chats_only", "hide_my_posts", "hide_their_posts"])]
-    clear_remark: bool,
-}
-
-#[derive(Args, Clone, Copy, Default)]
-struct ContactPrivacyOptions {
-    /// Whether to restrict this relationship to chats (true or false).
-    #[arg(long, action = clap::ArgAction::Set)]
-    chats_only: Option<bool>,
-    /// Whether to hide your posts from this contact (true or false).
-    #[arg(long, action = clap::ArgAction::Set)]
-    hide_my_posts: Option<bool>,
-    /// Whether to hide this contact's posts (true or false).
-    #[arg(long, action = clap::ArgAction::Set)]
-    hide_their_posts: Option<bool>,
 }
 
 #[derive(Subcommand)]
@@ -534,7 +524,7 @@ enum ContactRequestCommand {
         #[arg(long)]
         expected_version: String,
         #[command(flatten)]
-        options: MutationOptions,
+        options: SettingOptions,
     },
 }
 
@@ -562,9 +552,9 @@ enum CatalogCommand {
         /// ID of the contact or group, from the matching list command.
         id: String,
     },
-    /// Find saved entries matching a name or ID.
+    /// Find saved entries matching a name, remark, pinyin or ID; contacts also match label names and description.
     Find {
-        /// Name or ID text to search for.
+        /// Text to search for: a name, remark, pinyin (full or initials) or ID.
         query: String,
     },
     /// Refresh one entry from WeChat.
@@ -593,77 +583,6 @@ enum CatalogCommand {
         wait: u64,
     },
 }
-#[derive(Subcommand)]
-enum ChatCommand {
-    /// Pin an ordinary direct chat or group to the top of the thread list.
-    Pin {
-        /// Chat ID from wx chats list.
-        id: String,
-        #[command(flatten)]
-        options: MutationOptions,
-    },
-    /// Unpin an ordinary direct chat or group.
-    Unpin {
-        /// Chat ID from wx chats list.
-        id: String,
-        #[command(flatten)]
-        options: MutationOptions,
-    },
-    /// Mute a direct chat or group.
-    Mute {
-        /// Chat ID from wx chats list.
-        id: String,
-        #[command(flatten)]
-        options: MutationOptions,
-    },
-    /// Unmute a direct chat or group.
-    Unmute {
-        /// Chat ID from wx chats list.
-        id: String,
-        #[command(flatten)]
-        options: MutationOptions,
-    },
-    /// List chats with optional pagination and kind filtering.
-    List {
-        /// Return at most this many items.
-        #[arg(long)]
-        limit: Option<usize>,
-        /// Continue from the next-page cursor of the previous result.
-        #[arg(long)]
-        cursor: Option<String>,
-        /// Only list chats of this kind: direct, group or system.
-        #[arg(long)]
-        kind: Option<String>,
-    },
-    /// Show one chat and its current read-state version.
-    Get {
-        /// Chat ID from wx chats list.
-        id: String,
-    },
-    /// Find chats matching a name or ID.
-    Find {
-        /// Name or ID text to search for.
-        query: String,
-        /// Only find chats of this kind: direct, group or system.
-        #[arg(long)]
-        kind: Option<String>,
-    },
-    /// Mark the whole chat read using its current read-state version.
-    Read {
-        /// Chat ID from wx chats list.
-        id: String,
-        /// Read-state version from wx chats get; refused if the chat changed since.
-        #[arg(long)]
-        expected_version: String,
-    },
-    /// Retained for compatibility; opening a native GUI is unsupported.
-    #[command(hide = true)]
-    Open {
-        /// Chat ID from wx chats list.
-        id: String,
-    },
-}
-
 #[derive(Args)]
 struct MutationOptions {
     /// Reuse this key when retrying so the daemon applies the request only once.
@@ -676,71 +595,16 @@ struct MutationOptions {
     #[arg(long, default_value_t = 30, conflicts_with = "detach")]
     wait: u64,
 }
-#[derive(Subcommand)]
-enum GroupCommand {
-    /// List saved entries with optional pagination.
-    List {
-        /// Return at most this many items.
-        #[arg(long)]
-        limit: Option<usize>,
-        /// Continue from the next-page cursor of the previous result.
-        #[arg(long)]
-        cursor: Option<String>,
-    },
-
-    #[command(flatten)]
-    Catalog(CatalogCommand),
-    /// Fetch the member roster for a known group ID live from WeChat without saving it.
-    Lookup {
-        /// Group ID, ending in @chatroom, to fetch the member roster for.
-        room: String,
-        /// Roster version to request from WeChat; the reply shows the current version.
-        #[arg(long, default_value_t = 0)]
-        version: u32,
-    },
-    /// Create a group with two to forty initial members.
-    Create {
-        /// Contact IDs of the initial members, from wx contacts list; two to forty.
-        #[arg(required = true, num_args = 2..=40)]
-        members: Vec<String>,
-        /// Shared name for the new group.
-        #[arg(long)]
-        name: Option<String>,
-        #[command(flatten)]
-        options: MutationOptions,
-    },
-    /// Change a group's shared name.
-    Rename {
-        /// Group ID from wx groups list.
-        id: String,
-        /// New shared name for the group.
-        name: String,
-        #[command(flatten)]
-        options: MutationOptions,
-    },
-    /// Leave a group while retaining local history.
-    Leave {
-        /// Group ID from wx groups list.
-        id: String,
-        #[command(flatten)]
-        options: MutationOptions,
-    },
-    /// Change your display name in a group.
-    MyName {
-        /// Group ID from wx groups list.
-        id: String,
-        /// Your new display name in this group.
-        display_name: String,
-        #[command(flatten)]
-        options: MutationOptions,
-    },
-    /// Clear a group's announcement when permitted.
-    ClearAnnouncement {
-        /// Group ID from wx groups list.
-        id: String,
-        #[command(flatten)]
-        options: MutationOptions,
-    },
+/// Options for a change that sets a value. Repeating it leaves the same
+/// result, so it takes no idempotency key: run the command again to retry.
+#[derive(Args)]
+struct SettingOptions {
+    /// Return as soon as the work is queued instead of waiting for it.
+    #[arg(long)]
+    detach: bool,
+    /// Seconds to wait for completion; the work keeps running after the wait ends.
+    #[arg(long, default_value_t = 30, conflicts_with = "detach")]
+    wait: u64,
 }
 #[derive(Subcommand)]
 enum MemberCommand {
@@ -834,7 +698,7 @@ enum AuthCommand {
     /// Inspect or cancel a WeChat login attempt.
     Attempts {
         #[command(subcommand)]
-        command: ResourceAction,
+        command: OperationAction,
     },
     /// Sign in using saved device trust or a phone-approved QR code.
     Login {
@@ -936,6 +800,9 @@ enum MessageCommand {
         #[arg(long, default_value_t = 30, conflicts_with = "detach")]
         wait: u64,
     },
+    /// Accept or send back a transfer you received.
+    #[command(subcommand)]
+    Transfer(transfer_commands::TransferCommand),
     /// Stream message events, optionally saving a resume cursor.
     Watch {
         /// Start after this event cursor, such as the last one you processed. Without it, the watch resumes from --cursor-file or starts from the newest event.
@@ -951,6 +818,9 @@ enum MessageCommand {
         thread: String,
         /// Message ID from wx messages list.
         id: String,
+        /// Item ID inside a forwarded chat history, from wx messages get (such as 3 or 3_0). A chat history's attachments belong to its items.
+        #[arg(long)]
+        item: Option<String>,
         /// Copy to retrieve: images have thumbnail, standard and original; videos normal and original; voice encoded. best picks the best available and full means original.
         #[arg(long,default_value="best",value_parser=["best","thumbnail","standard","original","full","normal","encoded"])]
         quality: String,
@@ -972,10 +842,10 @@ enum MessageCommand {
         #[command(subcommand)]
         command: SendAction,
     },
-    /// Inspect or cancel outgoing voice jobs.
+    /// Inspect, cancel or retry outgoing voice jobs.
     Voice {
         #[command(subcommand)]
-        command: ResourceAction,
+        command: MediaJobAction,
     },
     /// List messages in a chat.
     List {
@@ -995,7 +865,12 @@ enum MessageCommand {
         /// Message ID from wx messages list, checked to belong to the chat.
         id: Option<String>,
     },
-    /// Send text, a URL share, a contact card, an image, a file, a video or a voice note.
+    /// Print the Official Account article a message links to, as Markdown. The daemon fetches the page with the account's web session; only mp.weixin.qq.com links are read.
+    Article {
+        /// Message ID from wx messages list (the id field).
+        id: String,
+    },
+    /// Send text, a URL share, a music card, a contact card, an image, a file, a video, a voice note, a Group Note entry or a pat.
     Send(Box<MessageSendArgs>),
     /// Forward one or more stored messages to a chat, individually or combined into a chat-history record.
     Forward {
@@ -1032,6 +907,13 @@ enum MessageCommand {
         )]
         wait: u64,
     },
+    /// Download one or more stored messages as a raw file, ZIP archive or extracted directory.
+    Download(Box<downloads_cli::DownloadArgs>),
+    /// Inspect, save or cancel an ephemeral message download bundle.
+    Downloads {
+        #[command(subcommand)]
+        command: downloads_cli::DownloadsAction,
+    },
     /// Show an outgoing send by ID.
     SendStatus {
         /// Send ID printed by wx messages send.
@@ -1047,68 +929,6 @@ enum MessageCommand {
     },
     /// Fetch new messages for the selected account.
     Sync,
-}
-#[derive(Args)]
-struct MessageSendArgs {
-    /// Chat ID to send to, from wx chats list.
-    thread: String,
-    /// Send this URL as a shared link card; --title is required.
-    #[arg(long, group = "payload", requires = "title")]
-    share: Option<String>,
-    /// Title shown on the shared link card.
-    #[arg(long, requires = "share")]
-    title: Option<String>,
-    /// Description shown on the shared link card.
-    #[arg(long, requires = "share")]
-    description: Option<String>,
-    /// Thumbnail image URL shown on the shared link card.
-    #[arg(long, requires = "share")]
-    thumbnail_url: Option<String>,
-    /// Send a contact card for a contact ID, Official Account ID, or "self".
-    #[arg(long, group = "payload", value_name = "CONTACT_ID")]
-    contact_card: Option<String>,
-    /// Send this text message.
-    #[arg(long, group = "payload")]
-    text: Option<String>,
-    /// Quote a stored message in this chat; also supply its exact server ID.
-    #[arg(long, requires_all = ["text", "quote_server_id"], conflicts_with_all = ["share", "contact_card", "image", "file", "video", "voice"])]
-    quote_message_id: Option<String>,
-    /// Exact server ID of the quoted message; use it with --quote-message-id.
-    #[arg(long, requires_all = ["text", "quote_message_id"], conflicts_with_all = ["share", "contact_card", "image", "file", "video", "voice"])]
-    quote_server_id: Option<String>,
-    /// Mention a group member by account ID; repeat for multiple members.
-    #[arg(long, requires = "text", conflicts_with_all = ["mention_all", "share", "contact_card", "image", "file", "video", "voice"])]
-    mention: Vec<String>,
-    /// Mention all group members (WeChat enforces the account's permissions).
-    #[arg(long, requires = "text", conflicts_with_all = ["mention", "share", "contact_card", "image", "file", "video", "voice"])]
-    mention_all: bool,
-    /// Send this image file.
-    #[arg(long, group = "payload")]
-    image: Option<PathBuf>,
-    /// Send this file as an attachment.
-    #[arg(long, group = "payload")]
-    file: Option<PathBuf>,
-    /// Send this MP4 video file.
-    #[arg(long, group = "payload")]
-    video: Option<PathBuf>,
-    /// Prepare normal playback, or include the unchanged original video too.
-    #[arg(long, requires = "video", value_parser = ["normal", "original"])]
-    video_quality: Option<String>,
-    /// Send a compressed image (default), or include its full-resolution original.
-    #[arg(long, requires = "image", value_parser = ["standard", "original"])]
-    image_quality: Option<String>,
-    /// Send this audio file as a voice message.
-    #[arg(long, group = "payload")]
-    voice: Option<PathBuf>,
-    /// Reuse this key when retrying so the daemon applies the request only once.
-    #[arg(long)]
-    idempotency_key: Option<String>,
-    /// Return as soon as the work is queued instead of waiting for it.
-    #[arg(long)]
-    detach: bool,
-    /// Seconds to wait for the send to finish (up to 3600 for attachments, 900 otherwise).
-    #[arg(long, default_value_t = 30, conflicts_with = "detach")]
-    wait: u64,
 }
 #[derive(Subcommand)]
 enum SendAction {
@@ -1317,53 +1137,6 @@ fn private_output(path: &Path, bytes: &[u8]) -> Result<()> {
     wechat_platform::sync_dir(parent)?;
     Ok(())
 }
-async fn private_media_output(
-    path: &Path,
-    response: reqwest::Response,
-    limit: usize,
-    expected_bytes: Option<u64>,
-    expected_sha256: Option<&str>,
-) -> Result<()> {
-    use futures_util::StreamExt;
-    use sha2::{Digest, Sha256};
-    use std::io::Write;
-    let expected = expected_bytes
-        .filter(|n| *n > 0 && *n <= limit as u64)
-        .context("invalid media size")?;
-    let expected_sha256 = expected_sha256
-        .filter(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
-        .context("invalid media digest")?;
-    if response.content_length().is_some_and(|n| n != expected) {
-        bail!("media integrity check failed");
-    }
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let mut temp = wechat_platform::private_tempfile_in(parent, ".wx-media-output-")?;
-    let mut stream = response.bytes_stream();
-    let mut hash = Sha256::new();
-    let mut size = 0u64;
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk?;
-        size = size
-            .checked_add(chunk.len() as u64)
-            .context("media size overflow")?;
-        if size > expected {
-            bail!("media integrity check failed");
-        }
-        hash.update(&chunk);
-        temp.write_all(&chunk)?;
-    }
-    if size != expected || !format!("{:x}", hash.finalize()).eq_ignore_ascii_case(expected_sha256) {
-        bail!("media integrity check failed");
-    }
-    temp.as_file().sync_all()?;
-    temp.persist_noclobber(path)
-        .map_err(|_| anyhow::anyhow!("output already exists or cannot be installed"))?;
-    wechat_platform::sync_dir(parent)?;
-    Ok(())
-}
 #[tokio::main]
 async fn main() {
     let _ = wechat_platform::use_current_user_default_owner();
@@ -1425,12 +1198,8 @@ async fn main() {
     }
     std::process::exit(outcome::exit());
 }
-async fn shutdown(core: Arc<Core>, parent: Option<parent_watch::ParentWatch>) {
-    async fn requested(core: &Core) {
-        while !core.stopping.load(std::sync::atomic::Ordering::SeqCst) {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    }
+/// Waits for a signal to stop the daemon, or for the process that started it to exit.
+async fn stop_requested(parent: Option<parent_watch::ParentWatch>) {
     // A parent that exits during startup is noticed once the daemon is ready,
     // because the watch keeps reporting the exit.
     async fn orphaned(parent: Option<parent_watch::ParentWatch>) {
@@ -1445,11 +1214,10 @@ async fn shutdown(core: Arc<Core>, parent: Option<parent_watch::ParentWatch>) {
     {
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
             .expect("signal registration");
-        tokio::select! { _=tokio::signal::ctrl_c()=>{}, _=term.recv()=>{}, _=requested(&core)=>{}, _=orphaned(parent)=>{} }
+        tokio::select! { _=tokio::signal::ctrl_c()=>{}, _=term.recv()=>{}, _=orphaned(parent)=>{} }
     }
     #[cfg(windows)]
-    tokio::select! { _=tokio::signal::ctrl_c()=>{}, _=requested(&core)=>{}, _=orphaned(parent)=>{} }
-    core.shutdown_gracefully().await;
+    tokio::select! { _=tokio::signal::ctrl_c()=>{}, _=orphaned(parent)=>{} }
 }
 
 struct AutoStart {
@@ -1466,6 +1234,8 @@ struct Remote {
     target: Option<connection::ClientTarget>,
     is_status_command: bool,
     auto_start: Option<AutoStart>,
+    /// Whether the daemon predates the `media-jobs` and `account-operations` paths.
+    older_paths: renamed_routes::OlderPaths,
 }
 impl Remote {
     fn parse_base(endpoint: &str) -> Result<reqwest::Url> {
@@ -1508,6 +1278,7 @@ impl Remote {
             target: None,
             is_status_command: false,
             auto_start: None,
+            older_paths: Default::default(),
         }
     }
     fn new(config: crate::config::ClientConfig) -> Result<Self> {
@@ -1527,6 +1298,7 @@ impl Remote {
             target: None,
             is_status_command: false,
             auto_start: None,
+            older_paths: Default::default(),
         })
     }
     async fn connect(
@@ -1608,6 +1380,7 @@ impl Remote {
             target: Some(target),
             is_status_command,
             auto_start,
+            older_paths: Default::default(),
         })
     }
     fn bearer_token(&self) -> String {
@@ -1683,6 +1456,9 @@ impl Remote {
         timeout: Duration,
         revision: Option<&str>,
     ) -> Result<reqwest::Response> {
+        let older = renamed_routes::older_path(path);
+        let path = self.older_paths.choose(path, older.as_deref());
+        let started = std::time::Instant::now();
         let mut retried_after_start = false;
         let response = loop {
             let request =
@@ -1755,23 +1531,13 @@ impl Remote {
                 }
             }
             let error: Value = response.json().await.unwrap_or(Value::Null);
+            if let Some(older) = self.older_paths.retry(path, older.as_deref(), code, &error) {
+                let left = timeout.saturating_sub(started.elapsed());
+                let retry = self.response_with_revision(method, older, body, key, left, revision);
+                return Box::pin(retry).await;
+            }
             let error_code = error["error"]["code"].as_str().unwrap_or("request_failed");
-            let exit = if code.as_u16() == 401 || code.as_u16() == 403 {
-                4
-            } else if matches!(
-                error_code,
-                "auth_required"
-                    | "needs_login"
-                    | "not_authenticated"
-                    | "saved_device_unavailable"
-                    | "upstream_unavailable"
-            ) {
-                5
-            } else if code.is_client_error() {
-                9
-            } else {
-                3
-            };
+            let exit = outcome::daemon_failure_exit(code.as_u16(), error_code);
             return Err(failure(
                 exit,
                 error_code,
@@ -1845,648 +1611,49 @@ fn query(path: String, values: &[(&str, Option<String>)]) -> String {
         url.query().map(|q| format!("?{q}")).unwrap_or_default()
     )
 }
-#[expect(clippy::too_many_lines)]
 async fn run(cli: Cli) -> Result<()> {
     // Record the parent first, while the process that started serve/session is still running.
-    let parent = match &cli.command {
-        Command::Serve {
-            exit_with_parent: true,
-        }
-        | Command::Calls {
-            command:
-                Some(calls_cli::CallsCommand::Session {
-                    command:
-                        Some(calls_cli::session::SessionCommand::Run {
-                            exit_with_parent: true,
-                            ..
-                        }),
-                }),
-        } => Some(parent_watch::ParentWatch::new().context("cannot watch the parent process")?),
-        _ => None,
-    };
+    let parent = run_startup::parent_watch(&cli.command)?;
     let output = Output::new(cli.json);
-    if matches!(
-        &cli.command,
-        Command::Calls {
-            command: Some(calls_cli::CallsCommand::Devices)
-        }
-    ) {
-        return calls_cli::devices(cli.json).await;
-    }
-    if matches!(&cli.command, Command::Calls { command: None }) {
-        let mut command = cli_help::command();
-        command.build();
-        command
-            .find_subcommand_mut("calls")
-            .context("missing calls command")?
-            .print_help()?;
-        println!();
+    if run_startup::local_calls(&cli).await? || run_startup::local_command(&cli, output)? {
         return Ok(());
-    }
-    if matches!(
-        &cli.command,
-        Command::Calls {
-            command: Some(calls_cli::CallsCommand::Conference { command: None })
-        }
-    ) {
-        let mut command = cli_help::command();
-        command.build();
-        command
-            .find_subcommand_mut("calls")
-            .and_then(|calls| calls.find_subcommand_mut("conference"))
-            .context("missing conference command")?
-            .print_help()?;
-        println!();
-        return Ok(());
-    }
-    if matches!(
-        &cli.command,
-        Command::Calls {
-            command: Some(calls_cli::CallsCommand::Session { command: None })
-        }
-    ) {
-        let mut command = cli_help::command();
-        command.build();
-        command
-            .find_subcommand_mut("calls")
-            .and_then(|calls| calls.find_subcommand_mut("session"))
-            .context("missing session command")?
-            .print_help()?;
-        println!();
-        return Ok(());
-    }
-    if matches!(
-        &cli.command,
-        Command::Calls {
-            command: Some(calls_cli::CallsCommand::Session {
-                command: Some(calls_cli::session::SessionCommand::Conference { command: None }),
-            })
-        }
-    ) {
-        let mut command = cli_help::command();
-        command.build();
-        command
-            .find_subcommand_mut("calls")
-            .and_then(|calls| calls.find_subcommand_mut("session"))
-            .and_then(|session| session.find_subcommand_mut("conference"))
-            .context("missing session conference command")?
-            .print_help()?;
-        println!();
-        return Ok(());
-    }
-    if matches!(
-        &cli.command,
-        Command::Calls {
-            command: Some(calls_cli::CallsCommand::Session {
-                command: Some(calls_cli::session::SessionCommand::Record { command: None }),
-            })
-        }
-    ) {
-        let mut command = cli_help::command();
-        command.build();
-        command
-            .find_subcommand_mut("calls")
-            .and_then(|calls| calls.find_subcommand_mut("session"))
-            .and_then(|session| session.find_subcommand_mut("record"))
-            .context("missing session record command")?
-            .print_help()?;
-        println!();
-        return Ok(());
-    }
-    if let Command::Calls {
-        command: Some(calls_cli::CallsCommand::Session { command: Some(cmd) }),
-    } = &cli.command
-    {
-        if !cmd.needs_daemon() {
-            return calls_cli::session::run_local(cmd.clone(), cli.json).await;
-        }
-    }
-    if matches!(cli.command, Command::Licenses) {
-        return output.print(
-            &json!({"silkProject":include_str!("../../wechat-protocol/vendor/silk/LICENSE-MIT"),"silkSdk":include_str!("../../wechat-protocol/vendor/silk/LICENSE-SDK"),"protocol":include_str!("../../wechat-protocol/NOTICE")}),
-        );
-    }
-    if matches!(cli.command, Command::Version) {
-        return output.print(&wechat_api::version());
-    }
-    if cli.token_stdin
-        && matches!(
-            &cli.command,
-            Command::Daemon { .. }
-                | Command::Store { .. }
-                | Command::Config { .. }
-                | Command::Profiles { .. }
-                | Command::Version
-                | Command::Feedback { .. }
-                | Command::Licenses
-                | Command::Completions { .. }
-        )
-    {
-        return Err(failure(
-            2,
-            "invalid_configuration_or_input",
-            "--token-stdin is supported by serve and HTTP client commands",
-        ));
-    }
-    if let Command::Feedback { open } = cli.command {
-        return feedback::run(open, cli.json);
-    }
-    if let Command::Completions { shell } = cli.command {
-        return completions::write(shell, &mut std::io::stdout().lock());
     }
     let env = crate::config::Environment::capture();
     let cwd = std::env::current_dir()?;
-    if let Command::Daemon {
-        command: daemon::DaemonCommand::Doctor { all, fix },
-    } = cli.command
-    {
-        let overrides = crate::config::Overrides {
-            server_config: cli.server_config.clone(),
-            data_dir: cli.data_dir.clone(),
-            token_file: cli.token_file.clone(),
-            listen: cli.listen,
-            network_listen: cli.network_listen,
-            tls_cert_file: cli.tls_cert_file.clone(),
-            tls_key_file: cli.tls_key_file.clone(),
-        };
-        return doctor::run_cli(
-            &overrides,
-            &env,
-            &cwd,
-            doctor::DoctorOptions { all, fix },
-            output,
-            cli.json,
-        )
-        .await;
+    if run_startup::is_host_command(&cli.command) {
+        return run_startup::host_command(cli, &env, &cwd, output, parent).await;
     }
-    if matches!(
-        &cli.command,
-        Command::Serve { .. }
-            | Command::Daemon { .. }
-            | Command::Store { .. }
-            | Command::Config {
-                command: ConfigCommand::Show
-            }
-    ) {
-        let overrides = crate::config::Overrides {
-            server_config: cli.server_config.clone(),
-            data_dir: cli.data_dir.clone(),
-            token_file: cli.token_file.clone(),
-            listen: cli.listen,
-            network_listen: cli.network_listen,
-            tls_cert_file: cli.tls_cert_file.clone(),
-            tls_key_file: cli.tls_key_file.clone(),
-        };
-        let config = crate::config::resolve(&overrides, &env, &cwd)?;
-        return match cli.command {
-            Command::Serve { .. } => serve(config, cli.token_stdin, cli.json, parent).await,
-            Command::Daemon { command } => {
-                daemon::run(config, &overrides, &env, command, output).await
-            }
-            Command::Store { command } => {
-                offline(config, cli.account.unwrap_or_default(), command, output)
-            }
-            Command::Config {
-                command: ConfigCommand::Show,
-            } => output.print(&config),
-            _ => unreachable!(),
-        };
-    }
-    let create_settings = matches!(
-        &cli.command,
-        Command::Profiles {
-            command: profile_cli::ProfileCommand::Add { .. }
-        } | Command::Config {
-            command: ConfigCommand::Servers {
-                command: ServerCommand::Add { .. }
-            }
-        }
-    );
+    let create_settings = run_startup::creates_settings(&cli.command);
     let mut settings =
         settings::File::load(cli.client_config.as_deref(), &env, &cwd, create_settings)?;
     if let Command::Config {
         command: ConfigCommand::Servers { command },
     } = cli.command
     {
-        match command {
-            ServerCommand::Add {
-                name,
-                url,
-                token_file,
-            } => {
-                settings::valid_name(&name)?;
-                if settings.settings.servers.contains_key(&name) {
-                    bail!("saved server already exists");
-                }
-                let endpoint = reqwest::Url::parse(&url)?;
-                if !matches!(endpoint.scheme(), "http" | "https")
-                    || endpoint.username() != ""
-                    || endpoint.password().is_some()
-                    || endpoint.query().is_some()
-                    || endpoint.fragment().is_some()
-                {
-                    bail!("invalid server URL");
-                }
-                let token_file = if token_file.is_absolute() {
-                    token_file
-                } else {
-                    cwd.join(token_file)
-                };
-                settings.settings.servers.insert(
-                    name.clone(),
-                    settings::Server {
-                        url,
-                        token_file,
-                        default_account_id: None,
-                        local_profile: None,
-                    },
-                );
-                settings.save()?;
-                return output.print(&json!({"server":name,"state":"registered"}));
-            }
-            ServerCommand::Select { name } => {
-                if !settings.settings.servers.contains_key(&name) {
-                    bail!("saved server not found");
-                }
-                settings.settings.active_server = Some(name.clone());
-                settings.save()?;
-                return output.print(&json!({"server":name}));
-            }
-            ServerCommand::Remove { name } => {
-                if settings.settings.servers.remove(&name).is_none() {
-                    bail!("saved server not found");
-                }
-                if settings.settings.active_server.as_deref() == Some(&name) {
-                    settings.settings.active_server = None;
-                }
-                settings.save()?;
-                return output.print(&json!({
-                    "server": name,
-                    "state": "removed",
-                    "activeServer": settings.settings.active_server,
-                }));
-            }
-            ServerCommand::List => {
-                return output.print(
-                    &json!({"items":settings.settings.servers,"activeServer":settings.settings.active_server}),
-                )
-            }
-        }
+        return run_startup::config_servers(command, settings, &cwd, output);
     }
     if let Command::Profiles { command } = cli.command {
-        let env_url = std::env::var("AGENT_WECHAT_URL").ok();
-        let env_name = std::env::var("AGENT_WECHAT_SERVER").ok();
-        let url = cli.url.as_deref().or_else(|| {
-            if cli.server_name.is_none() {
-                env_url.as_deref()
-            } else {
-                None
-            }
-        });
-        let name = cli.server_name.as_deref().or_else(|| {
-            if url.is_none() {
-                env_name.as_deref()
-            } else {
-                None
-            }
-        });
-        let server = settings.server_name(name, url)?;
-        return profile_cli::run(
+        return run_startup::profiles(
             settings,
+            cli.url.as_deref(),
+            cli.server_name.as_deref(),
             cli.local_profile.as_deref(),
-            server.as_deref(),
             command,
             output,
         );
     }
-    let config = crate::config::resolve(
-        &crate::config::Overrides {
-            server_config: cli.server_config.clone(),
-            data_dir: cli.data_dir.clone(),
-            token_file: cli.token_file.clone(),
-            listen: cli.listen,
-            network_listen: cli.network_listen,
-            tls_cert_file: cli.tls_cert_file.clone(),
-            tls_key_file: cli.tls_key_file.clone(),
-        },
-        &env,
-        &cwd,
-    )?;
-    let (mut client, selected_server, endpoint_source) =
-        settings.client_with_source(cli.server_name.as_deref(), cli.url.as_deref(), &config)?;
-    let has_local_server_override = cli.token_file.is_some()
-        || cli.listen.is_some()
-        || cli.data_dir.is_some()
-        || cli.server_config.is_some()
-        || env.data_dir.is_some()
-        || env.server_config.is_some();
-    if has_local_server_override
-        && selected_server.is_none()
-        && cli.account.is_none()
-        && std::env::var_os("AGENT_WECHAT_ACCOUNT").is_none()
-    {
-        client.account = None;
-    }
-    if let Some(url) = cli.url {
-        client.endpoint = url;
-    }
-    if let Some(path) = &cli.token_file {
-        client.token_file = path.clone();
-    }
-    if let Some(account) = &cli.account {
-        client.account = Some(account.clone());
-    }
+    let plan = run_startup::ClientPlan::resolve(&cli, &settings, &env, &cwd)?;
     if matches!(
         cli.command,
         Command::Config {
             command: ConfigCommand::Client
         }
     ) {
-        return output.print(&client);
+        return output.print(&plan.client);
     }
-    let env_token = if cli.token_stdin {
-        Some(stdin_token().await?)
-    } else if cli.token_file.is_none() {
-        std::env::var("AGENT_WECHAT_TOKEN").ok()
-    } else {
-        None
-    };
-    let resolved_token_file = env_token.is_none().then(|| client.token_file.clone());
-    let ca_cert_file = cli.ca_cert_file.clone();
-    let interactive = connection::is_interactive(cli.json);
-    let is_status_command = matches!(cli.command, Command::Status);
-    let is_local_default = endpoint_source == settings::EndpointSource::Default
-        && env_token.is_none()
-        && !has_local_server_override
-        && !config.token_explicit
-        && std::env::var_os("AGENT_WECHAT_TOKEN_FILE").is_none()
-        && config.listen.port() != 0;
-    let target = connection::ClientTarget {
-        endpoint: client.endpoint.clone(),
-        server_name: selected_server.clone(),
-        source: endpoint_source,
-        token_file: resolved_token_file.clone(),
-        configured_token_file: client.token_file.clone(),
-        account: client.account.clone(),
-        ca_cert_file: ca_cert_file.clone(),
-        is_local_default,
-    };
-    let mut r = Remote::connect(
-        client,
-        env_token.clone(),
-        target.clone(),
-        &config,
-        is_status_command,
-        interactive,
-    )
-    .await?;
-    let mut selected_account_label: Option<String> = None;
-    if let Command::Auth {
-        command: AuthCommand::Login {
-            official: Some(path),
-            ..
-        },
-    } = &cli.command
-    {
-        let selected = r.post("v1/profiles/official", json!({
-            "path": if path.is_empty() { None } else { Some(path) },
-            "accountId": cli.account,
-        })).await.map_err(|error| {
-            let (exit, _) = outcome::classify(&error);
-            if matches!(exit, 3 | 4) {
-                error
-            } else {
-                let message = format!("{error}; --official requires the official app to be closed and a supported Linux profile. Use --official=/absolute/path/to/profile on the daemon host. This uses files in place; it does not copy or convert macOS/Windows profiles.");
-                error.context(message)
-            }
-        })?;
-        r.account = Some(
-            selected["accountId"]
-                .as_str()
-                .context("invalid official profile selection")?
-                .into(),
-        );
-        if !cli.json {
-            eprintln!("Using official files in place (account {}).", r.account()?);
-        }
-    }
-    let requires_account = !matches!(
-        &cli.command,
-        Command::Status
-            | Command::Accounts {
-                command: AccountCommand::List
-                    | AccountCommand::Create { .. }
-                    | AccountCommand::Select { .. }
-                    | AccountCommand::Alias { .. }
-                    | AccountCommand::Remove { .. }
-                    | AccountCommand::Get { id: Some(_) }
-            }
-            | Command::Tokens { .. }
-            | Command::Config { .. }
-    );
-    // Calling grants can observe/control one selected account without also
-    // reading the account catalog. The API resolves aliases and checks scope.
-    let selected_call_account =
-        matches!(&cli.command, Command::Calls { .. }) && r.account.is_some();
-    if requires_account && !selected_call_account {
-        let catalog = r.get("v1/accounts").await?;
-        let items = catalog["items"]
-            .as_array()
-            .context("invalid account catalog")?;
-        let selected = if let Some(selected) = r.account.as_ref() {
-            let matching = items
-                .iter()
-                .filter(|a| {
-                    a["id"].as_str() == Some(selected)
-                        || a["alias"].as_str() == Some(selected)
-                        || a["aliases"]
-                            .as_array()
-                            .is_some_and(|v| v.iter().any(|v| v.as_str() == Some(selected)))
-                })
-                .collect::<Vec<_>>();
-            if matching.len() != 1 {
-                return Err(connection::account_not_found_error(selected));
-            }
-            selected_account_label = matching[0]["alias"]
-                .as_str()
-                .map(str::to_owned)
-                .or_else(|| matching[0]["id"].as_str().map(str::to_owned));
-            matching[0]["id"]
-                .as_str()
-                .context("invalid account identity")?
-                .to_string()
-        } else if items.is_empty() {
-            if interactive
-                && matches!(
-                    &cli.command,
-                    Command::Auth {
-                        command: AuthCommand::Login { official: None, .. }
-                    }
-                )
-            {
-                let offer_official = connection::official_choice_available(
-                    cfg!(target_os = "linux"),
-                    target.is_loopback(),
-                    env.home.as_deref(),
-                );
-                let choice = {
-                    let stdin = std::io::stdin();
-                    let mut reader = stdin.lock();
-                    let mut stderr = std::io::stderr();
-                    connection::prompt_no_account_choice(&mut reader, &mut stderr, offer_official)?
-                };
-                match choice {
-                    connection::NoAccountChoice::CreateNew => {
-                        let created = r.post("v1/accounts", json!({"alias": "me"})).await?;
-                        let id = created["id"]
-                            .as_str()
-                            .context("invalid account identity")?
-                            .to_string();
-                        eprintln!("Created account {id} (alias: me).");
-                        selected_account_label = Some("me".into());
-                        id
-                    }
-                    connection::NoAccountChoice::UseOfficial => {
-                        let running = port_owner::find_running_wechat_pids();
-                        let confirmed = {
-                            let stdin = std::io::stdin();
-                            let mut reader = stdin.lock();
-                            let mut stderr = std::io::stderr();
-                            connection::prompt_official_confirmation(
-                                &mut reader,
-                                &mut stderr,
-                                &running,
-                            )?
-                        };
-                        if !confirmed {
-                            return Err(outcome::failure_with_next(
-                                2,
-                                "account_not_configured",
-                                "Setup cancelled; no account was configured.",
-                                false,
-                                vec![
-                                    "wx accounts create --alias me".into(),
-                                    "wx auth login --official".into(),
-                                ],
-                            ));
-                        }
-                        let attached = r
-                            .post(
-                                "v1/profiles/official",
-                                json!({ "path": Value::Null, "accountId": Value::Null }),
-                            )
-                            .await
-                            .map_err(|error| {
-                                let (exit, _) = outcome::classify(&error);
-                                if matches!(exit, 3 | 4) {
-                                    error
-                                } else {
-                                    let message = format!("{error}; --official requires the official app to be closed and a supported Linux profile. Use --official=/absolute/path/to/profile on the daemon host. This uses files in place; it does not copy or convert macOS/Windows profiles.");
-                                    error.context(message)
-                                }
-                            })?;
-                        let id = attached["accountId"]
-                            .as_str()
-                            .context("invalid official profile selection")?
-                            .to_string();
-                        eprintln!("Using official files in place (account {id}).");
-                        selected_account_label = Some(id.clone());
-                        id
-                    }
-                    connection::NoAccountChoice::Cancel => {
-                        return Err(outcome::failure_with_next(
-                            2,
-                            "account_not_configured",
-                            "Setup cancelled; no account was configured.",
-                            false,
-                            vec![
-                                "wx accounts create --alias me".into(),
-                                "wx auth login --official".into(),
-                            ],
-                        ));
-                    }
-                }
-            } else {
-                return Err(connection::account_not_configured_error());
-            }
-        } else if items.len() != 1 {
-            if interactive {
-                let options: Vec<connection::AccountOption> = items
-                    .iter()
-                    .filter_map(|item| {
-                        let id = item["id"].as_str()?.to_owned();
-                        let alias = item["alias"].as_str().map(str::to_owned);
-                        let state = item["connection"].as_str().map(str::to_owned).or_else(|| {
-                            item["authenticated"].as_bool().map(|authenticated| {
-                                if authenticated {
-                                    "authenticated".into()
-                                } else {
-                                    "logged_out".into()
-                                }
-                            })
-                        });
-                        Some(connection::AccountOption { id, alias, state })
-                    })
-                    .collect();
-                if options.is_empty() {
-                    return Err(connection::account_ambiguous_error());
-                }
-                let chosen = {
-                    let stdin = std::io::stdin();
-                    let mut reader = stdin.lock();
-                    let mut stderr = std::io::stderr();
-                    connection::prompt_select_account(&mut reader, &mut stderr, &options)?
-                };
-                let Some(chosen) = chosen else {
-                    return Err(connection::account_ambiguous_error());
-                };
-                let can_save_local_default = selected_server.is_none() && target.is_local_default;
-                if selected_server.is_some() || can_save_local_default {
-                    let save_default = {
-                        let stdin = std::io::stdin();
-                        let mut reader = stdin.lock();
-                        let mut stderr = std::io::stderr();
-                        connection::prompt_save_default_account(
-                            &mut reader,
-                            &mut stderr,
-                            &chosen.label(),
-                            selected_server.as_deref(),
-                        )?
-                    };
-                    if save_default {
-                        if let Some(server_name) = selected_server.as_deref() {
-                            if let Some(server) = settings.settings.servers.get_mut(server_name) {
-                                server.default_account_id = Some(chosen.id.clone());
-                                settings.save()?;
-                                eprintln!(
-                                    "Saved {} as the default account for server '{server_name}'.",
-                                    chosen.label()
-                                );
-                            }
-                        } else if can_save_local_default {
-                            settings.settings.default_account_id = Some(chosen.id.clone());
-                            settings.save()?;
-                            eprintln!("Saved {} as the default account.", chosen.label());
-                        }
-                    }
-                }
-                selected_account_label = Some(chosen.label());
-                chosen.id
-            } else {
-                return Err(connection::account_ambiguous_error());
-            }
-        } else {
-            selected_account_label = items[0]["alias"]
-                .as_str()
-                .map(str::to_owned)
-                .or_else(|| items[0]["id"].as_str().map(str::to_owned));
-            items[0]["id"]
-                .as_str()
-                .context("invalid account identity")?
-                .to_string()
-        };
-        r.account = Some(selected);
-    }
+    let mut session = plan.connect(&cli).await?;
+    let selected_account_label =
+        run_account::select(&cli, &mut session, &mut settings, &env).await?;
     let chat_list = matches!(
         &cli.command,
         Command::Threads { .. }
@@ -2510,611 +1677,19 @@ async fn run(cli: Cli) -> Result<()> {
             command: AuthCommand::Login { detach: false, .. }
         }
     );
-    use reqwest::Method;
-    let result = match cli.command {
-        Command::Status => {
-            let mut status = r.get("v1/status").await?;
-            if let Some(object) = status.as_object_mut() {
-                object.insert("client".into(), target.status_client_json());
-            }
-            status
-        }
-        Command::Stickers { command } => stickers_cli::run(&r, command).await?,
-        Command::Calls { command } => {
-            let spawn = calls_cli::session::SessionSpawnContext {
-                endpoint: r.base.as_str().trim_end_matches('/').to_owned(),
-                account: r.account.clone().unwrap_or_default(),
-                token_file: resolved_token_file,
-                ephemeral_token: env_token,
-                ca_cert_file,
-            };
-            return calls_cli::run(
-                &r,
-                &spawn,
-                command.context("choose a calls command")?,
-                cli.json,
-                parent,
-            )
-            .await;
-        }
-        Command::Contacts {
-            command: Some(ContactCommand::Search { query }),
-            ..
-        } => {
-            r.post(&r.path("search/contacts")?, json!({"query":query}))
-                .await?
-        }
-        Command::Contacts {
-            command: Some(ContactCommand::Requests { command }),
-            ..
-        } => contact_requests_cli::requests(&r, &settings, command).await?,
-        Command::Contacts {
-            command:
-                Some(ContactCommand::Set {
-                    id,
-                    privacy,
-                    remark,
-                    options,
-                }),
-            ..
-        } => contact_requests_cli::set_contact(&r, &settings, id, privacy, remark, options).await?,
-        Command::Contacts {
-            command: Some(ContactCommand::Remove { id, options }),
-            ..
-        } => {
-            client_actions::mutation(
-                &r,
-                &settings,
-                Method::DELETE,
-                &format!("contacts/{}", encode(&id)),
-                json!({}),
-                options,
-            )
-            .await?
-        }
-        Command::LookupContacts { ids }
-        | Command::Contacts {
-            command: Some(ContactCommand::Lookup { ids }),
-            ..
-        } => {
-            r.post(&r.path("contacts/lookup")?, json!({"ids":ids}))
-                .await?
-        }
-        Command::LookupGroup { room, version } => {
-            client_actions::group(&r, &settings, GroupCommand::Lookup { room, version }).await?
-        }
-        Command::Accounts { command } => match command {
-            AccountCommand::List => r.get("v1/accounts").await?,
-            AccountCommand::Create { id, alias } => {
-                if id.is_none() && alias.is_none() {
-                    bail!("choose an account ID or --alias");
-                }
-                let mut body = json!({});
-                if let Some(id) = id {
-                    body["id"] = json!(id);
-                }
-                if let Some(alias) = alias {
-                    body["alias"] = json!(alias);
-                }
-                r.post("v1/accounts", body).await?
-            }
-            AccountCommand::Get { id } => {
-                let path = if let Some(id) = id {
-                    format!("v1/accounts/{}", encode(&id))
-                } else {
-                    r.path("")?.trim_end_matches('/').to_string()
-                };
-                r.get(&path).await?
-            }
-            AccountCommand::Alias { id, alias } => {
-                r.request(
-                    Method::PATCH,
-                    &format!("v1/accounts/{}", encode(&id)),
-                    Some(json!({"alias":alias})),
-                    None,
-                )
-                .await?
-            }
-            AccountCommand::Remove { id, confirm } => {
-                if id != confirm {
-                    bail!("Account confirmation does not match");
-                }
-                r.request(
-                    Method::DELETE,
-                    &format!("v1/accounts/{}", encode(&id)),
-                    Some(json!({"confirmAccountId":confirm})),
-                    None,
-                )
-                .await?
-            }
-            AccountCommand::Select { id } => {
-                let account = r.get(&format!("v1/accounts/{}", encode(&id))).await?;
-                let id = account["id"].as_str().context("invalid account response")?;
-                if let Some(server) = selected_server {
-                    settings
-                        .settings
-                        .servers
-                        .get_mut(&server)
-                        .context("saved server not found")?
-                        .default_account_id = Some(id.into());
-                    settings.save()?;
-                    json!({"server":server,"accountId":id})
-                } else if target.is_local_default {
-                    settings.settings.default_account_id = Some(id.into());
-                    settings.save()?;
-                    json!({"server":Value::Null,"accountId":id})
-                } else {
-                    bail!(
-                        "save a server with wx config servers add, then run wx config servers select NAME before selecting its default account"
-                    );
-                }
-            }
-            AccountCommand::Settings {
-                auto_download_max_mb,
-            } => {
-                let path = r.path("settings")?;
-                if let Some(mb) = auto_download_max_mb {
-                    r.request(
-                        Method::PATCH,
-                        &path,
-                        Some(json!({"autoDownloadMaxBytes":mb * 1024 * 1024})),
-                        None,
-                    )
-                    .await?
-                } else {
-                    r.get(&path).await?
-                }
-            }
-            AccountCommand::Status => r.get(r.path("")?.trim_end_matches('/')).await?,
-            AccountCommand::Capabilities => r.get(&r.path("capabilities")?).await?,
-            AccountCommand::Disconnect => r.post(&r.path("disconnect")?, json!({})).await?,
-            AccountCommand::Connect { detach, wait } => {
-                let op = r.post(&r.path("connect")?, json!({})).await?;
-                wait_operation(&r, op, if detach { 0 } else { wait }).await?
-            }
-        },
-        Command::Threads { cursor, limit } => {
-            r.get(&query(
-                r.path("threads")?,
-                &[("cursor", cursor), ("limit", limit.map(|v| v.to_string()))],
-            ))
-            .await?
-        }
-        Command::Contacts {
-            command: Some(ContactCommand::List { limit, cursor, all }),
-            ..
-        } => {
-            client_actions::catalog_list(&r, "contacts", limit, cursor, all.then_some("all"))
-                .await?
-        }
-        Command::Contacts {
-            command: Some(ContactCommand::Catalog(command)),
-            ..
-        } => client_actions::catalog(&r, &settings, "contacts", command).await?,
-        Command::Contacts {
-            command: None,
-            search,
-            cursor,
-        } => {
-            r.get(&query(
-                r.path("contacts")?,
-                &[("cursor", cursor), ("search", search)],
-            ))
-            .await?
-        }
-        Command::Groups {
-            command: Some(command),
-            ..
-        } => client_actions::group(&r, &settings, command).await?,
-        Command::Groups {
-            command: None,
-            search,
-            cursor,
-        } => {
-            r.get(&query(
-                r.path("groups")?,
-                &[("cursor", cursor), ("search", search)],
-            ))
-            .await?
-        }
-        Command::Auth { command } => match command {
-            AuthCommand::Attempts { command } => {
-                client_actions::resource(&r, "operations", command).await?
-            }
-            AuthCommand::Status => r.get(r.path("")?.trim_end_matches('/')).await?,
-            AuthCommand::Login {
-                official: _,
-                idempotency_key,
-                force_qr,
-                no_qr,
-                timeout,
-                detach,
-                qr_output,
-                strategy,
-                qr_refresh,
-                max_refreshes,
-            } => {
-                login::login(
-                    &r,
-                    &settings,
-                    login::Options {
-                        idempotency_key,
-                        force_qr,
-                        no_qr,
-                        timeout,
-                        detach,
-                        qr_output,
-                        strategy,
-                        qr_refresh,
-                        max_refreshes,
-                        json: cli.json,
-                    },
-                )
-                .await?
-            }
-            AuthCommand::Operation { id } => {
-                r.get(&r.path(&format!("operations/{}", encode(&id)))?)
-                    .await?
-            }
-            AuthCommand::Cancel { id } => {
-                r.request(
-                    Method::DELETE,
-                    &r.path(&format!("operations/{}", encode(&id)))?,
-                    None,
-                    None,
-                )
-                .await?
-            }
-            AuthCommand::Qr { id, output } => {
-                login::qr(&r, &settings, &id, output, cli.json).await?
-            }
-            AuthCommand::Disconnect => r.post(&r.path("auth/disconnect")?, json!({})).await?,
-            AuthCommand::LogoutLocal | AuthCommand::Logout { local: true, .. } => {
-                r.post(&r.path("auth/logout-local")?, json!({})).await?
-            }
-            AuthCommand::Logout {
-                local: false,
-                idempotency_key,
-                detach,
-                wait,
-            } => {
-                let key = idempotency_key.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-                let op = r
-                    .request(
-                        Method::POST,
-                        &r.path("logout")?,
-                        Some(json!({})),
-                        Some(&key),
-                    )
-                    .await?;
-                wait_operation(&r, op, if detach { 0 } else { wait }).await?
-            }
-            AuthCommand::Forget {
-                yes: _,
-                idempotency_key,
-            } => {
-                r.request(
-                    Method::POST,
-                    &r.path("forget-credentials")?,
-                    Some(json!({"confirm":true})),
-                    Some(&idempotency_key.unwrap_or_else(|| uuid::Uuid::new_v4().to_string())),
-                )
-                .await?
-            }
-        },
-        Command::Sync { detach, wait } => {
-            let op = r.post(&r.path("sync")?, json!({})).await?;
-            wait_operation(&r, op, if detach { 0 } else { wait }).await?
-        }
-        Command::Chats { command } => match command {
-            ChatCommand::Pin { id, options } => {
-                client_actions::pin_thread(&r, &settings, &id, true, options).await?
-            }
-            ChatCommand::Unpin { id, options } => {
-                client_actions::pin_thread(&r, &settings, &id, false, options).await?
-            }
-            ChatCommand::Mute { id, options } => {
-                client_actions::mutation(
-                    &r,
-                    &settings,
-                    reqwest::Method::PUT,
-                    &format!("threads/{}/notifications", encode(&id)),
-                    json!({"muted":true}),
-                    options,
-                )
-                .await?
-            }
-            ChatCommand::Unmute { id, options } => {
-                client_actions::mutation(
-                    &r,
-                    &settings,
-                    reqwest::Method::PUT,
-                    &format!("threads/{}/notifications", encode(&id)),
-                    json!({"muted":false}),
-                    options,
-                )
-                .await?
-            }
-            ChatCommand::List {
-                limit,
-                cursor,
-                kind,
-            } => {
-                r.get(&query(
-                    r.path("threads")?,
-                    &[
-                        ("limit", limit.map(|v| v.to_string())),
-                        ("cursor", cursor),
-                        ("kind", kind),
-                    ],
-                ))
-                .await?
-            }
-            ChatCommand::Get { id } => r.get(&r.path(&format!("threads/{}", encode(&id)))?).await?,
-            ChatCommand::Find {
-                query: search,
-                kind,
-            } => {
-                r.get(&query(
-                    r.path("threads")?,
-                    &[("query", Some(search)), ("kind", kind)],
-                ))
-                .await?
-            }
-            ChatCommand::Read {
-                id,
-                expected_version,
-            } => {
-                let body = json!({"expectedVersion":expected_version});
-                r.post(
-                    &r.path(&format!("threads/{}/read-state", encode(&id)))?,
-                    body,
-                )
-                .await?
-            }
-            ChatCommand::Open { id: _ } => bail!(
-                "unsupported_capability: native has no GUI; use chats get or explicit chats read"
-            ),
-        },
-        Command::Jobs { command } => client_actions::jobs(&r, command).await?,
-        Command::Operations { command } => {
-            client_actions::resource(&r, "operations", command).await?
-        }
-        Command::Messages { command } => match command {
-            MessageCommand::Recall {
-                id,
-                server_id,
-                idempotency_key,
-                detach,
-                wait,
-            } => {
-                client_actions::recall(&r, &settings, id, server_id, idempotency_key, detach, wait)
-                    .await?
-            }
-            MessageCommand::Watch { after, cursor_file } => {
-                return events::watch(&r, after, cursor_file, true, cli.json).await
-            }
-            MessageCommand::Media {
-                thread,
-                id,
-                quality,
-                output,
-                cached_only,
-                detach,
-                wait,
-            } => {
-                client_actions::media(
-                    &r,
-                    &thread,
-                    &id,
-                    &quality,
-                    output,
-                    cached_only,
-                    detach,
-                    wait,
-                )
-                .await?
-            }
-            MessageCommand::Voice { command } => {
-                client_actions::resource(&r, "jobs", command).await?
-            }
-            MessageCommand::Sends { command } => match command {
-                SendAction::Get { id } => {
-                    r.get(&r.path(&format!("sends/{}", encode(&id)))?).await?
-                }
-                SendAction::Cancel { id } => {
-                    r.post(
-                        &r.path(&format!("sends/{}/cancel", encode(&id)))?,
-                        json!({}),
-                    )
-                    .await?
-                }
-                SendAction::Lookup { idempotency_key } => {
-                    r.get(&query(
-                        r.path("sends/by-idempotency-key")?,
-                        &[("key", Some(idempotency_key))],
-                    ))
-                    .await?
-                }
-            },
-            MessageCommand::List {
-                thread,
-                cursor,
-                limit,
-            } => {
-                let page = r
-                    .get(&query(
-                        r.path(&format!("threads/{}/messages", encode(&thread)))?,
-                        &[("cursor", cursor), ("limit", limit.map(|v| v.to_string()))],
-                    ))
-                    .await?;
-                return output.messages(&page);
-            }
-            MessageCommand::Get { thread_or_id, id } => {
-                let message = r
-                    .get(&r.path(&format!(
-                        "messages/{}",
-                        encode(id.as_deref().unwrap_or(&thread_or_id))
-                    ))?)
-                    .await?;
-                if id.is_some() && message["threadId"] != thread_or_id {
-                    bail!("message does not belong to selected thread");
-                }
-                message
-            }
-            MessageCommand::Send(args) => {
-                let MessageSendArgs {
-                    thread,
-                    share,
-                    title,
-                    description,
-                    thumbnail_url,
-                    contact_card,
-                    text,
-                    quote_message_id,
-                    quote_server_id,
-                    mention,
-                    mention_all,
-                    image,
-                    file,
-                    video,
-                    video_quality,
-                    image_quality,
-                    voice,
-                    detach,
-                    wait,
-                    idempotency_key,
-                } = *args;
-                let (value, replayed) = client_actions::send_with_replay_status(
-                    &r,
-                    &settings,
-                    thread,
-                    share,
-                    title,
-                    description,
-                    thumbnail_url,
-                    contact_card,
-                    text,
-                    quote_message_id,
-                    quote_server_id,
-                    mention,
-                    mention_all,
-                    image,
-                    file,
-                    video,
-                    video_quality,
-                    image_quality,
-                    voice,
-                    idempotency_key,
-                    detach,
-                    wait,
-                )
-                .await?;
-                count_send = !replayed;
-                value
-            }
-            MessageCommand::Forward {
-                destination,
-                message_ids,
-                from,
-                mode,
-                title,
-                note,
-                idempotency_key,
-                detach,
-                wait,
-            } => {
-                client_actions::forward(
-                    &r,
-                    &settings,
-                    destination,
-                    message_ids,
-                    from,
-                    mode,
-                    title,
-                    note,
-                    idempotency_key,
-                    detach,
-                    wait,
-                )
-                .await?
-            }
-            MessageCommand::SendStatus { id } => {
-                r.get(&r.path(&format!("sends/{}", encode(&id)))?).await?
-            }
-            MessageCommand::Read {
-                thread,
-                expected_version,
-            } => {
-                r.post(
-                    &r.path(&format!("threads/{}/read-state", encode(&thread)))?,
-                    json!({"expectedVersion":expected_version}),
-                )
-                .await?
-            }
-            MessageCommand::Sync => r.post(&r.path("sync")?, json!({})).await?,
-        },
-        Command::Tokens { command } => match command {
-            TokenCommand::List => r.get("v1/tokens").await?,
-            TokenCommand::Create {
-                name,
-                accounts,
-                scopes,
-                expires_at,
-            } => {
-                r.post(
-                    "v1/tokens",
-                    json!({"name":name,"accounts":accounts,"scopes":scopes,"expiresAt":expires_at}),
-                )
-                .await?
-            }
-            TokenCommand::Revoke { id } => {
-                r.request(
-                    Method::DELETE,
-                    &format!("v1/tokens/{}", encode(&id)),
-                    None,
-                    None,
-                )
-                .await?
-            }
-        },
-        Command::Events {
-            command: Some(command),
-            ..
-        } => match command {
-            EventCommand::Watch { after, cursor_file } => {
-                return events::watch(&r, after, cursor_file, false, cli.json).await
-            }
-            EventCommand::List { after, limit } => events::list(&r, after, Some(limit)).await?,
-            EventCommand::Ack { consumer, through } => {
-                r.post(
-                    &r.path(&format!("consumers/{}/ack", encode(&consumer)))?,
-                    json!({"cursor":through}),
-                )
-                .await?
-            }
-        },
-        Command::Events {
-            command: None,
-            after,
-            watch,
-        } => {
-            if watch {
-                return events::watch(&r, after, None, false, cli.json).await;
-            }
-            events::list(&r, after, None).await?
-        }
-        Command::Version
-        | Command::Feedback { .. }
-        | Command::Licenses
-        | Command::Completions { .. }
-        | Command::Config { .. }
-        | Command::Serve { .. }
-        | Command::Store { .. }
-        | Command::Profiles { .. }
-        | Command::Daemon { .. } => {
-            unreachable!()
-        }
+    if let Command::Calls { command } = cli.command {
+        return run_commands::calls(session, command, cli.json, parent).await;
+    }
+    let Some(result) = run_commands::dispatch(
+        cli.command,
+        &session,
+        &mut settings,
+        output,
+        &mut count_send,
+    )
+    .await?
+    else {
+        return Ok(());
     };
     if chat_list {
         output.chats(&result)?;
@@ -3123,11 +1698,11 @@ async fn run(cli: Cli) -> Result<()> {
         if attached_login && !cli.json && result["state"] == "succeeded" {
             let label = selected_account_label
                 .as_deref()
-                .or(r.account.as_deref())
+                .or(session.r.account.as_deref())
                 .unwrap_or("account");
             eprintln!(
                 "\n{}",
-                connection::login_next_steps(&result, label, target.is_loopback())
+                connection::login_next_steps(&result, label, session.target.is_loopback())
             );
         }
     }
@@ -3172,67 +1747,39 @@ async fn serve(
     } else {
         None
     };
-    let store = Arc::new(wechat_store::Store::open(&config.data_dir)?);
     let token = match supplied {
         Some(token) => token,
         None => wechat_api::provision_token(&config.token_file, !config.token_explicit)?,
     };
-    let core = Core::new(store.clone(), config.storage_key_file.as_deref())?;
-    if let Some(path) = &config.profile_format_key_file {
-        core.configure_profile_format_key(&private_input(path, 16)?)?;
+    let mut options = wechat_hub::Options::new(&config.data_dir)
+        .listen(config.listen)
+        .token(token);
+    if let Some(path) = &config.storage_key_file {
+        options = options.storage_key_file(path);
     }
-    let listener = tokio::net::TcpListener::bind(config.listen).await?;
-    let network = if let Some(address) = config.network_listen {
+    if let Some(path) = &config.profile_format_key_file {
+        let key: [u8; 16] = private_input(path, 16)?
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("invalid profile format key"))?;
+        options = options.profile_format_key(key);
+    }
+    if let Some(address) = config.network_listen {
         let certificate = private_input(config.tls_cert_file.as_deref().unwrap(), 64 * 1024)?;
         let key = private_input(config.tls_key_file.as_deref().unwrap(), 64 * 1024)?;
-        let tls = axum_server::tls_rustls::RustlsConfig::from_pem(certificate, key).await?;
-        let socket = std::net::TcpListener::bind(address)?;
-        socket.set_nonblocking(true)?;
-        Some((socket, tls))
-    } else {
-        None
-    };
-    core.start_workers()?;
-    let listen = listener.local_addr()?;
+        options = options.network_listener(address, certificate, key);
+    }
+    let hub = wechat_hub::start(options).await?;
+    let listen = hub.address();
     if json {
         eprintln!(
             "{}",
-            json!({"state":"ready","listen":listen.to_string(),"serverId":store.server_id,"nativeLogin":true})
+            json!({"state":"ready","listen":listen.to_string(),"serverId":hub.server_id(),"nativeLogin":true})
         );
     } else {
-        eprintln!("Daemon ready on {listen} (server ID {}).", store.server_id);
+        eprintln!("Daemon ready on {listen} (server ID {}).", hub.server_id());
     }
-    let router = wechat_api::router(core.clone(), &token);
-    let local = axum::serve(listener, router.clone())
-        .with_graceful_shutdown(shutdown(core.clone(), parent));
-    let serve_result: Result<()> = async {
-        if let Some((socket, tls)) = network {
-            let handle = axum_server::Handle::new();
-            let stop_handle = handle.clone();
-            let stopping = core.clone();
-            let watcher = tokio::spawn(async move {
-                while !stopping.stopping.load(std::sync::atomic::Ordering::Acquire) {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-                stop_handle.graceful_shutdown(Some(Duration::from_secs(30)));
-            });
-            let tls_server = axum_server::tls_rustls::from_tcp_rustls(socket, tls)?
-                .handle(handle)
-                .serve(router.into_make_service());
-            let result = tokio::try_join!(async { local.await }, tls_server);
-            watcher.abort();
-            result?;
-        } else {
-            local.await?;
-        }
-        Ok(())
-    }
-    .await;
-    core.shutdown();
-    let close_result = store.close();
-    serve_result?;
-    close_result?;
-    Ok(())
+    tokio::select! { _=stop_requested(parent)=>{}, _=hub.stopped()=>{} }
+    hub.shutdown().await
 }
 async fn wait_operation(r: &Remote, op: Value, wait: u64) -> Result<Value> {
     wait_operation_checked(r, op, wait, |_| Ok(())).await
@@ -3273,7 +1820,7 @@ async fn wait_operation_checked(
             .context("operation identity missing")?
             .to_string();
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        let next = tokio::select! {_=tokio::signal::ctrl_c()=>{set_exit(130);op["clientInterrupted"]=json!(true);return Ok(op);},next=tokio::time::timeout(remaining,async{tokio::time::sleep(Duration::from_millis(250)).await;r.get(&r.path(&format!("operations/{}",encode(&id)))?).await})=>next};
+        let next = tokio::select! {_=tokio::signal::ctrl_c()=>{set_exit(130);op["clientInterrupted"]=json!(true);return Ok(op);},next=tokio::time::timeout(remaining,async{tokio::time::sleep(Duration::from_millis(250)).await;r.get(&r.path(&format!("account-operations/{}",encode(&id)))?).await})=>next};
         match next {
             Ok(result) => {
                 op = result.with_context(|| {

@@ -34,11 +34,7 @@ export const defaultContactPrivacy = (): ContactPrivacy => ({
   hideTheirPosts: false,
 });
 export function sameContactPrivacy(a: ContactPrivacy, b: ContactPrivacy) {
-  return (
-    a.chatsOnly === b.chatsOnly &&
-    a.hideMyPosts === b.hideMyPosts &&
-    a.hideTheirPosts === b.hideTheirPosts
-  );
+  return a.chatsOnly === b.chatsOnly && a.hideMyPosts === b.hideMyPosts && a.hideTheirPosts === b.hideTheirPosts;
 }
 export type ContactChange = { key: string; operation?: NativeOperation } & (
   | {
@@ -81,14 +77,11 @@ export function restoreContactChange(
       requestId: saved.requestId ?? target.requestId!,
       version: saved.version ?? target.version!,
     };
-  if (saved.action === "remove")
-    return { ...saved, contactId: saved.contactId ?? target.contactId! };
+  if (saved.action === "remove") return { ...saved, contactId: saved.contactId ?? target.contactId! };
   return saved;
 }
 /** Decide which card view Add contact opens from a search result, or null to show an error. */
-export function contactSearchTransition(
-  result: NativeContactSearch,
-): { request: NativeContactRequest } | { discovery: NativeContactSearch } | null {
+export function contactSearchTransition(result: NativeContactSearch): { request: NativeContactRequest } | { discovery: NativeContactSearch } | null {
   if (result.request && (result.request.actionable || result.request.isContact)) {
     return { request: result.request };
   }
@@ -103,15 +96,14 @@ export const contactChangeActions = {
   privacy: "update_privacy",
   remark: "update_remark",
 } as const;
+/** Whether a change is sent with its key, so a lost reply can be looked up by it. The others are safe to send again. */
+export const keyedContactChange = (action: ContactChange["action"]) => action === "send" || action === "accept";
 /** The dialog keeps frozen inputs here so an inspected retry cannot change its intent. */
 export interface ContactDetailActions {
   submit(change: ContactChange): Promise<NativeOperation>;
 }
 /** Translate card actions to the typed SDK without changing frozen intent inputs. */
-export function contactDetailActions(
-  connection: Connection,
-  account: string,
-): ContactDetailActions {
+export function contactDetailActions(connection: Connection, account: string): ContactDetailActions {
   const client = connection.session.client;
   return {
     submit: (change) => {
@@ -119,29 +111,15 @@ export function contactDetailActions(
         case "send":
           return client.sendContactRequest(account, change.input, change.key);
         case "accept":
-          return client.acceptContactRequest(
-            account,
-            change.requestId,
-            { expectedVersion: change.version, privacy: change.privacy },
-            change.key,
-          );
+          return client.acceptContactRequest(account, change.requestId, { expectedVersion: change.version, privacy: change.privacy }, change.key);
+        // These set a value or delete local history, so they take no key.
         case "delete":
-          return client.deleteContactRequest(
-            account,
-            change.requestId,
-            change.version,
-            change.key,
-          );
+          return client.deleteContactRequest(account, change.requestId, change.version);
         case "remove":
-          return client.removeContact(account, change.contactId, change.key);
+          return client.removeContact(account, change.contactId);
         case "privacy":
         case "remark":
-          return client.updateContact(
-            account,
-            change.contactId,
-            change.input,
-            change.key,
-          );
+          return client.updateContact(account, change.contactId, change.input);
       }
     },
   };
@@ -187,12 +165,7 @@ export async function readContactPrivacyWithPendingRetry<T = ContactPrivacySnaps
         return value;
       } catch (error) {
         active.throwIfAborted();
-        if (
-          !(error instanceof NativeApiError) ||
-          error.status !== 409 ||
-          error.code !== "contact_privacy_pending"
-        )
-          throw error;
+        if (!(error instanceof NativeApiError) || error.status !== 409 || error.code !== "contact_privacy_pending") throw error;
         lastPending = error;
         options.pending?.();
         if (attempt === delays.length) throw error;

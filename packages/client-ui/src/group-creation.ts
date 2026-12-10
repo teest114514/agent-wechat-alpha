@@ -1,25 +1,10 @@
-import {
-  NativeApiError,
-  type NativeContact,
-  type NativeGroupCreateRequest,
-  type NativeOperation,
-  type NativeWeChatClient,
-} from "@agent-wechat/shared";
+import { NativeApiError, type NativeContact, type NativeGroupCreateRequest, type NativeOperation, type NativeWeChatClient } from "@agent-wechat/shared";
 import { pause, readableError } from "./session.ts";
 
-const NON_ORDINARY_GROUP_CATEGORIES = new Set([
-  "business",
-  "system",
-  "group",
-  "openim",
-  "openim_customer_service",
-]);
+const NON_ORDINARY_GROUP_CATEGORIES = new Set(["business", "system", "group", "openim", "openim_customer_service"]);
 
 /** Saved contacts that can start a direct conversation from the New chat picker. */
-export function isSavedDirectContact(
-  contact: Pick<NativeContact, "id" | "relation" | "classification">,
-  ownUsername?: string | null,
-): boolean {
+export function isSavedDirectContact(contact: Pick<NativeContact, "id" | "relation" | "classification">, ownUsername?: string | null): boolean {
   return (
     contact.relation === "friend" &&
     contact.id !== ownUsername &&
@@ -31,40 +16,26 @@ export function isSavedDirectContact(
 
 /** Saved contacts eligible to create or be added to an ordinary group. */
 export function isSavedGroupContact(
-  contact: Pick<
-    NativeContact,
-    "id" | "relation" | "classification" | "privacyUnavailable"
-  >,
+  contact: Pick<NativeContact, "id" | "relation" | "classification" | "privacyUnavailable">,
   ownUsername?: string | null,
 ): boolean {
   if (!isSavedDirectContact(contact, ownUsername)) return false;
   if (contact.id.includes("@")) return false;
   if (contact.privacyUnavailable === "ordinary_contact_required") return false;
-  if (
-    contact.classification?.category &&
-    NON_ORDINARY_GROUP_CATEGORIES.has(contact.classification.category)
-  ) {
+  if (contact.classification?.category && NON_ORDINARY_GROUP_CATEGORIES.has(contact.classification.category)) {
     return false;
   }
   return true;
 }
 
 /** Saved contacts eligible to be added to an existing group (excluding current members). */
-export function addableGroupContacts<
-  T extends Pick<
-    NativeContact,
-    "id" | "relation" | "classification" | "privacyUnavailable"
-  >,
->(
+export function addableGroupContacts<T extends Pick<NativeContact, "id" | "relation" | "classification" | "privacyUnavailable">>(
   contacts: readonly T[],
   members: readonly { id: string }[],
   ownUsername?: string | null,
 ): T[] {
   const existing = new Set(members.map((member) => member.id));
-  return contacts.filter(
-    (contact) =>
-      !existing.has(contact.id) && isSavedGroupContact(contact, ownUsername),
-  );
+  return contacts.filter((contact) => !existing.has(contact.id) && isSavedGroupContact(contact, ownUsername));
 }
 
 /** Match a contact or group member against a picker search query. */
@@ -82,15 +53,9 @@ export function matchesContactQuery(
 ): boolean {
   const term = query.trim().toLowerCase();
   if (!term) return true;
-  return [
-    item.roomDisplayName,
-    item.displayName,
-    item.remark,
-    item.nickname,
-    item.alias,
-    item.username,
-    item.id,
-  ].some((part) => typeof part === "string" && part.toLowerCase().includes(term));
+  return [item.roomDisplayName, item.displayName, item.remark, item.nickname, item.alias, item.username, item.id].some(
+    (part) => typeof part === "string" && part.toLowerCase().includes(term),
+  );
 }
 export type GroupAction =
   | { action: "create"; members: string[]; name?: string }
@@ -111,59 +76,22 @@ export type GroupReceipt = {
   notAdmitted?: boolean;
   admissionStatus?: number;
 };
-export function validGroupReceipt(
-  value: unknown,
-  target: string,
-): value is GroupReceipt {
+export function validGroupReceipt(value: unknown, target: string): value is GroupReceipt {
   if (!value || typeof value !== "object") return false;
   const receipt = value as GroupReceipt;
   const input = receipt.input;
-  if (
-    typeof receipt.key !== "string" ||
-    !receipt.key ||
-    receipt.key.length > 200 ||
-    /[\r\n]/.test(receipt.key) ||
-    !input ||
-    typeof input !== "object"
-  )
+  if (typeof receipt.key !== "string" || !receipt.key || receipt.key.length > 200 || /[\r\n]/.test(receipt.key) || !input || typeof input !== "object")
     return false;
-  if (
-    ![
-      "create",
-      "rename",
-      "leave",
-      "add_members",
-      "remove_members",
-      "my_name",
-      "clear_announcement",
-      "mute",
-      "pin",
-    ].includes(input.action)
-  )
-    return false;
-  if (
-    input.action === "create" ? target !== "create" : input.groupId !== target
-  )
-    return false;
-  if (
-    ["create", "add_members", "remove_members"].includes(input.action) &&
-    !("members" in input)
-  )
-    return false;
+  if (!["create", "rename", "leave", "add_members", "remove_members", "my_name", "clear_announcement", "mute", "pin"].includes(input.action)) return false;
+  if (input.action === "create" ? target !== "create" : input.groupId !== target) return false;
+  if (["create", "add_members", "remove_members"].includes(input.action) && !("members" in input)) return false;
   if (
     "members" in input &&
-    (!Array.isArray(input.members) ||
-      input.members.length > 40 ||
-      input.members.some(
-        (member) =>
-          typeof member !== "string" || !member || member.length > 256,
-      ))
+    (!Array.isArray(input.members) || input.members.length > 40 || input.members.some((member) => typeof member !== "string" || !member || member.length > 256))
   )
     return false;
   if (
-    (input.action === "create" &&
-      input.name !== undefined &&
-      typeof input.name !== "string") ||
+    (input.action === "create" && input.name !== undefined && typeof input.name !== "string") ||
     (input.action === "rename" && typeof input.name !== "string") ||
     (input.action === "my_name" && typeof input.displayName !== "string") ||
     (input.action === "mute" && typeof input.muted !== "boolean") ||
@@ -179,29 +107,23 @@ type Storage = {
 type Snapshot = { receipt: GroupReceipt | null; busy: boolean; error: string };
 export const groupEnded = (operation?: NativeOperation): boolean => {
   const result = operation?.result as Record<string, unknown> | undefined;
-  if (
-    result?.action === "mute" &&
-    operation?.state === "succeeded" &&
-    result.profileProjection === "pending"
-  )
+  if (result?.action === "mute" && operation?.state === "succeeded" && result.profileProjection === "pending") return false;
+  if (result?.action === "pin" && operation?.state === "succeeded" && (result.remoteOutcome !== "accepted" || result.profileProjection !== "complete"))
     return false;
-  if (
-    result?.action === "pin" &&
-    operation?.state === "succeeded" &&
-    (result.remoteOutcome !== "accepted" ||
-      result.profileProjection !== "complete")
-  )
-    return false;
-  return (
-    !!operation &&
-    ["succeeded", "failed", "needs_review", "cancelled", "rejected"].includes(
-      operation.state,
-    )
-  );
+  return !!operation && ["succeeded", "failed", "needs_review", "cancelled", "rejected"].includes(operation.state);
 };
-export const groupTarget = (input: GroupAction): string | null =>
-  input.action === "create" ? null : input.groupId;
-/** Each account/target retains its admission key. Recovery only reads status. */
+/** These admission errors prove the change was never submitted to WeChat, so
+ * its receipt can be cleared. A lost response, conflict or server error stays
+ * recoverable with the same key. */
+const admissionCodes = ["ordinary_contact_required", "ordinary_group_required"];
+const pinAdmissionCodes = [...admissionCodes, "ordinary_thread_required", "thread_session_unavailable", "thread_pinning_unavailable"];
+const refusedBeforeAdmission = (error: unknown, action: GroupAction["action"]): boolean =>
+  error instanceof NativeApiError &&
+  ([400, 401, 403, 404, 422].includes(error.status) || (error.status === 409 && (action === "pin" ? pinAdmissionCodes : admissionCodes).includes(error.code)));
+export const groupTarget = (input: GroupAction): string | null => (input.action === "create" ? null : input.groupId);
+/** Each account/target retains its admission key. Reopening only reads the
+ * status of a known operation; resending a change whose reply was lost waits
+ * for the user to choose Check. */
 export class GroupMutations {
   private value: Snapshot;
   private listeners = new Set<() => void>();
@@ -217,19 +139,13 @@ export class GroupMutations {
     this.account = account;
     this.storage = storage;
     const receipt = storage.read();
-    if (receipt?.operation && !this.matches(receipt.operation, receipt))
-      delete receipt.operation;
+    if (receipt?.operation && !this.matches(receipt.operation, receipt)) delete receipt.operation;
     this.value = { receipt, busy: false, error: "" };
     const settledPreference =
-      ["pin", "mute"].includes(receipt?.input.action ?? "") &&
-      receipt?.operation?.state === "succeeded" &&
-      groupEnded(receipt?.operation);
-    if (
-      this.value.receipt &&
-      !this.value.receipt.notAdmitted &&
-      !settledPreference
-    )
-      queueMicrotask(() => void this.check());
+      ["pin", "mute"].includes(receipt?.input.action ?? "") && receipt?.operation?.state === "succeeded" && groupEnded(receipt?.operation);
+    // Never resend on load: a change the user made long ago could undo a later
+    // choice made elsewhere. Only an operation the daemon already knows is read.
+    if (this.value.receipt?.operation && !this.value.receipt.notAdmitted && !settledPreference) queueMicrotask(() => void this.check());
   }
   snapshot = (): Snapshot => this.value;
   subscribe = (listener: () => void): (() => void) => {
@@ -261,8 +177,7 @@ export class GroupMutations {
   private accept(operation: NativeOperation, key: string): void {
     const receipt = this.value.receipt;
     if (receipt?.key !== key || this.controller.signal.aborted) return;
-    if (!this.matches(operation, receipt))
-      throw new Error("Invalid group operation receipt");
+    if (!this.matches(operation, receipt)) throw new Error("Invalid group operation receipt");
     this.publish({ receipt: { ...receipt, operation }, error: "" });
   }
   async create(input: NativeGroupCreateRequest): Promise<void> {
@@ -274,118 +189,17 @@ export class GroupMutations {
     if ("members" in request) request.members.sort();
     const key = crypto.randomUUID();
     this.publish({ receipt: { key, input: request }, busy: true, error: "" });
-    const client = this.client,
-      account = this.account,
-      signal = this.controller.signal;
     try {
-      let operation: NativeOperation;
-      switch (request.action) {
-        case "create":
-          operation = await client.createGroup(
-            account,
-            {
-              members: request.members,
-              ...(request.name?.trim() ? { name: request.name.trim() } : {}),
-            },
-            key,
-            signal,
-          );
-          break;
-        case "rename":
-          operation = await client.renameGroup(
-            account,
-            request.groupId,
-            request.name.trim(),
-            key,
-            signal,
-          );
-          break;
-        case "leave":
-          operation = await client.leaveGroup(
-            account,
-            request.groupId,
-            key,
-            signal,
-          );
-          break;
-        case "add_members":
-          operation = await client.addGroupMembers(
-            account,
-            request.groupId,
-            request.members,
-            key,
-            signal,
-          );
-          break;
-        case "remove_members":
-          operation = await client.removeGroupMembers(
-            account,
-            request.groupId,
-            request.members,
-            key,
-            signal,
-          );
-          break;
-        case "my_name":
-          operation = await client.setMyGroupName(
-            account,
-            request.groupId,
-            request.displayName,
-            key,
-            signal,
-          );
-          break;
-        case "clear_announcement":
-          operation = await client.clearGroupAnnouncement(
-            account,
-            request.groupId,
-            key,
-            signal,
-          );
-          break;
-        case "mute":
-          operation = await client.setThreadMuted(
-            account,
-            request.groupId,
-            request.muted,
-            key,
-            signal,
-          );
-          break;
-        case "pin":
-          operation = await client.setThreadPinned(
-            account,
-            request.groupId,
-            request.pinned,
-            key,
-            signal,
-          );
-          break;
-      }
+      const operation = await this.send(request, key);
       this.accept(operation, key);
       void this.watch();
     } catch (error) {
-      // These admission errors cannot have submitted a group operation. A lost
-      // response, conflict or server error remains recoverable by the same key.
-      const notAdmitted =
-        error instanceof NativeApiError &&
-        ([400, 401, 403, 404, 422].includes(error.status) ||
-          (request.action === "pin" &&
-            error.status === 409 &&
-            [
-              "ordinary_contact_required",
-              "ordinary_group_required",
-              "ordinary_thread_required",
-              "thread_session_unavailable",
-              "thread_pinning_unavailable",
-            ].includes(error.code)));
+      const notAdmitted = refusedBeforeAdmission(error, request.action);
       this.publish({
         receipt: {
           ...this.value.receipt!,
           notAdmitted,
-          ...(error instanceof NativeApiError
-            ? { admissionStatus: error.status }
-            : {}),
+          ...(error instanceof NativeApiError ? { admissionStatus: error.status } : {}),
         },
         error: readableError(error),
       });
@@ -393,31 +207,64 @@ export class GroupMutations {
       this.publish({ busy: false });
     }
   }
+  /** Submit one group action. Sending it again with the same key returns the
+   * original operation for a change others can see; a settings change is
+   * harmless to repeat. */
+  private async send(request: GroupAction, key: string): Promise<NativeOperation> {
+    const client = this.client,
+      account = this.account,
+      signal = this.controller.signal;
+    switch (request.action) {
+      case "create":
+        return await client.createGroup(
+          account,
+          {
+            members: request.members,
+            ...(request.name?.trim() ? { name: request.name.trim() } : {}),
+          },
+          key,
+          signal,
+        );
+      case "rename":
+        return await client.renameGroup(account, request.groupId, request.name.trim(), key, signal);
+      case "leave":
+        return await client.leaveGroup(account, request.groupId, key, signal);
+      case "add_members":
+        return await client.addGroupMembers(account, request.groupId, request.members, key, signal);
+      case "remove_members":
+        return await client.removeGroupMembers(account, request.groupId, request.members, key, signal);
+      case "my_name":
+        return await client.setMyGroupName(account, request.groupId, request.displayName, key, signal);
+      case "clear_announcement":
+        return await client.clearGroupAnnouncement(account, request.groupId, key, signal);
+      case "mute":
+        return await client.setThreadMuted(account, request.groupId, request.muted, key, signal);
+      case "pin":
+        return await client.setThreadPinned(account, request.groupId, request.pinned, key, signal);
+    }
+  }
   async check(): Promise<void> {
     const receipt = this.value.receipt;
-    if (!receipt || receipt.notAdmitted || this.controller.signal.aborted)
-      return;
+    if (!receipt || receipt.notAdmitted || this.controller.signal.aborted) return;
     this.publish({ busy: true, error: "" });
     const version = ++this.statusVersion;
     this.checkingVersion = version;
     try {
       const operation = receipt.operation
-        ? await this.client.operation(
-            this.account,
-            receipt.operation.id,
-            this.controller.signal,
-          )
-        : await this.client.groupMutationByKey(
-            this.account,
-            receipt.key,
-            this.controller.signal,
-          );
+        ? await this.client.operation(this.account, receipt.operation.id, this.controller.signal)
+        : await this.send(receipt.input, receipt.key);
       if (version !== this.statusVersion) return;
       this.accept(operation, receipt.key);
       void this.watch();
     } catch (error) {
-      if (version === this.statusVersion)
-        this.publish({ error: readableError(error) });
+      if (version !== this.statusVersion) return;
+      // A refused resend proves the change was never admitted, so the receipt
+      // can be cleared like one refused on the first try.
+      const refused = !receipt.operation && refusedBeforeAdmission(error, receipt.input.action);
+      this.publish({
+        ...(refused ? { receipt: { ...receipt, notAdmitted: true, ...(error instanceof NativeApiError ? { admissionStatus: error.status } : {}) } } : {}),
+        error: readableError(error),
+      });
     } finally {
       if (this.checkingVersion === version) {
         this.checkingVersion = 0;
@@ -437,11 +284,7 @@ export class GroupMutations {
         if (this.controller.signal.aborted) return;
         if (this.checkingVersion) continue;
         const version = ++this.statusVersion;
-        const current = await this.client.operation(
-          this.account,
-          operation.id,
-          this.controller.signal,
-        );
+        const current = await this.client.operation(this.account, operation.id, this.controller.signal);
         if (version === this.statusVersion) this.accept(current, receipt!.key);
       }
     } catch (error) {
@@ -452,18 +295,10 @@ export class GroupMutations {
   }
   async cancel(): Promise<void> {
     const receipt = this.value.receipt;
-    if (
-      !receipt?.operation ||
-      groupEnded(receipt.operation) ||
-      this.controller.signal.aborted
-    )
-      return;
+    if (!receipt?.operation || groupEnded(receipt.operation) || this.controller.signal.aborted) return;
     this.publish({ busy: true });
     try {
-      this.accept(
-        await this.client.cancelOperation(this.account, receipt.operation.id),
-        receipt.key,
-      );
+      this.accept(await this.client.cancelOperation(this.account, receipt.operation.id), receipt.key);
     } catch (error) {
       this.publish({ error: readableError(error) });
       await this.check();
@@ -473,11 +308,7 @@ export class GroupMutations {
   }
   clear(): void {
     const receipt = this.value.receipt;
-    if (
-      receipt?.notAdmitted ||
-      (groupEnded(receipt?.operation) &&
-        receipt?.operation?.state !== "needs_review")
-    )
+    if (receipt?.notAdmitted || (groupEnded(receipt?.operation) && receipt?.operation?.state !== "needs_review"))
       this.publish({ receipt: null, error: "", busy: false });
   }
   close(): void {

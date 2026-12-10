@@ -126,6 +126,7 @@ pub(crate) struct PreviewLease {
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn desktop_media_preview_open(
     window: tauri::WebviewWindow,
     state: State<'_, Desktop>,

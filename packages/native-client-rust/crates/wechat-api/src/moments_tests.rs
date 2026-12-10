@@ -1,0 +1,341 @@
+//! The Moments routes: unknown accounts, input checked before the account,
+//! a signed-out account, and posts served from the profile.
+use super::*;
+use axum::{body::Body, http::Request};
+use http_body_util::BodyExt;
+use std::sync::Arc;
+use tower::ServiceExt;
+use wechat_core::Core;
+use wechat_store::Store;
+
+const OWNER: &str = "0123456789abcdef0123456789abcdef";
+const BIG: u64 = 1 << 63;
+
+fn setup() -> (tempfile::TempDir, Arc<Core>, Router) {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(&temp.path().join("data")).unwrap());
+    store.create_account("one").unwrap();
+    let core = Core::new(store, None).unwrap();
+    let app = router(core.clone(), OWNER);
+    (temp, core, app)
+}
+
+/// Give account `one` an empty official profile holding a stored feed page.
+fn attach_profile_with_posts(
+    core: &Core,
+    tids: &[u64],
+) -> (wechat_profile::ProfileLocation, wechat_profile::KeyFile) {
+    let account = core.store.account("one").unwrap();
+    let (location, keys, _) =
+        wechat_profile::initialize_profile(&account.profile_path, &[42; 32]).unwrap();
+    let keyfile = core.store.root.join("accounts/one/agent/profile-keys.json");
+    keys.write_new(&keyfile).unwrap();
+    core.store.set_keys_file("one", &keyfile).unwrap();
+    let rows: Vec<_> = tids
+        .iter()
+        .map(|tid| {
+            let xml = format!(
+                "<TimelineObject><username>wxid_friend</username><contentDesc>post {tid}</contentDesc>\
+                 <ContentObject><type>2</type></ContentObject></TimelineObject>"
+            );
+            wechat_profile::stage_moment(
+                &wechat_profile::MomentObject {
+                    id: *tid,
+                    create_time: 1_790_000_000,
+                    object_desc: xml.into_bytes(),
+                    ..Default::default()
+                },
+                true,
+            )
+            .unwrap()
+        })
+        .collect();
+    let options = wechat_profile::WriteOptions {
+        exclusive_ownership_confirmed: true,
+        allow_plaintext: false,
+        durable_intent_id: "moments-fixture".into(),
+    };
+    wechat_profile::apply_moments_page(
+        &location,
+        &keys,
+        &wechat_profile::MomentTimeline::Feed,
+        0,
+        &rows,
+        &options,
+    )
+    .unwrap();
+    (location, keys)
+}
+
+async fn get(app: &Router, path: &str) -> (u16, Value) {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/v1/accounts/{path}"))
+                .header("authorization", format!("Bearer {OWNER}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+fn code(value: &Value) -> &str {
+    value["error"]["code"].as_str().unwrap_or_default()
+}
+
+#[tokio::test]
+async fn input_is_checked_before_the_account() {
+    let (_temp, _core, app) = setup();
+    for path in [
+        "nobody/moments?limit=0",
+        "nobody/moments?limit=101",
+        "nobody/moments?before=abc",
+        "nobody/moments?before=0",
+        "nobody/moments?author=bad%20id",
+        "nobody/moments/abc",
+        "nobody/moments/12/media/x/content",
+    ] {
+        let (status, body) = get(&app, path).await;
+        assert_eq!(
+            (status, code(&body)),
+            (400, "invalid_moments_request"),
+            "{path}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn unknown_and_signed_out_accounts_are_reported() {
+    let (_temp, _core, app) = setup();
+    for path in [
+        "nobody/moments",
+        "nobody/moments/12",
+        "nobody/moments/12/media/0/content",
+    ] {
+        let (status, body) = get(&app, path).await;
+        assert_eq!((status, code(&body)), (404, "account_not_found"), "{path}");
+    }
+    for path in ["one/moments", "one/moments/12?refresh=true"] {
+        let (status, body) = get(&app, path).await;
+        assert_eq!((status, code(&body)), (409, "auth_required"), "{path}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stored_posts_are_served_from_the_profile() {
+    let (_temp, core, app) = setup();
+    let t = |n: u64| BIG + n;
+    attach_profile_with_posts(&core, &[t(4), t(3), t(2)]);
+    let (status, page) = get(&app, &format!("one/moments?before={}&limit=1", t(4))).await;
+    assert_eq!(status, 200, "{page}");
+    assert_eq!(page["items"][0]["id"], t(3).to_string());
+    assert_eq!(page["items"][0]["kind"], "text");
+    assert_eq!(page["items"][0]["likedByMe"], false);
+    assert_eq!(page["next"], t(3).to_string());
+    let (status, post) = get(&app, &format!("one/moments/{}", t(2))).await;
+    assert_eq!(status, 200, "{post}");
+    assert_eq!(post["text"], format!("post {}", t(2)));
+    assert_eq!(post["author"], "wxid_friend");
+    let parsed: wechat_core::Moment = serde_json::from_value(post).unwrap();
+    assert!(parsed.media.is_empty());
+    let (status, body) = get(&app, &format!("one/moments/{}/media/0/content", t(2))).await;
+    assert_eq!((status, code(&body)), (404, "moment_media_unavailable"));
+}
+
+async fn send(
+    app: &Router,
+    method: &str,
+    path: &str,
+    key: Option<&str>,
+    body: Option<Value>,
+) -> (u16, Value) {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(format!("/v1/accounts/{path}"))
+        .header("authorization", format!("Bearer {OWNER}"));
+    if let Some(key) = key {
+        request = request.header("idempotency-key", key);
+    }
+    let body = match body {
+        Some(body) => {
+            request = request.header("content-type", "application/json");
+            Body::from(body.to_string())
+        }
+        None => Body::empty(),
+    };
+    let response = app
+        .clone()
+        .oneshot(request.body(body).unwrap())
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+#[tokio::test]
+async fn reaction_and_notice_input_is_checked_before_the_account() {
+    let (_temp, _core, app) = setup();
+    for path in [
+        "nobody/moment-notices?limit=0",
+        "nobody/moment-notices?limit=101",
+        "nobody/moment-notices?before=x",
+    ] {
+        let (status, body) = get(&app, path).await;
+        assert_eq!(
+            (status, code(&body)),
+            (400, "invalid_moments_request"),
+            "{path}"
+        );
+    }
+    for (method, path) in [
+        ("PUT", "nobody/moments/abc/like"),
+        ("DELETE", "nobody/moments/0/like"),
+        ("DELETE", "nobody/moments/12/comments/x"),
+    ] {
+        let (status, body) = send(&app, method, path, None, None).await;
+        assert_eq!(
+            (status, code(&body)),
+            (400, "invalid_moments_request"),
+            "{path}"
+        );
+    }
+    // A comment's key is optional, but one that is given must be valid.
+    let comment = Some(json!({"text": "hi"}));
+    let (status, body) = send(&app, "POST", "nobody/moments/12/comments", None, comment).await;
+    assert_eq!((status, code(&body)), (404, "account_not_found"));
+    let comment = Some(json!({"text": "hi"}));
+    let (status, body) = send(
+        &app,
+        "POST",
+        "nobody/moments/12/comments",
+        Some(""),
+        comment,
+    )
+    .await;
+    assert_eq!((status, code(&body)), (400, "invalid_idempotency_key"));
+    // Its text and target are checked before the account.
+    for body in [json!({"text": " "}), json!({"text": "hi", "replyTo": "x"})] {
+        let (status, body) = send(
+            &app,
+            "POST",
+            "nobody/moments/12/comments",
+            Some("k"),
+            Some(body),
+        )
+        .await;
+        assert_eq!((status, code(&body)), (400, "invalid_moments_request"));
+    }
+    let (status, _) = send(
+        &app,
+        "POST",
+        "nobody/moments/12/comments",
+        Some("k"),
+        Some(json!({"text": "hi", "other": 1})),
+    )
+    .await;
+    assert_eq!(status, 422);
+}
+
+#[tokio::test]
+async fn reactions_on_unknown_accounts_are_reported() {
+    let (_temp, _core, app) = setup();
+    let (status, body) = get(&app, "nobody/moment-notices").await;
+    assert_eq!((status, code(&body)), (404, "account_not_found"));
+    for (method, path) in [
+        ("PUT", "nobody/moments/12/like"),
+        ("DELETE", "nobody/moments/12/like"),
+        ("DELETE", "nobody/moments/12/comments/3"),
+    ] {
+        let (status, body) = send(&app, method, path, None, None).await;
+        assert_eq!((status, code(&body)), (404, "account_not_found"), "{path}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn notices_are_served_from_the_profile_newest_first() {
+    let (_temp, core, app) = setup();
+    let (location, keys) = attach_profile_with_posts(&core, &[BIG + 1]);
+    let notice = |client: &str, kind: u32, time: u32| {
+        let mut notice = wechat_profile::stage_moment_notice(
+            &wechat_profile::MomentActionGroupInput {
+                id: BIG + 1,
+                client_id: client.into(),
+                current: wechat_profile::MomentActionInput {
+                    from_username: "wxid_friend".into(),
+                    from_nickname: "Friend".into(),
+                    kind,
+                    content: "nice".into(),
+                    comment_id: 12,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            "synthetic_self",
+        );
+        notice.create_time = time;
+        wechat_profile::MomentSyncWrite::Notice(notice)
+    };
+    let options = wechat_profile::WriteOptions {
+        exclusive_ownership_confirmed: true,
+        allow_plaintext: false,
+        durable_intent_id: "moments-fixture".into(),
+    };
+    wechat_profile::apply_moments_sync(
+        &location,
+        &keys,
+        &[notice("a", 1, 10), notice("b", 2, 20), notice("c", 4, 30)],
+        &options,
+    )
+    .unwrap();
+    let (status, page) = get(&app, "one/moment-notices?limit=2").await;
+    assert_eq!(status, 200, "{page}");
+    let parsed: wechat_core::MomentNoticePage = serde_json::from_value(page.clone()).unwrap();
+    let kinds: Vec<_> = parsed.items.iter().map(|n| n.kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            wechat_core::MomentNoticeKind::Mention,
+            wechat_core::MomentNoticeKind::Comment
+        ]
+    );
+    assert_eq!(page["items"][1]["momentId"], (BIG + 1).to_string());
+    assert_eq!(page["items"][1]["commentId"], "12");
+    // A plain comment answers nothing.
+    assert_eq!(page["items"][1]["replyTo"], Value::Null);
+    let next = parsed.next.unwrap();
+    let (status, page) = get(&app, &format!("one/moment-notices?before={next}")).await;
+    assert_eq!(status, 200, "{page}");
+    assert_eq!(page["items"][0]["kind"], "like");
+    assert_eq!(page["items"][0]["commentId"], Value::Null);
+    assert_eq!(page["next"], Value::Null);
+}
+
+#[tokio::test]
+async fn a_post_key_is_optional_but_one_given_must_be_valid() {
+    let (_temp, _core, app) = setup();
+    let post = || Some(json!({"content": {"kind": "text", "text": "hi"}}));
+    // No key passes the key check and reaches the account.
+    let (status, body) = send(&app, "POST", "nobody/moments", None, post()).await;
+    assert_eq!((status, code(&body)), (404, "account_not_found"));
+    let long = "k".repeat(201);
+    for key in ["", long.as_str()] {
+        let (status, body) = send(&app, "POST", "nobody/moments", Some(key), post()).await;
+        assert_eq!(
+            (status, code(&body)),
+            (400, "invalid_idempotency_key"),
+            "{key:?}"
+        );
+    }
+}

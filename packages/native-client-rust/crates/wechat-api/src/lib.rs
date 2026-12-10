@@ -1,24 +1,40 @@
 //! Authenticated, account-scoped native daemon API.
 mod actions;
 mod alpha_ext;
-
+mod article;
 mod calls;
 #[cfg(test)]
 mod calls_interface_tests;
 mod chatlog_routes;
+mod contact_labels;
 mod contact_requests;
+mod contacts;
 pub mod contracts;
+mod downloads;
+mod error_map;
+mod event_catalogue;
+#[cfg(test)]
+mod events_interface_tests;
+mod favorites;
 mod forwards;
 mod groups;
 #[cfg(test)]
 mod http_interface_tests;
 #[cfg(test)]
 mod http_route_table;
+#[cfg(test)]
+mod http_route_types;
 mod mcp;
 mod media;
+mod moments;
+mod read_state;
+mod routing;
 #[cfg(test)]
 mod schema_listing;
 mod stickers;
+#[cfg(test)]
+mod test_accounts;
+mod transfers;
 use alpha_ext::accounts;
 use anyhow::{bail, Context, Result};
 use axum::{
@@ -29,6 +45,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+use routing::ApiRoute;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -136,374 +153,13 @@ impl IntoResponse for ApiError {
     }
 }
 impl From<anyhow::Error> for ApiError {
-    #[expect(clippy::too_many_lines)]
     fn from(error: anyhow::Error) -> Self {
         let message = error.to_string();
         if let Some(error) = alpha_ext::error_code(&message) {
             return error;
         }
-        for (code, status) in [
-            ("stale_contact_request", StatusCode::PRECONDITION_FAILED),
-            ("stale_contact_privacy", StatusCode::PRECONDITION_FAILED),
-            ("contact_privacy_unresolved", StatusCode::CONFLICT),
-            ("contact_privacy_pending", StatusCode::CONFLICT),
-            ("contact_flags_unresolved", StatusCode::CONFLICT),
-            ("stale_recipient_reference", StatusCode::CONFLICT),
-            ("contact_request_not_actionable", StatusCode::CONFLICT),
-            ("invalid_contact_input", StatusCode::BAD_REQUEST),
-            ("one_contact_change_per_request", StatusCode::BAD_REQUEST),
-            ("no_contact_change", StatusCode::BAD_REQUEST),
-            ("contact_snapshot_incomplete", StatusCode::CONFLICT),
-            ("contact_identity_mismatch", StatusCode::CONFLICT),
-            ("invalid_contact_snapshot", StatusCode::CONFLICT),
-            ("contact_discovery_rejected", StatusCode::BAD_GATEWAY),
-            ("invalid_recipient_reference", StatusCode::BAD_REQUEST),
-            ("invalid_contact_request_id", StatusCode::BAD_REQUEST),
-            ("invalid_contact_idempotency_key", StatusCode::BAD_REQUEST),
-            ("invalid_contact_card_request", StatusCode::BAD_REQUEST),
-            ("unsupported_contact_card_target", StatusCode::BAD_REQUEST),
-            ("invalid_forward_request", StatusCode::BAD_REQUEST),
-            ("forward_source_thread_mismatch", StatusCode::BAD_REQUEST),
-            ("unsupported_forward_message_type", StatusCode::BAD_REQUEST),
-            ("unsupported_combine_message_type", StatusCode::BAD_REQUEST),
-            ("forward_disabled", StatusCode::FORBIDDEN),
-            ("forbidden", StatusCode::FORBIDDEN),
-            ("forward_media_unavailable", StatusCode::CONFLICT),
-            ("forward_payload_too_large", StatusCode::PAYLOAD_TOO_LARGE),
-            ("forward_not_found", StatusCode::NOT_FOUND),
-            ("message_not_found", StatusCode::NOT_FOUND),
-            ("contact_not_found", StatusCode::NOT_FOUND),
-            ("contact_card_avatar_unavailable", StatusCode::NOT_FOUND),
-            ("sticker_preparation_not_found", StatusCode::NOT_FOUND),
-            ("custom_sticker_not_found", StatusCode::NOT_FOUND),
-            ("sticker_revision_mismatch", StatusCode::PRECONDITION_FAILED),
-            ("invalid_sticker_id", StatusCode::BAD_REQUEST),
-            ("invalid_sticker_pack_id", StatusCode::BAD_REQUEST),
-            ("invalid_language", StatusCode::BAD_REQUEST),
-            ("invalid_sticker_placement", StatusCode::BAD_REQUEST),
-            ("sticker_preparation_not_available", StatusCode::CONFLICT),
-            ("sticker_source_message_mismatch", StatusCode::BAD_REQUEST),
-            ("invalid_sticker_source", StatusCode::BAD_REQUEST),
-            ("sticker_preparation_expired", StatusCode::GONE),
-            ("sticker_source_size_limit", StatusCode::PAYLOAD_TOO_LARGE),
-            ("source_size_limit", StatusCode::PAYLOAD_TOO_LARGE),
-            ("upload_in_use", StatusCode::CONFLICT),
-            ("sticker_trim_invalid", StatusCode::BAD_REQUEST),
-            ("invalid_sticker_download", StatusCode::BAD_REQUEST),
-            ("sticker_pack_not_added", StatusCode::CONFLICT),
-            ("sticker_source_unavailable", StatusCode::CONFLICT),
-            (
-                "unsupported_sticker_send_format",
-                StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            ),
-            ("sticker_pack_detail_rejected", StatusCode::BAD_GATEWAY),
-        ] {
-            if message == code {
-                return Self(status, code);
-            }
-        }
-        if message == "mention_all_forbidden" {
-            return Self(StatusCode::FORBIDDEN, "mention_all_forbidden");
-        }
-        if message == "unsupported_simulator_operation" {
-            return Self(
-                StatusCode::NOT_IMPLEMENTED,
-                "unsupported_simulator_operation",
-            );
-        }
-        for code in [
-            "invalid_auto_download_limit",
-            "invalid_group_identity",
-            "invalid_group_text",
-            "invalid_group_members",
-            "invalid_group_idempotency_key",
-            "invalid_quote_reference",
-            "invalid_quote_request",
-            "invalid_mentions",
-            "invalid_mention_text",
-            "mentions_require_group",
-            "unsupported_quote_type",
-        ] {
-            if message == code {
-                return Self(StatusCode::BAD_REQUEST, code);
-            }
-        }
-        for code in [
-            "ordinary_group_required",
-            "ordinary_contact_required",
-            "ordinary_thread_required",
-            "thread_session_unavailable",
-            "thread_pinning_unavailable",
-            "contact_snapshot_unavailable",
-            "group_contact_unavailable",
-            "group_state_incomplete",
-            "quote_target_mismatch",
-            "quote_target_ambiguous",
-            "quote_content_unavailable",
-            "quote_sender_unavailable",
-            "mention_member_unavailable",
-            "mention_group_membership_unavailable",
-            "mention_all_permission_unavailable",
-        ] {
-            if message == code {
-                return Self(StatusCode::CONFLICT, code);
-            }
-        }
-        if message == "quote_target_unavailable" {
-            return Self(StatusCode::NOT_FOUND, "quote_target_unavailable");
-        }
-        // Remote message metadata failures are media errors. Never diagnose
-        // these as a local profile/schema mismatch through the broad fallback.
-        for code in [
-            "unsupported_application_media",
-            "unsupported_attachment_encryption",
-            "unsupported_attachment_transport",
-            "media_metadata_invalid",
-            "media_metadata_limit",
-            "media_metadata_unavailable",
-            "media_key_missing",
-            "sticker_metadata_invalid",
-            "sticker_source_not_allowed",
-            "tp_media_source_not_allowed",
-        ] {
-            if error.chain().any(|cause| cause.to_string() == code) {
-                return Self(StatusCode::CONFLICT, code);
-            }
-        }
-        // Admission attaches a stable public code while retaining its typed
-        // profile cause. Prefer that code over the general profile fallback.
-        for code in [
-            "account_database_password_mismatch",
-            "profile_database_unavailable",
-            "profile_changed_during_login",
-            "profile_resource_limit",
-            "profile_keys_unavailable",
-        ] {
-            if message == code {
-                return Self(StatusCode::CONFLICT, code);
-            }
-        }
-        for code in ["profile_cipher_unavailable", "profile_io_failed"] {
-            if message == code {
-                return Self(StatusCode::SERVICE_UNAVAILABLE, code);
-            }
-        }
-        if let Some(profile) = error.downcast_ref::<wechat_profile::ProfileError>() {
-            use wechat_profile::ProfileError::*;
-            return match profile {
-                NotCached => Self(StatusCode::NOT_FOUND, "media_not_cached"),
-                CursorExpired => Self(StatusCode::CONFLICT, "cursor_expired"),
-                ImageQualityUnavailable => Self(StatusCode::CONFLICT, "image_quality_unavailable"),
-                InvalidQuery | InvalidCursor => Self(StatusCode::BAD_REQUEST, "invalid_request"),
-                _ => Self(StatusCode::CONFLICT, "profile_unavailable"),
-            };
-        }
-        for code in [
-            "official_profile_not_found",
-            "official_profile_ambiguous",
-            "official_profile_in_use",
-            "official_profile_overlaps_store",
-            "official_profile_inventory_limit",
-            "account_profile_mismatch",
-            "profile_database_password_required",
-        ] {
-            if message == code {
-                return Self(StatusCode::CONFLICT, code);
-            }
-        }
-        if message == "official_profile_path_must_be_absolute" {
-            return Self(
-                StatusCode::BAD_REQUEST,
-                "official_profile_path_must_be_absolute",
-            );
-        }
-        for (needle, status, code) in [
-            (
-                "media_identity_unavailable",
-                StatusCode::CONFLICT,
-                "media_identity_unavailable",
-            ),
-            (
-                "media_source_changed",
-                StatusCode::CONFLICT,
-                "media_source_changed",
-            ),
-            ("message_recalled", StatusCode::GONE, "message_recalled"),
-            (
-                "recall_identity_mismatch",
-                StatusCode::CONFLICT,
-                "recall_identity_mismatch",
-            ),
-            (
-                "invalid_recall_server_id",
-                StatusCode::BAD_REQUEST,
-                "invalid_recall_server_id",
-            ),
-            (
-                "operation_cannot_cancel",
-                StatusCode::CONFLICT,
-                "operation_cannot_cancel",
-            ),
-            (
-                "recall_target_changed",
-                StatusCode::CONFLICT,
-                "recall_target_changed",
-            ),
-            (
-                "recall_target_unavailable",
-                StatusCode::CONFLICT,
-                "recall_target_unavailable",
-            ),
-            (
-                "invalid_recall_request",
-                StatusCode::BAD_REQUEST,
-                "invalid_recall_request",
-            ),
-            (
-                "unsupported_media_variant",
-                StatusCode::CONFLICT,
-                "media_variant_unavailable",
-            ),
-            (
-                "media_asset_not_found",
-                StatusCode::NOT_FOUND,
-                "media_asset_not_found",
-            ),
-            (
-                "media_not_cached",
-                StatusCode::NOT_FOUND,
-                "media_not_cached",
-            ),
-            (
-                "media_preview_unavailable",
-                StatusCode::NOT_FOUND,
-                "media_preview_unavailable",
-            ),
-            (
-                "media_not_available",
-                StatusCode::CONFLICT,
-                "media_not_available",
-            ),
-            (
-                "media_encoder_unavailable",
-                StatusCode::SERVICE_UNAVAILABLE,
-                "media_encoder_unavailable",
-            ),
-            (
-                "media_metadata_unavailable",
-                StatusCode::CONFLICT,
-                "media_metadata_unavailable",
-            ),
-            (
-                "unsupported_media",
-                StatusCode::CONFLICT,
-                "unsupported_media",
-            ),
-            (
-                "account_alias_conflict",
-                StatusCode::CONFLICT,
-                "account_alias_conflict",
-            ),
-            (
-                "account_identity_mismatch",
-                StatusCode::CONFLICT,
-                "account_identity_mismatch",
-            ),
-            (
-                "account_database_password_mismatch",
-                StatusCode::CONFLICT,
-                "account_database_password_mismatch",
-            ),
-            (
-                "account_device_mismatch",
-                StatusCode::CONFLICT,
-                "account_device_mismatch",
-            ),
-            (
-                "profile_identity_unavailable",
-                StatusCode::CONFLICT,
-                "profile_identity_unavailable",
-            ),
-            (
-                "pagination_cursor_expired",
-                StatusCode::CONFLICT,
-                "pagination_cursor_expired",
-            ),
-            ("invalid_cursor", StatusCode::BAD_REQUEST, "invalid_cursor"),
-            (
-                "pagination_capacity_exceeded",
-                StatusCode::SERVICE_UNAVAILABLE,
-                "pagination_capacity_exceeded",
-            ),
-            (
-                "account not found",
-                StatusCode::NOT_FOUND,
-                "account_not_found",
-            ),
-            ("no rows", StatusCode::NOT_FOUND, "not_found"),
-            (
-                "account_sign_out_required",
-                StatusCode::CONFLICT,
-                "account_sign_out_required",
-            ),
-            ("auth_required", StatusCode::CONFLICT, "auth_required"),
-            (
-                "profile_keys_missing",
-                StatusCode::CONFLICT,
-                "profile_keys_missing",
-            ),
-            (
-                "idempotency_conflict",
-                StatusCode::CONFLICT,
-                "idempotency_conflict",
-            ),
-            (
-                "idempotency_key_expired",
-                StatusCode::CONFLICT,
-                "idempotency_key_expired",
-            ),
-            ("operation_expired", StatusCode::GONE, "operation_expired"),
-            (
-                "read_state_conflict",
-                StatusCode::CONFLICT,
-                "read_state_conflict",
-            ),
-            (
-                "event_cursor_expired",
-                StatusCode::GONE,
-                "event_cursor_expired",
-            ),
-            (
-                "operation_in_progress",
-                StatusCode::CONFLICT,
-                "operation_in_progress",
-            ),
-            (
-                "login_challenge_unavailable",
-                StatusCode::NOT_FOUND,
-                "login_challenge_unavailable",
-            ),
-            (
-                "media_job_not_retryable",
-                StatusCode::CONFLICT,
-                "media_job_not_retryable",
-            ),
-            (
-                "media_queue_full",
-                StatusCode::SERVICE_UNAVAILABLE,
-                "media_queue_full",
-            ),
-            ("voice_cancelled", StatusCode::GONE, "voice_cancelled"),
-            ("media_cancelled", StatusCode::GONE, "media_cancelled"),
-            ("unsupported", StatusCode::CONFLICT, "unsupported_profile"),
-            ("not supported", StatusCode::CONFLICT, "unsupported_profile"),
-            ("invalid", StatusCode::BAD_REQUEST, "invalid_request"),
-        ] {
-            if message.to_lowercase().contains(needle) {
-                return Self(status, code);
-            }
-        }
-        Self(StatusCode::INTERNAL_SERVER_ERROR, "operation_failed")
+        let (status, code) = error_map::classify(&error);
+        Self(status, code)
     }
 }
 fn parse_call_socket_ticket_route(
@@ -795,7 +451,9 @@ fn require_operation_scope(claims: &Claims, account: &str, kind: &str) -> ApiRes
         match kind {
             "login" | "logout" | "forget_credentials" => "login",
             "media-writeback" => "media",
-            "message_recall" => "send",
+            "message_recall"
+            | wechat_store::MOMENT_COMMENT_KIND
+            | wechat_store::MOMENT_POST_KIND => "send",
             "sync" | "metadata" => "read",
             _ => "admin",
         },
@@ -906,6 +564,13 @@ struct PageQuery {
     kind: Option<String>,
     /// Contact lists only: friend (default), non_contact, unknown, or all cached people.
     relation: Option<String>,
+    /// Contact lists only: `true` lists only blocked friends, `false` only
+    /// unblocked ones.
+    blocked: Option<bool>,
+    /// Chat lists only: `true` lists only folded chats (in "Minimized
+    /// Groups"), `false` only the others. A chat whose fold setting is
+    /// unknown counts as unfolded.
+    folded: Option<bool>,
 }
 impl PageQuery {
     fn catalog(&self) -> ApiResult<wechat_core::CatalogQuery> {
@@ -923,6 +588,8 @@ impl PageQuery {
             search: self.search.clone(),
             thread_kind: self.kind.clone(),
             relation: self.relation.clone(),
+            blocked: self.blocked,
+            folded: self.folded,
         })
     }
     fn profile(&self) -> ApiResult<wechat_profile::ListQuery> {
@@ -939,39 +606,24 @@ impl PageQuery {
         })
     }
 }
-macro_rules! listing {
-    ($name:ident,$method:ident) => {
-        async fn $name(
-            State(app): State<App>,
-            Extension(c): Extension<Claims>,
-            Path(a): Path<String>,
-            Query(q): Query<PageQuery>,
-        ) -> ApiResult<Response> {
-            c.require(Some(&a), "read")?;
-            let q = q.catalog()?;
-            let (value, timing) = app
-                .core
-                .read_timed(&a.clone(), move |core| {
-                    core.catalog_page(&a, stringify!($method), None, &q)
-                })
-                .await
-                .map_err(ApiError::from)?;
-            let value = match stringify!($method) {
-                "threads" => checked::<contracts::NativePage<contracts::NativeThread>>(value),
-                "contacts" => checked::<contracts::NativePage<contracts::NativeContact>>(value),
-                "groups" => checked::<contracts::NativePage<contracts::NativeGroup>>(value),
-                _ => Err(ApiError(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "invalid_server_response",
-                )),
-            }?;
-            Ok(timed_response(value, timing))
-        }
-    };
+async fn threads(
+    State(app): State<App>,
+    Extension(c): Extension<Claims>,
+    Path(a): Path<String>,
+    Query(q): Query<PageQuery>,
+) -> ApiResult<Response> {
+    c.require(Some(&a), "read")?;
+    let q = q.catalog()?;
+    let (value, timing) = app
+        .core
+        .read_timed(&a.clone(), move |core| {
+            core.catalog_page(&a, "threads", None, &q)
+        })
+        .await
+        .map_err(ApiError::from)?;
+    let value = checked::<contracts::NativePage<contracts::NativeThread>>(value)?;
+    Ok(timed_response(value, timing))
 }
-listing!(threads, threads);
-listing!(contacts, contacts);
-listing!(groups, groups);
 async fn schema(
     State(app): State<App>,
     Extension(c): Extension<Claims>,
@@ -984,25 +636,6 @@ async fn schema(
             .await
             .map_err(ApiError::from)?,
     ))
-}
-async fn members(
-    State(app): State<App>,
-    Extension(c): Extension<Claims>,
-    Path((a, room)): Path<(String, String)>,
-    Query(q): Query<PageQuery>,
-) -> ApiResult<Json<Value>> {
-    c.require(Some(&a), "read")?;
-    let q = q.catalog()?;
-    Ok(Json(contracts::checked::<
-        contracts::NativePage<contracts::NativeGroupMember>,
-    >(
-        app.core
-            .read(&a.clone(), move |core| {
-                core.catalog_page(&a, "members", Some(&room), &q)
-            })
-            .await
-            .map_err(ApiError::from)?,
-    )?))
 }
 async fn messages(
     State(app): State<App>,
@@ -1057,110 +690,6 @@ async fn message(
             .map_err(ApiError::from)?,
     )
 }
-async fn avatar(
-    State(app): State<App>,
-    Extension(c): Extension<Claims>,
-    Path((a, id)): Path<(String, String)>,
-) -> ApiResult<Response> {
-    c.require(Some(&a), "media")?;
-    alpha_ext::avatar(&app, a, id).await
-}
-/// Options for fetching a saved image.
-#[derive(Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct MediaQuery {
-    /// `best` (the default), `original`, `standard` or `thumbnail`.
-    quality: Option<String>,
-}
-async fn image(
-    State(app): State<App>,
-    Extension(c): Extension<Claims>,
-    Path((a, id)): Path<(String, String)>,
-    Query(q): Query<MediaQuery>,
-) -> ApiResult<Response> {
-    c.require(Some(&a), "media")?;
-    let quality = match q.quality.as_deref().unwrap_or("best") {
-        "best" => wechat_profile::ImageQuality::Best,
-        "original" => wechat_profile::ImageQuality::Original,
-        "standard" => wechat_profile::ImageQuality::Standard,
-        "thumbnail" => wechat_profile::ImageQuality::Thumbnail,
-        _ => return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_quality")),
-    };
-    let media = app
-        .core
-        .read(&a.clone(), move |core| core.image(&a, &id, quality))
-        .await
-        .map_err(ApiError::from)?;
-    Ok((
-        [
-            ("content-type", media.media.media_type),
-            ("cache-control", "private, no-store".into()),
-            (
-                "x-wechat-image-quality",
-                serde_json::to_value(media.quality)
-                    .map_err(anyhow::Error::from)?
-                    .as_str()
-                    .unwrap_or("unknown")
-                    .to_string(),
-            ),
-        ],
-        media.media.bytes,
-    )
-        .into_response())
-}
-async fn card_avatar(
-    State(app): State<App>,
-    Extension(c): Extension<Claims>,
-    Path((a, id)): Path<(String, String)>,
-) -> ApiResult<Response> {
-    c.require(Some(&a), "media")?;
-    let media = app
-        .core
-        .message_card_avatar(&a, &id)
-        .await
-        .map_err(ApiError::from)?;
-    Ok((
-        [
-            ("content-type", media.media_type),
-            ("cache-control", "private, no-store".into()),
-        ],
-        media.bytes,
-    )
-        .into_response())
-}
-/// Request to look up one or two contacts live on WeChat.
-#[derive(Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct ContactLookupRequest {
-    /// One or two distinct contact IDs to look up.
-    ids: Vec<String>,
-}
-async fn lookup_contacts(
-    State(app): State<App>,
-    Extension(c): Extension<Claims>,
-    Path(a): Path<String>,
-    Json(input): Json<ContactLookupRequest>,
-) -> ApiResult<Json<Value>> {
-    c.require(Some(&a), "read")?;
-    Ok(Json(app.core.lookup_contacts(&a, input.ids).await?))
-}
-/// Options for looking up one group.
-#[derive(Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct RoomQuery {
-    /// The member-list version you already know. Defaults to 0.
-    #[serde(default)]
-    version: u32,
-}
-async fn lookup_room(
-    State(app): State<App>,
-    Extension(c): Extension<Claims>,
-    Path((a, room)): Path<(String, String)>,
-    Query(q): Query<RoomQuery>,
-) -> ApiResult<Json<Value>> {
-    c.require(Some(&a), "read")?;
-    Ok(Json(app.core.lookup_room(&a, &room, q.version).await?))
-}
 async fn recover_projection(
     State(app): State<App>,
     Extension(c): Extension<Claims>,
@@ -1202,24 +731,11 @@ async fn send_status(
     c.require(Some(&a), "send")?;
     let value = match app.core.store.send(&a, &id) {
         Ok(send) => serde_json::to_value(send),
-        Err(_) => serde_json::to_value(app.core.media_job(&a, &id)?),
+        Err(_) => serde_json::to_value(app.core.media(&a).job(&id)?),
     };
     Ok(Json(value.map_err(anyhow::Error::from)?))
 }
 
-async fn read_state(
-    State(app): State<App>,
-    Extension(c): Extension<Claims>,
-    Path((a, thread)): Path<(String, String)>,
-    Json(input): Json<contracts::NativeReadRequest>,
-) -> ApiResult<Json<Value>> {
-    c.require(Some(&a), "read-state")?;
-    let result = app
-        .core
-        .mark_thread_read(&a, &thread, &input.expected_version)
-        .await?;
-    Ok(Json(result))
-}
 /// Options for reading the event log or stream.
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -1328,9 +844,9 @@ async fn ack(
     ))
 }
 /// Request to issue an API token.
-#[derive(Deserialize, schemars::JsonSchema)]
+#[derive(Deserialize, ts_rs::TS, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct TokenRequest {
+pub(crate) struct TokenRequest {
     /// A label for the token.
     name: String,
     /// Account IDs the token can use, or `*` for every account.
@@ -1338,6 +854,7 @@ struct TokenRequest {
     /// Scopes the token grants: `read`, `send`, `media`, `login`, `calls`, `admin` and so on.
     scopes: Vec<String>,
     /// Unix time in seconds when the token stops working. Omit it for no expiry.
+    #[ts(optional, type = "number")]
     expires_at: Option<i64>,
 }
 async fn issue_token(
@@ -1378,37 +895,6 @@ async fn revoke_token(
     }
     Ok(Json(json!({"revoked":app.core.store.revoke_token(&id)?})))
 }
-/// Registers a route. Test builds also record its path, so a test can prove the
-/// route table behind `interfaces/http/routes.txt` lists every route.
-trait ApiRoute {
-    fn api_route(self, path: &'static str, methods: axum::routing::MethodRouter<App>) -> Self;
-}
-impl ApiRoute for Router<App> {
-    fn api_route(self, path: &'static str, methods: axum::routing::MethodRouter<App>) -> Self {
-        #[cfg(test)]
-        recorded_routes::record(path);
-        self.route(path, methods)
-    }
-}
-#[cfg(test)]
-mod recorded_routes {
-    use std::cell::RefCell;
-    thread_local! {
-        static PATHS: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
-    }
-    pub(crate) fn record(path: &'static str) {
-        PATHS.with(|paths| paths.borrow_mut().push(path));
-    }
-    /// Builds with a clean record and returns the paths registered meanwhile.
-    pub(crate) fn capture<T>(build: impl FnOnce() -> T) -> (T, Vec<&'static str>) {
-        PATHS.with(|paths| paths.borrow_mut().clear());
-        let built = build();
-        (
-            built,
-            PATHS.with(|paths| std::mem::take(&mut *paths.borrow_mut())),
-        )
-    }
-}
 fn call_routes() -> Router<App> {
     calls::routes()
 }
@@ -1438,35 +924,31 @@ pub fn router(core: Arc<Core>, token: &str) -> Router {
             "/v1/accounts/{a}/projection/recover",
             post(recover_projection),
         )
-        .api_route("/v1/accounts/{a}/contacts/lookup", post(lookup_contacts))
-        .api_route("/v1/accounts/{a}/groups/{room}/lookup", get(lookup_room))
+        .api_route("/v1/accounts/{a}/contacts/lookup", post(contacts::lookup))
         .api_route("/v1/accounts/{a}/auth/login", post(login))
         .api_route("/v1/accounts/{a}/auth/disconnect", post(disconnect))
         .api_route("/v1/accounts/{a}/auth/logout-local", post(local_logout))
         .api_route(
-            "/v1/accounts/{a}/operations/{id}",
+            "/v1/accounts/{a}/account-operations/{id}",
             get(operation).delete(cancel),
         )
-        .api_route("/v1/accounts/{a}/operations/{id}/qr", get(qr))
+        .api_route("/v1/accounts/{a}/account-operations/{id}/qr", get(qr))
         .api_route("/v1/accounts/{a}/sync", post(sync))
         .api_route("/v1/accounts/{a}/threads", get(threads))
-        .api_route("/v1/accounts/{a}/contacts", get(contacts))
-        .api_route("/v1/accounts/{a}/groups", get(groups))
-        .api_route("/v1/accounts/{a}/groups/{room}/members", get(members))
+        .api_route("/v1/accounts/{a}/contacts", get(contacts::list))
         .api_route("/v1/accounts/{a}/threads/{thread}/messages", get(messages))
         .api_route("/v1/accounts/{a}/messages", get(archive_messages))
         .api_route("/v1/accounts/{a}/messages/{id}", get(message))
-        .api_route("/v1/accounts/{a}/avatars/{id}", get(avatar))
-        .api_route("/v1/accounts/{a}/messages/{id}/image", get(image))
+        .api_route("/v1/accounts/{a}/avatars/{id}", get(contacts::avatar))
         .api_route(
             "/v1/accounts/{a}/messages/{id}/card-avatar",
-            get(card_avatar),
+            get(contacts::card_avatar),
         )
         .api_route("/v1/accounts/{a}/sends", post(media::send))
         .api_route("/v1/accounts/{a}/sends/{id}", get(send_status))
         .api_route(
             "/v1/accounts/{a}/threads/{thread}/read-state",
-            post(read_state),
+            post(read_state::mark_read),
         )
         .api_route("/v1/accounts/{a}/events", get(events))
         .api_route("/v1/accounts/{a}/events/stream", get(stream))
@@ -1474,10 +956,15 @@ pub fn router(core: Arc<Core>, token: &str) -> Router {
         .layer(DefaultBodyLimit::max(128 * 1024))
         .merge(media::routes())
         .merge(stickers::routes())
+        .merge(favorites::routes())
         .merge(actions::routes())
+        .merge(transfers::routes())
         .merge(forwards::routes())
         .merge(groups::routes())
         .merge(contact_requests::routes())
+        .merge(moments::routes())
+        .merge(article::routes())
+        .merge(contact_labels::routes())
         .merge(call_routes());
     let routes = alpha_ext::merge_routes(routes).with_state(app.clone());
     // Resolve aliases before route matching so scope checks and vault AAD always
@@ -1509,6 +996,13 @@ pub fn read_token(path: &FsPath) -> Result<String> {
     }
     Ok(token.into())
 }
+/// A new random owner token: 32 bytes from the OS, as 64 hex characters.
+pub fn generate_token() -> String {
+    use rand::RngCore;
+    let mut bytes = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
 pub fn provision_token(path: &FsPath, allow_create: bool) -> Result<String> {
     if fs::symlink_metadata(path).is_ok() {
         return read_token(path);
@@ -1518,10 +1012,7 @@ pub fn provision_token(path: &FsPath, allow_create: bool) -> Result<String> {
     }
     let parent = path.parent().context("token file needs a parent")?;
     wechat_store::private_dir(parent)?;
-    use rand::RngCore;
-    let mut bytes = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut bytes);
-    let token = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let token = generate_token();
     match wechat_platform::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1546,35 +1037,6 @@ mod tests {
     use http_body_util::BodyExt;
     use std::time::Duration;
     use tower::ServiceExt;
-    #[test]
-    fn admission_codes_survive_typed_profile_error_context() {
-        for (cause, code, expected) in [
-            (
-                wechat_profile::ProfileError::KeyMismatch("contact.db".into()),
-                "account_database_password_mismatch",
-                StatusCode::CONFLICT,
-            ),
-            (
-                wechat_profile::ProfileError::DatabaseOpen("contact.db".into()),
-                "profile_database_unavailable",
-                StatusCode::CONFLICT,
-            ),
-            (
-                wechat_profile::ProfileError::SourceChanged,
-                "profile_changed_during_login",
-                StatusCode::CONFLICT,
-            ),
-            (
-                wechat_profile::ProfileError::SqlcipherUnavailable,
-                "profile_cipher_unavailable",
-                StatusCode::SERVICE_UNAVAILABLE,
-            ),
-        ] {
-            let ApiError(status, actual) = ApiError::from(anyhow::Error::new(cause).context(code));
-            assert_eq!(status, expected);
-            assert_eq!(actual, code);
-        }
-    }
     #[tokio::test]
     async fn shutdown_requires_owner_and_matching_process_store_generation() {
         let (_temp, core, app) = setup();
@@ -1655,44 +1117,6 @@ mod tests {
         ));
         assert_eq!(actual, "unsupported_profile");
     }
-    #[test]
-    fn all_mention_errors_are_definite_permission_rejections() {
-        for (code, expected) in [
-            ("mention_all_forbidden", StatusCode::FORBIDDEN),
-            ("mention_all_permission_unavailable", StatusCode::CONFLICT),
-        ] {
-            let ApiError(status, actual) = ApiError::from(anyhow::anyhow!(code));
-            assert_eq!(status, expected);
-            assert_eq!(actual, code);
-        }
-        let group: contracts::NativeGroup = serde_json::from_value(json!({
-            "id":"room@chatroom", "roomId":"room@chatroom", "displayName":null,
-            "ownerId":null,"announcement":null,
-        }))
-        .unwrap();
-        let serialized = serde_json::to_value(group).unwrap();
-        // New servers never omit the unknown capability: omission means legacy
-        // behavior to a backwards-compatible frontend.
-        assert_eq!(serialized.get("canMentionAll"), Some(&Value::Null));
-    }
-    #[test]
-    fn quote_errors_keep_stable_public_codes() {
-        for (code, expected) in [
-            ("invalid_quote_reference", StatusCode::BAD_REQUEST),
-            ("invalid_quote_request", StatusCode::BAD_REQUEST),
-            ("unsupported_quote_type", StatusCode::BAD_REQUEST),
-            ("quote_target_unavailable", StatusCode::NOT_FOUND),
-            ("quote_target_mismatch", StatusCode::CONFLICT),
-            ("quote_target_ambiguous", StatusCode::CONFLICT),
-            ("quote_content_unavailable", StatusCode::CONFLICT),
-            ("quote_sender_unavailable", StatusCode::CONFLICT),
-            ("message_recalled", StatusCode::GONE),
-        ] {
-            let ApiError(status, actual) = ApiError::from(anyhow::anyhow!(code));
-            assert_eq!(status, expected);
-            assert_eq!(actual, code);
-        }
-    }
     pub(super) fn setup() -> (tempfile::TempDir, Arc<Core>, Router) {
         let t = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::open(&t.path().join("data")).unwrap());
@@ -1734,7 +1158,13 @@ mod tests {
         assert_eq!(empty.1, json!({"items":[],"nextCursor":"0"}));
         for n in 1..=3 {
             core.store
-                .append_event("one", "account.push", &json!({"n":n}))
+                .append_event(
+                    "one",
+                    &wechat_store::Diagnostic::new(
+                        wechat_store::EventKind::AccountPush,
+                        json!({"n":n}),
+                    ),
+                )
                 .unwrap();
         }
         let (status, page) = get("/v1/accounts/one/events?newest=true&limit=2").await;
@@ -1767,7 +1197,13 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         core.store
-            .append_event("one", "account.push", &json!({"n":4}))
+            .append_event(
+                "one",
+                &wechat_store::Diagnostic::new(
+                    wechat_store::EventKind::AccountPush,
+                    json!({"n":4}),
+                ),
+            )
             .unwrap();
         let mut body = response.into_body();
         let mut text = String::new();
@@ -2072,17 +1508,6 @@ mod tests {
             core.store.operation("one", "recall-fixture").unwrap().state,
             "needs_review"
         );
-    }
-    #[test]
-    fn recalled_media_has_a_terminal_public_error() {
-        let ApiError(status, code) = ApiError::from(anyhow::anyhow!("message_recalled"));
-        assert_eq!(status, StatusCode::GONE);
-        assert_eq!(code, "message_recalled");
-        for expected in ["media_identity_unavailable", "media_source_changed"] {
-            let ApiError(status, code) = ApiError::from(anyhow::anyhow!(expected));
-            assert_eq!(status, StatusCode::CONFLICT);
-            assert_eq!(code, expected);
-        }
     }
     #[tokio::test]
     async fn account_message_search_requires_account_read_scope_and_bounded_query() {
@@ -2699,18 +2124,19 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::ACCEPTED);
         assert_eq!(operation["kind"], "media-writeback");
-        let lookup = format!(
-            "/v1/accounts/one/operations/{}",
-            operation["id"].as_str().unwrap()
-        );
-        assert_eq!(
-            call(app.clone(), "GET", &lookup, Some(media), None).await.0,
-            StatusCode::OK
-        );
-        assert_eq!(
-            call(app.clone(), "GET", &lookup, Some(read), None).await.0,
-            StatusCode::FORBIDDEN
-        );
+        // The current path and the older one answer the same way.
+        for collection in ["account-operations", "operations"] {
+            let id = operation["id"].as_str().unwrap();
+            let lookup = format!("/v1/accounts/one/{collection}/{id}");
+            assert_eq!(
+                call(app.clone(), "GET", &lookup, Some(media), None).await.0,
+                StatusCode::OK
+            );
+            assert_eq!(
+                call(app.clone(), "GET", &lookup, Some(read), None).await.0,
+                StatusCode::FORBIDDEN
+            );
+        }
         assert_eq!(
             call(
                 app,
@@ -2995,7 +2421,9 @@ mod tests {
         let (_temp, core, app) = setup();
         let gif = include_bytes!("../../wechat-simulator/fixtures/sticker.gif");
         let source = core
-            .upload_source("one", "test.gif", "image/gif", gif)
+            .media("one")
+            .upload("test.gif", "image/gif", &gif[..])
+            .await
             .unwrap();
         let body = json!({"sourceId":source.id,"fit":false});
         assert_eq!(
@@ -3248,7 +2676,13 @@ mod tests {
     async fn event_ack_does_not_read_messages_or_change_read_generation() {
         let (_t, core, app) = setup();
         core.store
-            .append_event("one", "sync.received", &json!({"projection":"pending"}))
+            .append_event(
+                "one",
+                &wechat_store::Diagnostic::new(
+                    wechat_store::EventKind::AccountPush,
+                    json!({"synthetic":true}),
+                ),
+            )
             .unwrap();
         let (_, page) = call(
             app.clone(),

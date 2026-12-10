@@ -24,6 +24,7 @@ impl IoBytes {
             written_bytes: self.written_bytes.saturating_add(other.written_bytes),
         }
     }
+    #[cfg(any(target_os = "macos", test))]
     fn merge(self, other: Self) -> Self {
         Self {
             read_bytes: self.read_bytes.max(other.read_bytes),
@@ -32,6 +33,7 @@ impl IoBytes {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct IoSample {
     pid: u32,
@@ -45,6 +47,7 @@ struct ProcessIo {
 }
 
 impl ProcessIo {
+    #[cfg(any(target_os = "macos", test))]
     fn observe(&mut self, sample: IoSample) {
         let entry = self
             .by_process

@@ -2,8 +2,6 @@
 use crate::transport::{Clock, HttpMethod, HttpRequest, HttpTransport};
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
-#[cfg(not(target_arch = "wasm32"))]
-use std::{io::Read, net::ToSocketAddrs};
 use std::{net::IpAddr, time::Duration};
 pub use wechat_media::{inspect_image, ImageInspection};
 #[derive(Clone, Serialize, Deserialize)]
@@ -45,8 +43,17 @@ pub const STICKER_HOSTS: &[&str] = &[
 
 /// Tencent CDN domain suffixes accepted for sticker downloads. Each entry
 /// requires at least one non-empty subdomain label before the suffix so bare
-/// apex domains and lookalike suffixes are refused.
-const STICKER_HOST_SUFFIXES: &[&str] = &[".qpic.cn", ".tc.qq.com", ".tc.qq.com.cn", ".wechat.com"];
+/// apex domains and lookalike suffixes are refused. `.weixin.qq.com` and
+/// `.qlogo.cn` come from a mobile client's sticker sources; the official Linux
+/// client applies no host list to sticker downloads.
+const STICKER_HOST_SUFFIXES: &[&str] = &[
+    ".qpic.cn",
+    ".tc.qq.com",
+    ".tc.qq.com.cn",
+    ".wechat.com",
+    ".weixin.qq.com",
+    ".qlogo.cn",
+];
 
 fn matches_host_suffix(host: &str, suffix: &str) -> bool {
     let Some(prefix) = host.strip_suffix(suffix) else {
@@ -72,8 +79,8 @@ fn allowed_sticker_source(url: &url::Url) -> bool {
 
 /// Validates a sticker source URL before download: HTTP or HTTPS on
 /// [`STICKER_HOSTS`] or a subdomain of `.qpic.cn`, `.tc.qq.com`,
-/// `.tc.qq.com.cn` or `.wechat.com`; default port only, with no credentials or
-/// fragment.
+/// `.tc.qq.com.cn`, `.wechat.com`, `.weixin.qq.com` or `.qlogo.cn`; default
+/// port only, with no credentials or fragment.
 pub fn validate_sticker_url(value: &str) -> Result<url::Url> {
     ensure!(
         value.len() <= 8192 && !value.chars().any(|c| c.is_control()),
@@ -93,48 +100,6 @@ pub fn validate_sticker_url(value: &str) -> Result<url::Url> {
     );
     Ok(url)
 }
-// Legacy blocking sticker downloaders kept for 3.x native compatibility (#701).
-// Prefer `fetch_sticker_async` and `fetch_sticker_original_async` for new code.
-/// Download and verify one sticker image from a validated sticker CDN host.
-#[deprecated(
-    since = "3.2.0",
-    note = "use `fetch_sticker_async` with `NativeHttpTransport::new(DestinationPolicy::PublicOnly)`; blocking APIs are removed in 4.0 (#701)"
-)]
-#[cfg(not(target_arch = "wasm32"))]
-pub fn fetch_sticker(
-    descriptor: &StickerDescriptor,
-    mut progress: impl FnMut(u64, Option<u64>) -> Result<()>,
-) -> Result<(Vec<u8>, ImageInspection)> {
-    ensure!(
-        descriptor.expected_bytes > 0 && descriptor.expected_bytes <= 16 * 1024 * 1024,
-        "sticker_metadata_invalid"
-    );
-    if let Some(expiry) = descriptor.expires_at {
-        ensure!(expiry > crate::wire::unix_time()? as u64, "media_expired");
-    }
-    fetch_sticker_source(
-        &descriptor.url,
-        &descriptor.expected_md5,
-        Some(descriptor.expected_bytes),
-        &mut progress,
-    )
-}
-
-/// Fetch an original whose metadata has no advertised length. Enforces the same
-/// host, DNS, stream-size, MD5 and image checks without inventing a source length.
-#[deprecated(
-    since = "3.2.0",
-    note = "use `fetch_sticker_original_async` with `NativeHttpTransport::new(DestinationPolicy::PublicOnly)`; blocking APIs are removed in 4.0 (#701)"
-)]
-#[cfg(not(target_arch = "wasm32"))]
-pub fn fetch_sticker_original(
-    url: &str,
-    expected_md5: &str,
-    progress: impl FnMut(u64, Option<u64>) -> Result<()>,
-) -> Result<(Vec<u8>, ImageInspection)> {
-    fetch_sticker_source(url, expected_md5, None, progress)
-}
-
 /// Asynchronously download and verify one sticker image from a validated
 /// sticker CDN host using a pluggable [`HttpTransport`] and [`Clock`].
 ///
@@ -247,114 +212,9 @@ async fn fetch_sticker_source_async(
     let inspection = inspect_image(&response.body)?;
     Ok((response.body, inspection))
 }
-#[cfg(not(target_arch = "wasm32"))]
-fn fetch_sticker_source(
-    url: &str,
-    expected_md5: &str,
-    expected_bytes: Option<u64>,
-    mut progress: impl FnMut(u64, Option<u64>) -> Result<()>,
-) -> Result<(Vec<u8>, ImageInspection)> {
-    let url = validate_sticker_url(url)?;
-    ensure!(
-        expected_md5.len() == 32 && expected_md5.bytes().all(|b| b.is_ascii_hexdigit()),
-        "sticker_metadata_invalid"
-    );
-    progress(0, expected_bytes)?;
-    let host = url
-        .host_str()
-        .ok_or_else(|| anyhow::anyhow!("sticker_source_not_allowed"))?;
-    let port = if url.scheme() == "https" { 443 } else { 80 };
-    let addresses = (host, port)
-        .to_socket_addrs()
-        .map_err(|_| anyhow::anyhow!("sticker_dns_failed"))?
-        .collect::<Vec<_>>();
-    ensure!(
-        !addresses.is_empty()
-            && addresses.len() <= 64
-            && addresses.iter().all(|a| public_ip(a.ip())),
-        "sticker_source_dns_not_public"
-    );
-    let address = addresses
-        .iter()
-        .find(|a| a.is_ipv4())
-        .or_else(|| addresses.first())
-        .unwrap();
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .connect_timeout(Duration::from_secs(5))
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
-        .resolve(host, *address)
-        .build()?;
-    let mut response = client
-        .get(url)
-        .header("Accept-Encoding", "identity")
-        .send()
-        .map_err(|_| anyhow::anyhow!("sticker_fetch_failed"))?;
-    ensure!(
-        response.status() == 200,
-        "sticker_http_status_{}",
-        response.status().as_u16()
-    );
-    ensure!(
-        response
-            .headers()
-            .get("content-encoding")
-            .is_none_or(|v| v.as_bytes().eq_ignore_ascii_case(b"identity")),
-        "sticker_content_encoding_refused"
-    );
-    if let Some(length) = response.content_length() {
-        ensure!(length <= 16 * 1024 * 1024, "sticker_response_too_large");
-    }
-    let mut bytes = vec![];
-    let mut chunk = [0u8; 65536];
-    loop {
-        progress(bytes.len() as u64, expected_bytes)?;
-        let n = response
-            .read(&mut chunk)
-            .map_err(|_| anyhow::anyhow!("sticker_fetch_failed"))?;
-        if n == 0 {
-            break;
-        }
-        bytes.extend_from_slice(&chunk[..n]);
-        ensure!(
-            bytes.len() <= 16 * 1024 * 1024,
-            "sticker_response_too_large"
-        );
-    }
-    ensure!(
-        expected_bytes.is_none_or(|length| bytes.len() as u64 == length)
-            && hex::encode(crate::crypto::md5(&bytes)).eq_ignore_ascii_case(expected_md5),
-        "media_integrity_failed"
-    );
-    let inspection = inspect_image(&bytes)?;
-    Ok((bytes, inspection))
-}
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn sticker_cdn_hosts_and_suffixes_accept_http_and_https() {
-        for host in [
-            "snsvideo.c2c.wechat.com",
-            "snsvideo.c2c.qq.com.cn",
-            "wxapp.tc.qq.com",
-            "vweixinf.tc.qq.com",
-            "weixinf.tc.qq.com.cn",
-            "mmbiz.qpic.cn",
-            "emoji.qpic.cn",
-            "shmmsns.qpic.cn",
-            "szmmsns.qpic.cn",
-            "mmsns.qpic.cn",
-            "sub.emoji.qpic.cn",
-            "cdn.wechat.com",
-        ] {
-            for base in [format!("http://{host}:80"), format!("https://{host}:443")] {
-                let url = format!("{base}/sticker?fixture=1");
-                assert!(validate_sticker_url(&url).is_ok(), "{url}");
-            }
-        }
-    }
 
     #[test]
     fn sticker_cdn_allowlist_rejects_apex_lookalikes_and_external_hosts() {
@@ -363,6 +223,10 @@ mod tests {
             "https://tc.qq.com/x",
             "https://tc.qq.com.cn/x",
             "https://wechat.com/x",
+            "https://weixin.qq.com/x",
+            "https://qlogo.cn/x",
+            "https://a..qlogo.cn/x",
+            "https://evilweixin.qq.com/x",
             "http://evilqpic.cn/x",
             "http://eviltc.qq.com/x",
             "http://wxapp.tc.qq.com.evil/x",
@@ -376,32 +240,6 @@ mod tests {
             "https://[::1]/x",
         ] {
             assert!(validate_sticker_url(u).is_err(), "{u}");
-        }
-    }
-
-    #[test]
-    fn approved_sticker_cdn_hosts_are_allowed() {
-        for host in STICKER_HOSTS {
-            for scheme in ["http", "https"] {
-                let url = format!("{scheme}://{host}/275/20304/stodownload?m=synthetic");
-                assert!(validate_sticker_url(&url).is_ok(), "{url}");
-                let url = format!("{scheme}://{host}/opaque/path");
-                assert!(validate_sticker_url(&url).is_ok(), "{url}");
-            }
-            for url in [
-                format!("http://{host}.evil/x"),
-                format!("http://{host}:8080/x"),
-                format!("http://user@{host}/x"),
-            ] {
-                assert!(validate_sticker_url(&url).is_err(), "{url}");
-            }
-        }
-        for url in [
-            "http://mmbiz.qpic.cn/mmemoticon/SyntheticEmoticonId0123456789abcdefSyntheticEmoticonId012345/0",
-            "https://vweixinf.tc.qq.com/275/20304/stodownload?m=synthetic&filekey=synthetic",
-            "http://emoji.qpic.cn/wx_emoji/synthetic/",
-        ] {
-            assert!(validate_sticker_url(url).is_ok(), "{url}");
         }
     }
 

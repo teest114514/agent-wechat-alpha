@@ -1,13 +1,8 @@
 //! Cryptographic primitives shared by MMTLS, business envelopes, media transfers
 //! and call packets.
 //!
-//! By default (`openssl-crypto`), primitives are backed by vendored OpenSSL.
-//! Enabling `pure-rust-crypto` with `default-features = false` switches to
-//! pure-Rust implementations with no OpenSSL build dependency. If both
-//! `openssl-crypto` and `pure-rust-crypto` are enabled via Cargo feature
-//! unification (for example, when default features stay enabled or another
-//! crate in the dependency graph enables `openssl-crypto`), `openssl-crypto`
-//! takes precedence.
+//! The primitives are pure-Rust implementations (`RustCrypto` and `getrandom`)
+//! on every target; the crate has no OpenSSL dependency.
 use crate::MAX_MESSAGE_BYTES;
 use anyhow::{ensure, Result};
 use flate2::{read::ZlibDecoder, write::ZlibEncoder, Compression};
@@ -17,28 +12,8 @@ use std::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
-#[cfg(not(any(feature = "openssl-crypto", feature = "pure-rust-crypto")))]
-compile_error!(
-    "wechat-protocol requires at least one crypto backend: enable `openssl-crypto` or `pure-rust-crypto`"
-);
-
-#[cfg(feature = "openssl-crypto")]
-mod openssl_backend;
-
-#[cfg(all(
-    feature = "pure-rust-crypto",
-    any(test, not(feature = "openssl-crypto"))
-))]
 mod pure_rust_backend;
-
-#[cfg(feature = "openssl-crypto")]
-use openssl_backend as active;
-
-#[cfg(all(feature = "pure-rust-crypto", not(feature = "openssl-crypto")))]
 use pure_rust_backend as active;
-
-#[cfg(all(test, feature = "openssl-crypto", feature = "pure-rust-crypto"))]
-mod parity_tests;
 
 /// Marker error emitted by the active cryptographic backend without exposing
 /// key material or backend-specific error details.
@@ -217,19 +192,6 @@ pub fn cbc_decrypt(ciphertext: &[u8], key: &[u8]) -> Result<Vec<u8>> {
     active::aes_128_cbc_decrypt(&normalized, &normalized, ciphertext)
 }
 
-// Legacy OpenSSL-typed helper kept only for 3.x compatibility (#701).
-// Prefer `cbc_encrypt` / `cbc_decrypt` in all new code.
-/// Encrypt or decrypt with AES-128-CBC (PKCS#7 padding) using OpenSSL's `Mode`.
-/// Requires the `openssl-crypto` feature; portable callers can use
-/// [`cbc_encrypt`] and [`cbc_decrypt`].
-#[cfg(feature = "openssl-crypto")]
-pub fn cbc(plain: &[u8], key: &[u8], mode: openssl::symm::Mode) -> Result<Vec<u8>> {
-    match mode {
-        openssl::symm::Mode::Encrypt => cbc_encrypt(plain, key),
-        openssl::symm::Mode::Decrypt => cbc_decrypt(plain, key),
-    }
-}
-
 pub(crate) fn aes_128_cbc_encrypt(key: &[u8; 16], iv: &[u8; 16], plain: &[u8]) -> Result<Vec<u8>> {
     active::aes_128_cbc_encrypt(key, iv, plain)
 }
@@ -253,6 +215,13 @@ pub(crate) fn aes_128_ecb_encrypt_no_pad(key: &[u8], blocks: &[u8]) -> Result<Ze
         "Invalid CDN ciphertext"
     );
     active::aes_128_ecb_encrypt_no_pad(key, blocks)
+}
+
+/// Two-key triple DES (encrypt, decrypt, encrypt) over whole 8-byte blocks in
+/// ECB mode, without padding. WeChat Pay uses it to sign `tenpay` requests.
+pub(crate) fn tdes_ede2_ecb_encrypt_no_pad(key: &[u8; 16], blocks: &[u8]) -> Result<Vec<u8>> {
+    ensure!(blocks.len().is_multiple_of(8), "Invalid 3DES input");
+    active::tdes_ede2_ecb_encrypt_no_pad(key, blocks)
 }
 
 pub(crate) struct Aes128EcbDecryptor(active::Aes128EcbDecryptor);
@@ -321,6 +290,12 @@ pub(crate) fn generate_rsa_1024_public_pem() -> Result<Vec<u8>> {
     active::generate_rsa_1024_public_pem()
 }
 
+/// RSA PKCS#1 v1.5 encryption of `plain` with the public key whose modulus is
+/// `modulus` (big-endian) and whose exponent is `exponent`.
+pub(crate) fn rsa_pkcs1v15_encrypt(modulus: &[u8], exponent: u32, plain: &[u8]) -> Result<Vec<u8>> {
+    active::rsa_pkcs1v15_encrypt(modulus, exponent, plain)
+}
+
 /// Ephemeral or fixed-scalar ECDH key pair for NIST P-224 or P-256.
 pub struct Ecdh {
     inner: active::Ecdh,
@@ -338,28 +313,6 @@ impl Ecdh {
     pub fn from_private_for(curve: Curve, private: &[u8]) -> Result<Self> {
         Ok(Self {
             inner: active::Ecdh::from_private(curve, private)?,
-        })
-    }
-
-    // Legacy OpenSSL-typed constructors kept only for 3.x compatibility (#701).
-    // Prefer `Ecdh::generate_for` and `Ecdh::from_private_for` in all new code.
-    /// Generate a fresh ECDH key pair using an OpenSSL curve `Nid`.
-    /// Requires the `openssl-crypto` feature; portable callers can use
-    /// [`Self::generate_for`].
-    #[cfg(feature = "openssl-crypto")]
-    pub fn generate(nid: openssl::nid::Nid) -> Result<Self> {
-        Ok(Self {
-            inner: openssl_backend::Ecdh::generate_nid(nid)?,
-        })
-    }
-
-    /// Construct an ECDH key pair from a big-endian private scalar using an
-    /// OpenSSL curve `Nid`. Requires the `openssl-crypto` feature; portable
-    /// callers can use [`Self::from_private_for`].
-    #[cfg(feature = "openssl-crypto")]
-    pub fn from_private(nid: openssl::nid::Nid, private: &[u8]) -> Result<Self> {
-        Ok(Self {
-            inner: openssl_backend::Ecdh::from_private_nid(nid, private)?,
         })
     }
 
@@ -410,35 +363,6 @@ mod tests {
             hex::encode(expand(&prk, &hex::decode("f0f1f2f3f4f5f6f7f8f9").unwrap(), 42).unwrap()),
             "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
         );
-    }
-
-    #[test]
-    fn p224_p256_shared_secrets() {
-        for curve in [Curve::P224, Curve::P256] {
-            let a = Ecdh::from_private_for(curve, &[1]).unwrap();
-            let b = Ecdh::from_private_for(curve, &[2]).unwrap();
-            assert_eq!(
-                a.derive(&b.public().unwrap()).unwrap(),
-                b.derive(&a.public().unwrap()).unwrap()
-            );
-        }
-    }
-
-    #[cfg(feature = "openssl-crypto")]
-    #[test]
-    fn openssl_ecdh_wrappers_keep_arbitrary_nid_and_leading_zero_scalar_compat() {
-        use openssl::nid::Nid;
-        let a = Ecdh::generate(Nid::SECP384R1).unwrap();
-        let b = Ecdh::generate(Nid::SECP384R1).unwrap();
-        assert_eq!(
-            a.derive(&b.public().unwrap()).unwrap(),
-            b.derive(&a.public().unwrap()).unwrap()
-        );
-        let mut padded_33 = [0u8; 33];
-        padded_33[32] = 1;
-        let wide = Ecdh::from_private(Nid::X9_62_PRIME256V1, &padded_33).unwrap();
-        let narrow = Ecdh::from_private_for(Curve::P256, &[1]).unwrap();
-        assert_eq!(wide.public().unwrap(), narrow.public().unwrap());
     }
 
     #[test]

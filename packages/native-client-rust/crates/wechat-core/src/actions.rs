@@ -1,4 +1,5 @@
 use super::*;
+use wechat_error::codes;
 impl Core {
     pub(super) async fn recover_read_projections(self: &Arc<Self>, account: &str) -> Result<usize> {
         let mut completed = 0;
@@ -38,7 +39,7 @@ impl Core {
     pub(crate) fn start_operation<F, Fut>(
         self: &Arc<Self>,
         account: &str,
-        kind: &str,
+        kind: wechat_store::OperationKind,
         task: F,
     ) -> Result<Operation>
     where
@@ -50,7 +51,7 @@ impl Core {
         let op = Operation {
             id: uuid::Uuid::new_v4().to_string(),
             account_id: account.into(),
-            kind: kind.into(),
+            kind: kind.as_str().into(),
             state: "queued".into(),
             result: json!({}),
             created_at: stamp.clone(),
@@ -103,23 +104,25 @@ impl Core {
         Ok(op)
     }
     pub fn sync_operation(self: &Arc<Self>, account: &str) -> Result<Operation> {
-        self.start_operation(account, "sync", |core, account| async move {
-            core.sync(&account).await
-        })
+        self.start_operation(
+            account,
+            wechat_store::OperationKind::Sync,
+            |core, account| async move { core.sync(&account).await },
+        )
     }
     /// Reconcile already accepted/cached bytes into supported official files.
     /// This operation never submits a send or requests a network transfer.
-    pub fn repair_media_writeback_operation(
+    pub(crate) fn repair_media_writeback_operation(
         self: &Arc<Self>,
         account: &str,
         limit: usize,
     ) -> Result<Operation> {
         if !(1..=100).contains(&limit) {
-            bail!("invalid_media_repair_limit");
+            bail!(codes::INVALID_MEDIA_REPAIR_LIMIT);
         }
         self.start_operation(
             account,
-            "media-writeback",
+            wechat_store::OperationKind::MediaWriteback,
             move |core, account| async move {
                 let guard = core.lock_account(&account).await?;
                 blocking(move || {

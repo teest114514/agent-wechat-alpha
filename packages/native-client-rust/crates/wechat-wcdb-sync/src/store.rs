@@ -465,10 +465,10 @@ impl WcdbSyncStore {
             let previous = Self::query_config(&tx)?;
             let source_changed = previous.as_ref().is_some_and(|old| {
                 old.native_data_dir != config.native_data_dir
-                    && !std::fs::canonicalize(&old.native_data_dir)
+                    && std::fs::canonicalize(&old.native_data_dir)
                         .ok()
                         .zip(std::fs::canonicalize(&config.native_data_dir).ok())
-                        .is_some_and(|(old, new)| old == new)
+                        .is_none_or(|(old, new)| old != new)
             });
             if source_changed {
                 // These are derived rows only. Never write to either source or the
@@ -551,8 +551,9 @@ impl WcdbSyncStore {
     }
 
     pub fn status(&self, running: bool) -> Result<WcdbSyncStatus> {
+        type SyncStatusConfigRow = (bool, String, String, u64, Option<String>, Option<String>);
         self.with_conn(|db| {
-            let cfg: Option<(bool, String, String, u64, Option<String>, Option<String>)> = db
+            let cfg: Option<SyncStatusConfigRow> = db
                 .query_row(
                     "SELECT enabled, native_data_dir, keys_file, poll_interval_ms, last_sync_at, last_error \
                      FROM sync_config WHERE id = 1",

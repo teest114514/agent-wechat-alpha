@@ -372,7 +372,7 @@ for the component boundaries and storage model.
 To work without the daemon, use the
 [Rust libraries](https://thisnick.github.io/agent-wechat/api/rust/)
 for the protocol, profiles, and calls, published on crates.io. `wechat-protocol`
-can be built without OpenSSL and for WebAssembly (`wasm32`).
+is pure Rust, without OpenSSL, and also builds for WebAssembly (`wasm32`).
 
 Upgrading an older installation? Follow the [migration guide](https://thisnick.github.io/agent-wechat/use/migrate/) and retain your profiles and backups.
 
@@ -381,8 +381,16 @@ Upgrading an older installation? Follow the [migration guide](https://thisnick.g
 - [LiteTalk (小而美)](https://github.com/teest114514/LiteTalk) is an independent
   SwiftUI client for iPhone built on Agent WeChat and `agent-wechat-alpha`.
   It connects directly to WeChat without an always-on desktop service or Hub.
+- [whochats](https://github.com/bbkingisking/whochats) is an independent,
+  lightweight desktop client built on Agent WeChat's backend and written in
+  Rust with GPUI.
 
 ## Explore and contribute
+
+Using Agent WeChat? [Tell us what for](https://github.com/thisnick/agent-wechat/discussions/954)
+and vote in the [use-case](https://github.com/thisnick/agent-wechat/discussions/955)
+and [setup](https://github.com/thisnick/agent-wechat/discussions/956) polls. Nothing in
+Agent WeChat reports usage, so this is how we learn what to work on.
 
 Try the client with synthetic accounts and media, without connecting to WeChat:
 

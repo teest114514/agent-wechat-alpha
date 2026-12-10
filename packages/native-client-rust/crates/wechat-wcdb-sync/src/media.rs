@@ -485,7 +485,7 @@ fn decrypt_aes_128_ecb_strict(ciphertext: &[u8], key: &[u8; 16]) -> Result<Vec<u
     if ciphertext.is_empty() {
         return Ok(Vec::new());
     }
-    if ciphertext.len() % 16 != 0 {
+    if !ciphertext.len().is_multiple_of(16) {
         bail!(
             "AES ciphertext length {} is not a multiple of 16",
             ciphertext.len()

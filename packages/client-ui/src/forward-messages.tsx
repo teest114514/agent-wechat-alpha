@@ -1,20 +1,18 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Search } from "lucide-react";
-import {
-  NativeApiError,
-  type MessageForwardMode,
-  type NativeMessage,
-} from "@agent-wechat/shared";
+import { NativeApiError, type MessageForwardMode, type NativeMessage } from "@agent-wechat/shared";
 import type { Connection } from "./connection.ts";
 import { ConversationAvatar, HubAvatar } from "./avatars.tsx";
 import {
   canCombineMessage,
+  canForwardMessage,
   forwardAttemptKey,
   forwardMessagePreviewText,
   shouldResetForwardKey,
   waitForwardOperation,
   type ForwardAttempt,
 } from "./forward-helpers.ts";
+import { canDownloadMessage } from "./download-helpers.ts";
 import { isShareableContact } from "./contact-card-helpers.ts";
 import { Icon } from "./ui.tsx";
 import { t } from "./i18n.ts";
@@ -24,50 +22,57 @@ import "./forward-messages.css";
 
 export function ForwardSelectionBar({
   selectedMessages,
+  forwardEnabled = true,
+  downloadEnabled = false,
   onForwardSeparate,
   onForwardCombine,
+  onDownload,
   onCancel,
 }: {
   selectedMessages: NativeMessage[];
+  forwardEnabled?: boolean;
+  downloadEnabled?: boolean;
   onForwardSeparate: () => void;
   onForwardCombine: () => void;
+  onDownload?: () => void;
   onCancel: () => void;
 }) {
   const count = selectedMessages.length;
-  const combinable = count > 0 && selectedMessages.every(canCombineMessage);
-  const hasNonCombinable = count > 0 && !combinable;
+  const forwardable = forwardEnabled && count > 0 && selectedMessages.every(canForwardMessage);
+  const combinable = forwardable && selectedMessages.every(canCombineMessage);
+  const hasNonCombinable = forwardable && !combinable;
+  const downloadable = downloadEnabled && count > 0 && selectedMessages.every(canDownloadMessage);
 
   return (
-    <section
-      className="forward-selection-bar"
-      aria-label={t("forward.selectionBar")}
-    >
+    <section className="forward-selection-bar" aria-label={t("forward.selectionBar")}>
       <div className="forward-selection-meta">
         <strong>{t("forward.selectedCount", { count })}</strong>
-        {hasNonCombinable && (
-          <small>{t("forward.combineDisabledHint")}</small>
-        )}
+        {hasNonCombinable && <small>{t("forward.combineDisabledHint")}</small>}
       </div>
       <div className="forward-selection-actions">
-        <button
-          key="separate"
-          type="button"
-          className="forward-primary-btn"
-          disabled={count === 0}
-          onClick={onForwardSeparate}
-        >
-          <Icon name="forward" />
-          {t("forward.forwardOneByOne")}
-        </button>
-        <button
-          key="combine"
-          type="button"
-          disabled={!combinable}
-          title={hasNonCombinable ? t("forward.combineDisabledHint") : undefined}
-          onClick={onForwardCombine}
-        >
-          {t("forward.combineAndForward")}
-        </button>
+        {forwardEnabled && (
+          <>
+            <button key="separate" type="button" className="forward-primary-btn" disabled={!forwardable} onClick={onForwardSeparate}>
+              <Icon name="forward" />
+              {t("forward.forwardOneByOne")}
+            </button>
+            <button
+              key="combine"
+              type="button"
+              disabled={!combinable}
+              title={hasNonCombinable ? t("forward.combineDisabledHint") : undefined}
+              onClick={onForwardCombine}
+            >
+              {t("forward.combineAndForward")}
+            </button>
+          </>
+        )}
+        {downloadEnabled && onDownload && (
+          <button key="download" type="button" className={!forwardEnabled ? "forward-primary-btn" : undefined} disabled={!downloadable} onClick={onDownload}>
+            <Icon name="download" />
+            {t("download.download")}
+          </button>
+        )}
         <button key="cancel" type="button" onClick={onCancel}>
           {t("contactsUi.cancel")}
         </button>
@@ -106,13 +111,8 @@ export function ForwardMessagesDialog({
   forwarded: (destination: string) => void;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
-  const allCombinable = useMemo(
-    () => messages.length > 0 && messages.every(canCombineMessage),
-    [messages],
-  );
-  const [mode, setMode] = useState<MessageForwardMode>(() =>
-    initialMode === "combine" && allCombinable ? "combine" : "separate",
-  );
+  const allCombinable = useMemo(() => messages.length > 0 && messages.every(canCombineMessage), [messages]);
+  const [mode, setMode] = useState<MessageForwardMode>(() => (initialMode === "combine" && allCombinable ? "combine" : "separate"));
   const [query, setQuery] = useState("");
   const [selectedDest, setSelectedDest] = useState<string | null>(null);
   const [title, setTitle] = useState("");
@@ -143,36 +143,24 @@ export function ForwardMessagesDialog({
     for (const thread of snap.threads) {
       seen.add(thread.id);
       const label = resolveName(thread.id);
-      if (
-        q &&
-        !label.toLowerCase().includes(q) &&
-        !thread.id.toLowerCase().includes(q) &&
-        !(thread.displayName ?? "").toLowerCase().includes(q)
-      ) {
+      if (q && !label.toLowerCase().includes(q) && !thread.id.toLowerCase().includes(q) && !(thread.displayName ?? "").toLowerCase().includes(q)) {
         continue;
       }
       recent.push({
         id: thread.id,
         label,
-        subtitle:
-          thread.id.endsWith("@chatroom") || thread.id.endsWith("@im.chatroom")
-            ? t("conversationRow.groupChat")
-            : t("conversationRow.directChat"),
+        subtitle: thread.id.endsWith("@chatroom") || thread.id.endsWith("@im.chatroom") ? t("conversationRow.groupChat") : t("conversationRow.directChat"),
         section: "recent",
         avatarMembers: thread.avatarMembers,
       });
     }
-    const ownUsername =
-      snap.accounts.find((a) => a.id === account)?.ownUsername ?? null;
+    const ownUsername = snap.accounts.find((a) => a.id === account)?.ownUsername ?? null;
     const contacts: DestinationOption[] = [];
     for (const contact of snap.contacts) {
       if (seen.has(contact.id)) continue;
       if (ownUsername && contact.id === ownUsername) continue;
       if (!isShareableContact(contact)) continue;
-      const label =
-        contact.displayName?.trim() ||
-        contact.nickname?.trim() ||
-        contact.id;
+      const label = contact.displayName?.trim() || contact.nickname?.trim() || contact.id;
       if (
         q &&
         !label.toLowerCase().includes(q) &&
@@ -201,14 +189,7 @@ export function ForwardMessagesDialog({
     setError("");
     const trimmedTitle = mode === "combine" ? title.trim() || undefined : undefined;
     const trimmedNote = note.trim() ? note : undefined;
-    const attemptId = forwardAttemptKey(
-      account,
-      selectedDest,
-      mode,
-      messageIds,
-      trimmedTitle,
-      trimmedNote,
-    );
+    const attemptId = forwardAttemptKey(account, selectedDest, mode, messageIds, trimmedTitle, trimmedNote);
     let attempt = forwardAttempts.get(attemptId);
     if (!attempt) {
       attempt = { key: crypto.randomUUID() };
@@ -217,11 +198,7 @@ export function ForwardMessagesDialog({
     let hadOpId = !!attempt.operationId;
     try {
       const initial = attempt.operationId
-        ? await connection.session.client.operation(
-            account,
-            attempt.operationId,
-            abort.signal,
-          )
+        ? await connection.session.client.operation(account, attempt.operationId, abort.signal)
         : await connection.session.client.forwardMessages(
             account,
             {
@@ -275,48 +252,27 @@ export function ForwardMessagesDialog({
     >
       <div className="contact-request-heading">
         <h2>{t("forward.dialogTitle")}</h2>
-        <button
-          type="button"
-          onClick={close}
-          disabled={busy}
-          aria-label={t("contactsUi.close")}
-        >
+        <button type="button" onClick={close} disabled={busy} aria-label={t("contactsUi.close")}>
           <Icon name="close" />
         </button>
       </div>
 
       <div className="forward-preview" aria-label={t("forward.previewLabel")}>
         <span className="forward-preview-heading">
-          {messages.length === 1
-            ? t("forward.previewSingle")
-            : t("forward.previewMultiple", { count: messages.length })}
+          {messages.length === 1 ? t("forward.previewSingle") : t("forward.previewMultiple", { count: messages.length })}
         </span>
         {previewItems.map((msg) => (
           <div key={msg.id} className="forward-preview-item">
             {emojiText(forwardMessagePreviewText(msg))}
           </div>
         ))}
-        {extraCount > 0 && (
-          <div className="forward-preview-more">
-            {t("forward.previewMore", { count: extraCount })}
-          </div>
-        )}
+        {extraCount > 0 && <div className="forward-preview-more">{t("forward.previewMore", { count: extraCount })}</div>}
       </div>
 
       {multiple && (
         <div className="forward-mode-row">
-          <div
-            className="forward-mode-toggle"
-            role="group"
-            aria-label={t("forward.modeLabel")}
-          >
-            <button
-              key="mode-separate"
-              type="button"
-              aria-pressed={mode === "separate"}
-              disabled={busy}
-              onClick={() => setMode("separate")}
-            >
+          <div className="forward-mode-toggle" role="group" aria-label={t("forward.modeLabel")}>
+            <button key="mode-separate" type="button" aria-pressed={mode === "separate"} disabled={busy} onClick={() => setMode("separate")}>
               {t("forward.forwardOneByOne")}
             </button>
             <button
@@ -330,9 +286,7 @@ export function ForwardMessagesDialog({
               {t("forward.combineAndForward")}
             </button>
           </div>
-          {!allCombinable && (
-            <p className="forward-mode-hint">{t("forward.combineDisabledHint")}</p>
-          )}
+          {!allCombinable && <p className="forward-mode-hint">{t("forward.combineDisabledHint")}</p>}
         </div>
       )}
 
@@ -362,11 +316,7 @@ export function ForwardMessagesDialog({
         />
       </div>
 
-      <div
-        className="share-card-thread-list"
-        role="listbox"
-        aria-label={t("forward.selectDestination")}
-      >
+      <div className="share-card-thread-list" role="listbox" aria-label={t("forward.selectDestination")}>
         {recentOptions.length > 0 && (
           <div key="heading-recent" className="forward-section-label">
             {t("forward.recentChats")}
@@ -384,13 +334,7 @@ export function ForwardMessagesDialog({
               className={`contact-card-option${isSelected ? " is-selected" : ""}`}
               onClick={() => setSelectedDest(opt.id)}
             >
-              <ConversationAvatar
-                connection={connection}
-                account={account}
-                username={opt.id}
-                name={opt.label}
-                members={opt.avatarMembers}
-              />
+              <ConversationAvatar connection={connection} account={account} username={opt.id} name={opt.label} members={opt.avatarMembers} />
               <span className="contact-card-option-copy">
                 <span className="contact-card-option-name">
                   <span>{emojiText(opt.label)}</span>
@@ -417,12 +361,7 @@ export function ForwardMessagesDialog({
               className={`contact-card-option${isSelected ? " is-selected" : ""}`}
               onClick={() => setSelectedDest(opt.id)}
             >
-              <HubAvatar
-                connection={connection}
-                account={account}
-                username={opt.id}
-                name={opt.label}
-              />
+              <HubAvatar connection={connection} account={account} username={opt.id} name={opt.label} />
               <span className="contact-card-option-copy">
                 <span className="contact-card-option-name">
                   <span>{emojiText(opt.label)}</span>
@@ -432,21 +371,12 @@ export function ForwardMessagesDialog({
             </button>
           );
         })}
-        {recentOptions.length === 0 && contactOptions.length === 0 && (
-          <p className="contact-card-empty">{t("forward.noDestinations")}</p>
-        )}
+        {recentOptions.length === 0 && contactOptions.length === 0 && <p className="contact-card-empty">{t("forward.noDestinations")}</p>}
       </div>
 
       <label className="forward-field">
         <span>{t("forward.noteLabel")}</span>
-        <textarea
-          rows={2}
-          value={note}
-          disabled={busy}
-          maxLength={4096}
-          onChange={(e) => setNote(e.target.value)}
-          placeholder={t("forward.notePlaceholder")}
-        />
+        <textarea rows={2} value={note} disabled={busy} maxLength={4096} onChange={(e) => setNote(e.target.value)} placeholder={t("forward.notePlaceholder")} />
       </label>
 
       {error && (
@@ -459,18 +389,8 @@ export function ForwardMessagesDialog({
         <button key="cancel" type="button" disabled={busy} onClick={close}>
           {t("contactsUi.cancel")}
         </button>
-        <button
-          key="submit"
-          type="button"
-          className="contact-primary-action"
-          disabled={!selectedDest || busy}
-          onClick={() => void confirmForward()}
-        >
-          {busy
-            ? t("forward.sending")
-            : selectedDest
-              ? t("forward.sendTo", { name: selectedLabel })
-              : t("forward.forward")}
+        <button key="submit" type="button" className="contact-primary-action" disabled={!selectedDest || busy} onClick={() => void confirmForward()}>
+          {busy ? t("forward.sending") : selectedDest ? t("forward.sendTo", { name: selectedLabel }) : t("forward.forward")}
         </button>
       </div>
     </dialog>

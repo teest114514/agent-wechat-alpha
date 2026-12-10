@@ -237,6 +237,7 @@ fn tool_error(message: impl Into<String>) -> Value {
     })
 }
 
+#[expect(clippy::too_many_lines)]
 fn tool_catalog(claims: &Claims) -> Vec<Value> {
     let mut tools = Vec::new();
     let can_read = claims.require(None, "read").is_ok();
@@ -457,10 +458,7 @@ async fn execute_mcp_rpc(
     }
 
     // Notifications carry no `id` and expect HTTP 202 with empty body.
-    if req.id.is_none() {
-        return None;
-    }
-    let id = req.id.unwrap_or(Value::Null);
+    let id = req.id?;
 
     Some(match req.method.as_str() {
         "initialize" => rpc_ok(
@@ -494,6 +492,7 @@ async fn execute_mcp_rpc(
     })
 }
 
+#[expect(clippy::too_many_lines)]
 async fn dispatch_tool(app: &App, claims: &Claims, name: &str, args: &Value) -> Value {
     let require_str = |field: &str| -> Result<String, Value> {
         args.get(field)

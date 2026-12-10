@@ -1,5 +1,6 @@
 //! Receipt-time hub downloads, independent of API clients and UI visibility.
 use super::*;
+use wechat_error::codes;
 
 // Keep the existing voice queue readable across daemon upgrades.
 const VOICE_PREFIX: &str = "received-voice:";
@@ -7,7 +8,9 @@ const MEDIA_PREFIX: &str = "received-media:";
 
 pub(super) fn advertised_length(plan: &DownloadPlan) -> Option<u64> {
     match plan {
-        DownloadPlan::Cdn { descriptor } => descriptor.expected_bytes,
+        DownloadPlan::Cdn { descriptor } | DownloadPlan::ChatHistoryCdn { descriptor, .. } => {
+            descriptor.expected_bytes
+        }
         DownloadPlan::TpHttp { descriptor } => descriptor.expected_bytes,
         DownloadPlan::Voice { length, .. } => Some(u64::from(*length)),
         DownloadPlan::Sticker { descriptor } => Some(descriptor.expected_bytes),
@@ -52,13 +55,14 @@ impl Core {
         let assets = match self.media_assets(account, message) {
             Ok(assets) => assets,
             Err(error) => {
-                if error.to_string() != "unsupported_application_media" {
-                    self.store.append_event_once(
-                        account,
-                        &format!("auto-media-unavailable:{message}"),
-                        "media.auto-download",
-                        &json!({"messageId":message,"state":"unavailable"}),
-                    )?;
+                // None has a message-level attachment yet: application messages without media,
+                // chat histories, whose items are not downloaded automatically, and upload
+                // notices, whose file is queued when it replaces the notice.
+                if !codes::UNSUPPORTED_APPLICATION_MEDIA.is(&error)
+                    && !codes::CHAT_HISTORY_ITEM_REQUIRED.is(&error)
+                    && !codes::FILE_UPLOAD_PENDING.is(&error)
+                {
+                    self.count_sync(crate::SyncWork::AutoDownloadUnavailable);
                 }
                 return Ok(());
             }
@@ -92,16 +96,22 @@ impl Core {
         Ok(())
     }
 
-    pub(crate) fn admit_received_media(self: &Arc<Self>, account: &str) -> Result<usize> {
-        if self.stopping.load(Ordering::SeqCst)
-            || self.media_network_suspended(account)?
-            || self.store.runtime(account, "desired")?.as_deref() != Some(b"connected")
-            || self
+    /// Whether received media may start transfers now: the daemon is not
+    /// stopping and the account is connected, validated by this daemon and not
+    /// suspended. Reads only.
+    fn received_media_admissible(&self, account: &str) -> Result<bool> {
+        Ok(!self.stopping.load(Ordering::SeqCst)
+            && !self.media_network_suspended(account)?
+            && self.store.runtime(account, "desired")?.as_deref() == Some(b"connected")
+            && self
                 .store
                 .runtime(account, "validated-generation")?
                 .as_deref()
-                != Some(self.ownership_generation.as_bytes())
-        {
+                == Some(self.ownership_generation.as_bytes()))
+    }
+
+    pub(crate) fn admit_received_media(self: &Arc<Self>, account: &str) -> Result<usize> {
+        if !self.received_media_admissible(account)? {
             return Ok(0);
         }
         let mut admitted = 0;
@@ -117,36 +127,37 @@ impl Core {
                         .request
                         .asset_id
                         .as_deref()
-                        .context("invalid_automatic_media")?,
+                        .context(codes::INVALID_AUTOMATIC_MEDIA)?,
                 )?;
                 ensure!(
                     asset.message_id.as_deref() == Some(message_id.as_str())
                         && asset.variant == pending.request.quality,
-                    "invalid_automatic_media"
+                    codes::INVALID_AUTOMATIC_MEDIA
                 );
                 if asset.auto_download_allowed != Some(true) {
                     return Ok(None);
                 }
                 self.start_media_transfer(account, pending.request.clone())
-                    .map(|job| Some((job, asset.kind)))
+                    .map(Some)
             })();
             match outcome {
-                Ok(Some((job, kind))) => {
-                    self.store.append_event_once(account, &format!("auto-media-job:{}", job.id), "media.auto-download", &json!({"messageId":message_id,"kind":kind,"quality":pending.request.quality,"jobId":job.id,"state":job.state}))?;
+                Ok(Some(_job)) => {
+                    self.count_sync(crate::SyncWork::AutoDownloadAdmitted);
                     self.store.clear_runtime(account, &key)?;
                     admitted += 1;
                 }
                 Ok(None) => self.store.clear_runtime(account, &key)?,
-                Err(error) if error.to_string() == "media_queue_full" => break,
+                Err(error)
+                    if error
+                        .downcast_ref::<wechat_store::MediaQueueFullError>()
+                        .is_some() =>
+                {
+                    break
+                }
                 Err(_) => {
                     pending.attempts = pending.attempts.saturating_add(1);
                     if pending.attempts >= 3 {
-                        self.store.append_event_once(
-                            account,
-                            &format!("auto-media-unavailable:{key}"),
-                            "media.auto-download",
-                            &json!({"messageId":message_id,"quality":pending.request.quality,"state":"unavailable"}),
-                        )?;
+                        self.count_sync(crate::SyncWork::AutoDownloadUnavailable);
                         self.store.clear_runtime(account, &key)?;
                     } else {
                         self.store
@@ -158,25 +169,59 @@ impl Core {
         Ok(admitted)
     }
 
+    pub(crate) fn media_network_suspended(&self, account: &str) -> Result<bool> {
+        let disconnected =
+            self.store.runtime(account, "desired")?.as_deref() == Some(b"disconnected");
+        let auto_disabled = self.store.runtime(account, "auto-connect")?.as_deref() == Some(b"0")
+            && self
+                .store
+                .runtime(account, "validated-generation")?
+                .as_deref()
+                != Some(self.ownership_generation.as_bytes());
+        Ok(disconnected || auto_disabled)
+    }
+
     pub(crate) fn start_received_media_worker(self: &Arc<Self>, account: &str) {
         let core = self.clone();
         let account = account.to_owned();
         tokio::spawn(async move {
+            let _running = core.loop_running(crate::LoopKind::ReceivedMedia);
             loop {
+                let pass = core.loop_pass(crate::LoopKind::ReceivedMedia);
                 if core.stopping.load(Ordering::SeqCst) || core.store.account(&account).is_err() {
                     break;
                 }
-                if let Ok(guard) = core.lock_account(&account).await {
-                    let local = core.clone();
-                    let account = account.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        let _guard = guard;
-                        local.admit_received_media(&account)
-                    })
-                    .await;
-                }
+                core.received_media_pass(&account).await;
+                drop(pass);
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
         });
+    }
+
+    /// One pass of the received-media worker. Without the account lock it
+    /// checks that media is queued and could be admitted, so the pass of an
+    /// idle account, or of one that can't start transfers, takes no lock
+    /// (#988). Admission checks both again under the lock.
+    pub(crate) async fn received_media_pass(self: &Arc<Self>, account: &str) {
+        let local = self.clone();
+        let id = account.to_owned();
+        let ready = tokio::task::spawn_blocking(move || {
+            let queued = !local.store.runtime_prefix(&id, VOICE_PREFIX, 1)?.is_empty()
+                || !local.store.runtime_prefix(&id, MEDIA_PREFIX, 1)?.is_empty();
+            Ok::<_, anyhow::Error>(queued && local.received_media_admissible(&id)?)
+        })
+        .await;
+        if !matches!(ready, Ok(Ok(true))) {
+            return;
+        }
+        if let Ok(guard) = self.lock_account(account).await {
+            let local = self.clone();
+            let account = account.to_owned();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _guard = guard;
+                local.admit_received_media(&account)
+            })
+            .await;
+        }
     }
 }

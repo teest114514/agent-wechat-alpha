@@ -24,12 +24,8 @@ impl Core {
         }
         let msg_id = message_id(&msg.id).ok();
         let created_at = Some(msg.create_time);
-        let normalized = crate::profile::normalized_message(
-            account,
-            msg,
-            own.as_deref(),
-            reader.generation(),
-        )?;
+        let normalized =
+            crate::profile::normalized_message(account, msg, own.as_deref(), reader.generation())?;
         let original_body = normalized["body"].as_str().map(str::to_owned);
         if original_body.as_deref() == Some(crate::recalls::RECALLED_BODY) {
             return Ok(false);
@@ -55,12 +51,14 @@ impl Core {
         if inserted {
             let _ = self.store.append_event(
                 account,
-                "recall.snapshot_captured",
-                &json!({
-                    "threadId": thread_id,
-                    "serverId": server_id,
-                    "messageId": snapshot.message_id,
-                }),
+                &wechat_store::Diagnostic::new(
+                    wechat_store::EventKind::RecallSnapshotCaptured,
+                    json!({
+                        "threadId": thread_id,
+                        "serverId": server_id,
+                        "messageId": snapshot.message_id,
+                    }),
+                ),
             );
         }
         Ok(inserted)
@@ -126,7 +124,11 @@ impl Core {
     }
 
     /// Backfill group mention records by scanning saved group threads in the local profile.
-    pub fn backfill_mentions_from_profile(&self, account: &str, max_per_group: usize) -> Result<usize> {
+    pub fn backfill_mentions_from_profile(
+        &self,
+        account: &str,
+        max_per_group: usize,
+    ) -> Result<usize> {
         let reader = self.profile_reader(account)?;
         let own = self.profile_username(account)?;
         let groups = reader.groups(&wechat_profile::ListQuery {
@@ -167,7 +169,8 @@ impl Core {
         thread_id: Option<&str>,
         limit: usize,
     ) -> Result<Vec<RecalledSnapshot>> {
-        self.store.list_recalled_snapshots(account, thread_id, limit)
+        self.store
+            .list_recalled_snapshots(account, thread_id, limit)
     }
 
     pub fn recalled_snapshot(
@@ -178,14 +181,19 @@ impl Core {
     ) -> Result<Option<RecalledSnapshot>> {
         self.store.recalled_snapshot(account, thread_id, server_id)
     }
+}
 
+/// Raw profile message metadata tuple `(message_type, peer, server_message_id, xml_content)`.
+pub type RawProfileMessageRow = (i32, Option<String>, Option<String>, Option<String>);
+
+impl Core {
     /// Read raw message metadata & XML content from the account's own profile DB
     /// (used for sticker fallback when official media transfer fails or isn't cached).
     pub fn raw_message_content(
         &self,
         account: &str,
         message_id: &str,
-    ) -> Result<Option<(i32, Option<String>, Option<String>, Option<String>)>> {
+    ) -> Result<Option<crate::RawProfileMessageRow>> {
         let reader = self.profile_reader(account)?;
         let own = self.profile_username(account)?;
         let source = crate::source_message_id(message_id)?;
@@ -201,6 +209,7 @@ impl Core {
     /// Download an uncached native WCDB historical media item (image, video, file, voice,
     /// or merged-forward attachment) via the active `wechat-protocol` CDN / TP / Voice RPC
     /// session, caching successful downloads under `accounts/<account>/agent/wcdb_media_cache/`.
+    #[expect(clippy::too_many_lines)]
     pub fn download_wcdb_remote_media(
         &self,
         account: &str,
@@ -312,7 +321,9 @@ impl Core {
                                         anyhow::bail!("unsupported_voice_size");
                                     }
                                 }
-                                Err(err) if !renewed && crate::media::is_media_auth_rejected(&err) => {
+                                Err(err)
+                                    if !renewed && crate::media::is_media_auth_rejected(&err) =>
+                                {
                                     state = self
                                         .account_upstream(account)?
                                         .renew_session(&state, "agent-wechat media")?;
@@ -372,7 +383,10 @@ impl Core {
                     strict_size: false,
                     expires_at: None,
                 };
-                match wechat_protocol::media::fetch_tp_media(&descriptor, &|_, _| Ok(())) {
+                match self
+                    .account_upstream(account)
+                    .and_then(|u| u.download_tp_media(&descriptor, &|_, _| Ok(())))
+                {
                     Ok(media) if !media.bytes.is_empty() => downloaded = Some(media.bytes),
                     Ok(_) => {}
                     Err(e) => last_err = Some(e),
@@ -599,7 +613,10 @@ fn decode_hex_16_key(raw: &str) -> Option<Vec<u8>> {
 
 /// Convert raw sticker bytes (GIF/PNG/JPEG/WEBP, WXGF, or AES-128-CBC/ECB encrypted)
 /// into a browser-renderable `(mime, bytes)` pair.
-pub fn decode_sticker_bytes(raw: &[u8], aes_key_hex: Option<&str>) -> Option<(&'static str, Vec<u8>)> {
+pub fn decode_sticker_bytes(
+    raw: &[u8],
+    aes_key_hex: Option<&str>,
+) -> Option<(&'static str, Vec<u8>)> {
     if raw.is_empty() {
         return None;
     }
@@ -745,7 +762,10 @@ impl Core {
                 strict_size: false,
                 expires_at: None,
             };
-            if let Ok(media) = wechat_protocol::media::fetch_tp_media(&desc, &|_, _| Ok(())) {
+            if let Ok(media) = self
+                .account_upstream(account)
+                .and_then(|u| u.download_tp_media(&desc, &|_, _| Ok(())))
+            {
                 if let Some((mime, decoded)) = decode_sticker_bytes(&media.bytes, None) {
                     save_cache(&decoded);
                     return Some((mime, decoded));
@@ -773,7 +793,9 @@ fn sniff_wcdb_media_mime(kind: &str, file_name: Option<&str>, bytes: &[u8]) -> S
     if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
         return "audio/wav".to_owned();
     }
-    if bytes.starts_with(b"ID3") || (bytes.len() >= 2 && bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0) {
+    if bytes.starts_with(b"ID3")
+        || (bytes.len() >= 2 && bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0)
+    {
         return "audio/mpeg".to_owned();
     }
     if bytes.starts_with(b"OggS") {

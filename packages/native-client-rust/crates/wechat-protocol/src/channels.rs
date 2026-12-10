@@ -16,6 +16,9 @@ pub(super) const H5_AUTH_PATH: &str = "/cgi-bin/micromsg-bin/h5auth";
 const H5_AUTH_CONTEXT: u64 = 0xe100_1000;
 pub(super) const PAGE_CGI: u16 = 233;
 pub(super) const PAGE_PATH: &str = "/cgi-bin/micromsg-bin/geta8key";
+/// Scene of a page opened from a Channels card.
+const PAGE_SCENE: u32 = 7;
+const PAGE_LANGUAGE: &str = "en_US";
 pub(super) const TRANSFER_CGI: u16 = 6673;
 pub(super) const TRANSFER_PATH: &str = "/cgi-bin/micromsg-bin/transfer/h5exttransfer";
 const TRANSFER_SCOPE: &str = "finderLive";
@@ -263,23 +266,16 @@ pub(super) fn h5_auth_response(bytes: &[u8]) -> Result<ChannelsTicket> {
 }
 
 pub(super) fn page_request(state: &AccountState, post: &ChannelsPost) -> Result<Vec<u8>> {
-    state.validate()?;
-    let url = post.page_url()?;
-    p::message(&[
-        p::bytes(1, &wire::base_request(&state.device, state.uin, 0)?),
-        p::uint(2, 2),
-        // The initial address is a nested string message, not raw bytes.
-        p::bytes(7, &p::message(&[p::bytes(1, url.as_bytes())])?),
-        p::uint(10, 7),
-        p::uint(14, 0),
-        p::uint(16, 0),
-        p::uint(18, 0),
-        p::uint(19, 0),
-        p::uint(20, u64::from(state.uin)),
-        p::uint(33, 0),
-        p::uint(34, 0),
-        p::bytes(39, b"en_US"),
-    ])
+    // The same request the web page authorization sends, opened from a Channels card.
+    let request = crate::webview_a8key::WebA8KeyRequest {
+        url: post.page_url()?,
+        scene: PAGE_SCENE,
+        reason: crate::webview_a8key::REASON_OPEN,
+        language: PAGE_LANGUAGE.to_owned(),
+    };
+    let (route, body) = crate::webview_a8key::encode_get_a8key_request(state, &request)?;
+    ensure!(route.cgi_id() == PAGE_CGI, "channels_unsupported_media");
+    Ok(body)
 }
 
 pub(super) fn page_response(bytes: &[u8]) -> Result<ChannelsPage> {
@@ -290,15 +286,6 @@ pub(super) fn page_response(bytes: &[u8]) -> Result<ChannelsPage> {
         MAX_CREDENTIAL_TEXT,
         "channels_page_unreadable",
     )?))
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn detail_json(post: &ChannelsPost) -> Result<String> {
-    let millis = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|_| anyhow::anyhow!("channels_unsupported_media"))?
-        .as_millis() as u64;
-    detail_json_at(post, millis)
 }
 
 pub(super) fn detail_json_at(post: &ChannelsPost, millis: u64) -> Result<String> {
@@ -439,50 +426,6 @@ pub(super) fn parse_detail(json: &[u8], post: &ChannelsPost) -> Result<ChannelsM
         height: json_u32(entry.get("height")),
         duration_seconds: json_u32(entry.get("video_play_len")),
     })
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl NativeClient {
-    /// Request a new H5 ticket. Submitted once, without renewal or retry.
-    #[doc(hidden)]
-    pub(crate) fn channels_ticket_snapshot(
-        &self,
-        state: &mut AccountState,
-    ) -> Result<ChannelsTicket> {
-        let body = h5_auth_request(state)?;
-        h5_auth_response(&self.authenticated_rpc(state, H5_AUTH_CGI, H5_AUTH_PATH, &body)?)
-    }
-
-    /// Request the authenticated page address for a post. Submitted once.
-    #[doc(hidden)]
-    pub(crate) fn channels_page_snapshot(
-        &self,
-        state: &mut AccountState,
-        post: &ChannelsPost,
-    ) -> Result<ChannelsPage> {
-        let body = page_request(state, post)?;
-        page_response(&self.authenticated_rpc(state, PAGE_CGI, PAGE_PATH, &body)?)
-    }
-
-    /// Request the post detail and return its single video's playback material. Submitted once.
-    #[doc(hidden)]
-    pub(crate) fn channels_media_snapshot(
-        &self,
-        state: &mut AccountState,
-        post: &ChannelsPost,
-        ticket: &ChannelsTicket,
-        page: &ChannelsPage,
-    ) -> Result<ChannelsMedia> {
-        let json = Zeroizing::new(detail_json(post)?);
-        let body = transfer_request(state, ticket, page, &json)?;
-        let reply = transfer_response(&Zeroizing::new(self.authenticated_rpc(
-            state,
-            TRANSFER_CGI,
-            TRANSFER_PATH,
-            &body,
-        )?))?;
-        parse_detail(&reply, post)
-    }
 }
 
 #[cfg(test)]
@@ -712,7 +655,7 @@ mod tests {
         let page = ChannelsPage(Zeroizing::new(
             b"https://channels.weixin.qq.com/web/pages/feed?x".to_vec(),
         ));
-        let json = detail_json(&post()).unwrap();
+        let json = detail_json_at(&post(), 1_700_000_000_000).unwrap();
         let fields = p::decode(&transfer_request(&state, &ticket, &page, &json).unwrap()).unwrap();
         let numbers: Vec<u32> = fields.iter().map(|f| f.number).collect();
         assert_eq!(numbers, [1, 2, 3, 5, 6, 7, 10]);

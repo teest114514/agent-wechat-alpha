@@ -1,6 +1,7 @@
 //! Per-step admission and sealed receipts for daemon-owned message-forward operations.
 use super::*;
 use rusqlite::OptionalExtension;
+use wechat_error::codes;
 
 /// One protected message-forward intent and its progress, separate from canonical message state.
 pub struct StoredMessageForward {
@@ -45,7 +46,7 @@ fn read(db: &Connection, account: &str, id: &str) -> Result<StoredMessageForward
         },
     )?;
     if kind != "message_forward" {
-        bail!("forward_operation_identity_conflict");
+        bail!(codes::FORWARD_OPERATION_IDENTITY_CONFLICT);
     }
     Ok(StoredMessageForward {
         operation: Operation {
@@ -74,22 +75,14 @@ fn write(tx: &rusqlite::Transaction<'_>, op: &Operation) -> Result<()> {
             op.updated_at
         ],
     )?;
-    tx.execute(
-        "INSERT INTO events(kind,data_json,created_at)VALUES('operation.updated',?1,?2)",
-        params![
-            serde_json::to_string(
-                &serde_json::json!({"id":op.id,"kind":op.kind,"state":op.state})
-            )?,
-            op.updated_at
-        ],
-    )?;
+    crate::insert_event(tx, &OperationUpdatedEvent::of(op), &op.updated_at)?;
     crate::trim_events(tx)?;
     Ok(())
 }
 
 fn key_hash(key: &str) -> Result<String> {
     if key.is_empty() || key.len() > 200 || key.chars().any(char::is_control) {
-        bail!("invalid_idempotency_key");
+        bail!(codes::INVALID_IDEMPOTENCY_KEY);
     }
     Ok(format!("{:x}", Sha256::digest(key.as_bytes())))
 }
@@ -122,7 +115,7 @@ impl Store {
                 return Ok(None);
             };
             if hash.is_some_and(|hash| hash != saved) {
-                bail!("idempotency_conflict");
+                bail!(codes::IDEMPOTENCY_CONFLICT);
             }
             Ok(Some(read(db, account, &id)?))
         })
@@ -145,7 +138,7 @@ impl Store {
             || request.is_empty()
             || receipts.is_empty()
         {
-            bail!("invalid_forward_operation");
+            bail!(codes::INVALID_FORWARD_OPERATION);
         }
         self.control(&op.account_id, |db| {
             let tx = db.transaction()?;
@@ -158,7 +151,7 @@ impl Store {
                 .optional()?;
             if let Some((id, saved)) = prior {
                 if saved != hash {
-                    bail!("idempotency_conflict");
+                    bail!(codes::IDEMPOTENCY_CONFLICT);
                 }
                 return Ok((read(&tx, &op.account_id, &id)?.operation, false));
             }
@@ -215,7 +208,7 @@ impl Store {
                     != Some(generation.as_bytes())
                 || value("logout-epoch")?.as_deref() != epoch
             {
-                bail!("authorization_generation_changed");
+                bail!(codes::AUTHORIZATION_GENERATION_CHANGED);
             }
             let mut op = record.operation;
             op.state = "running".into();
@@ -254,9 +247,33 @@ impl Store {
                 params![id, step, receipts],
             )?;
             if n != 1 {
-                bail!("forward_step_conflict");
+                bail!(codes::FORWARD_STEP_CONFLICT);
             }
             Ok(())
+        })
+    }
+
+    /// Replace the sealed plan while step `step` is still queued, before it is fenced for
+    /// submission. A combined record with WeCom items gets its final XML only once their media
+    /// is uploaded; saving it here means a later echo match, projection or repair reads the XML
+    /// that was submitted. Returns false when the operation has moved on.
+    pub fn update_forward_request(
+        &self,
+        account: &str,
+        id: &str,
+        step: usize,
+        request: &[u8],
+    ) -> Result<bool> {
+        if request.is_empty() {
+            bail!(codes::INVALID_FORWARD_OPERATION);
+        }
+        self.control(account, |db| {
+            let n = db.execute(
+                "UPDATE message_forwards SET encrypted_request=?3 \
+                 WHERE operation_id=?1 AND phase='queued' AND step=?2",
+                params![id, step, request],
+            )?;
+            Ok(n == 1)
         })
     }
 
@@ -268,7 +285,7 @@ impl Store {
                 params![id, receipts],
             )?;
             if n != 1 {
-                bail!("forward_step_conflict");
+                bail!(codes::FORWARD_STEP_CONFLICT);
             }
             Ok(())
         })
@@ -309,7 +326,7 @@ impl Store {
                 || step < prior.step
                 || step > prior.step + 1
             {
-                bail!("invalid_forward_transition");
+                bail!(codes::INVALID_FORWARD_TRANSITION);
             }
             tx.execute(
                 "UPDATE message_forwards SET phase=?2,step=?3 WHERE operation_id=?1",
@@ -325,7 +342,7 @@ impl Store {
     pub fn cancel_message_forward(&self, account: &str, id: &str) -> Result<Operation> {
         let mut record = self.message_forward(account, id)?;
         if record.phase != "queued" || record.step != 0 {
-            bail!("operation_cannot_cancel");
+            bail!(codes::OPERATION_CANNOT_CANCEL);
         }
         record.operation.state = "cancelled".into();
         record.operation.result["remoteOutcome"] = serde_json::json!("not_attempted");

@@ -44,7 +44,7 @@ pub use sync::{
 use anyhow::{Context, Result};
 use std::{
     collections::BTreeMap,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -94,12 +94,14 @@ struct WcdbMediaCache {
     revision: u64,
 }
 
+type AvatarCache = Mutex<BTreeMap<(String, String), (String, Vec<u8>)>>;
+
 /// Manages per-account background WCDB 4.x WAL watchers and incremental sync loops.
 #[derive(Default)]
 pub struct WcdbSyncManager {
     running: Mutex<BTreeMap<String, Arc<WatcherControl>>>,
     sync_locks: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
-    avatar_cache: Mutex<BTreeMap<(String, String), (String, Vec<u8>)>>,
+    avatar_cache: AvatarCache,
     media_cache: Mutex<WcdbMediaCache>,
 }
 
@@ -385,7 +387,13 @@ impl WcdbSyncManager {
         sync_store.save_config(&config)?;
         self.invalidate_media_cache(account);
         if sync_store.source_generation()? != source_before {
-            let _ = store.append_event(account, "wcdb.source_changed", &serde_json::json!({}));
+            let _ = store.append_event(
+                account,
+                &wechat_store::Diagnostic::new(
+                    wechat_store::EventKind::WcdbSourceChanged,
+                    serde_json::json!({}),
+                ),
+            );
         }
         self.stop_watcher(account);
         if config.enabled {
@@ -747,14 +755,16 @@ fn sync_account(
             if res.messages_synced > 0 {
                 let _ = store.append_event(
                     account,
-                    "wcdb.synced",
-                    &serde_json::json!({
-                        "messagesSynced": res.messages_synced,
-                        "mentionsIndexed": indexed,
-                        "shardsScanned": res.shards_scanned,
-                        "threadIds": res.changed_thread_ids,
-                        "threadIdsTruncated": res.changed_thread_ids_truncated,
-                    }),
+                    &wechat_store::Diagnostic::new(
+                        wechat_store::EventKind::WcdbSynced,
+                        serde_json::json!({
+                            "messagesSynced": res.messages_synced,
+                            "mentionsIndexed": indexed,
+                            "shardsScanned": res.shards_scanned,
+                            "threadIds": res.changed_thread_ids,
+                            "threadIdsTruncated": res.changed_thread_ids_truncated,
+                        }),
+                    ),
                 );
             }
             Ok(res)
@@ -779,6 +789,7 @@ mod vnode {
             fd::{AsRawFd, FromRawFd, OwnedFd},
             unix::{ffi::OsStrExt, fs::MetadataExt},
         },
+        path::PathBuf,
         time::Instant,
     };
 
