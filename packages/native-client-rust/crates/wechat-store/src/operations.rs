@@ -75,7 +75,7 @@ impl CachedControl {
     fn prevent_close_checkpoint(&self) -> rusqlite::Result<()> {
         // Re-admit externally changed files before SQLite can checkpoint or
         // remove their companions on last close.
-        self.conn.set_db_config(
+        self.held.db.set_db_config(
             rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
             true,
         )?;
@@ -307,8 +307,8 @@ impl Store {
                 .control
                 .lock()
                 .map_err(|_| anyhow::anyhow!("read snapshot unavailable"))?;
-            let db = guard.as_mut().context("store is closed")?;
-            return f(db);
+            let held = guard.as_mut().context("store is closed")?;
+            return f(&mut held.db);
         }
         // Serialize sidecar operations through the store lock as well as SQLite.
         let mut guard = self.registry()?;
@@ -326,6 +326,7 @@ impl Store {
             .lock()
             .map_err(|_| anyhow::anyhow!("database admission lock poisoned"))?;
         let identity = control_file_identity(&m);
+        let counted = self.counted(crate::Database::Control).for_path(&path);
         if let Some(entry) = admitted.control_conns.get(id) {
             let reusable = entry.path == path
                 && entry.identity == identity
@@ -336,21 +337,39 @@ impl Store {
             if !reusable {
                 entry.prevent_close_checkpoint()?;
                 admitted.admission.remove(&path);
-                admitted.control_conns.remove(id);
+                if let Some(stale) = admitted.control_conns.remove(id) {
+                    counted.record_control_eviction();
+                    stale.held.close_without_checkpoint();
+                }
             }
         }
         if !admitted.control_conns.contains_key(id) {
             if admitted.control_conns.len() >= 64 {
                 if let Some((_, evicted)) = admitted.control_conns.pop_first() {
                     let evicted_path = evicted.path.clone();
+                    counted.record_control_eviction();
                     let _ =
                         Self::close_cached_control(&evicted_path, evicted, &mut admitted.admission);
                 }
             }
-            let conn = self.open_account_control(id, &path, &admitted.admission)?;
-            if let Err(error) = crate::admission::remember(&mut admitted.admission, &path) {
+            let (handles, active) = self.pinned_handles(&path);
+            let db = self.open_account_control(
+                id,
+                &path,
+                &counted,
+                &admitted.admission,
+                Some((&handles, active)),
+            )?;
+            let held = HeldControl { db, handles };
+            if let Err(error) = crate::admission::remember(
+                &mut admitted.admission,
+                &path,
+                Some(&held.handles),
+                Some(&counted),
+            ) {
                 admitted.admission.remove(&path);
-                Self::close_without_checkpoint(conn);
+                counted.record_control_eviction();
+                held.close_without_checkpoint();
                 return Err(error);
             }
             admitted.control_conns.insert(
@@ -358,7 +377,7 @@ impl Store {
                 CachedControl {
                     path: path.clone(),
                     identity,
-                    conn,
+                    held,
                 },
             );
         }
@@ -369,37 +388,51 @@ impl Store {
         if enter_wal {
             let establish_wal = (|| -> Result<()> {
                 let mode: String = entry
-                    .conn
+                    .held
+                    .db
                     .pragma_query_value(None, "journal_mode", |r| r.get(0))?;
                 if !mode.eq_ignore_ascii_case("wal") {
-                    entry.conn.pragma_update(None, "journal_mode", "WAL")?;
+                    entry.held.db.pragma_update(None, "journal_mode", "WAL")?;
                 }
                 Ok(())
             })();
             if let Err(error) = establish_wal {
                 admitted.admission.remove(&path);
-                Self::close_without_checkpoint(entry.conn);
+                counted.record_control_eviction();
+                entry.held.close_without_checkpoint();
                 return Err(error);
             }
         }
-        let before_changes = entry.conn.total_changes();
-        let result = f(&mut entry.conn);
-        let after_changes = entry.conn.total_changes();
+        let before_changes = entry.held.db.total_changes();
+        let result = f(&mut entry.held.db);
+        let after_changes = entry.held.db.total_changes();
         let same_file =
             fs::symlink_metadata(&path).is_ok_and(|m| control_file_identity(&m) == entry.identity);
         let reusable = same_file
-            && entry.conn.is_autocommit()
+            && entry.held.db.is_autocommit()
             && !result.as_ref().is_err_and(Self::is_fatal_control_error);
-        let keep = reusable
-            // SQLite may update a mapped SHM page before its metadata is
-            // flushed. Refresh the remembered digest even on a read.
-            && crate::admission::remember(&mut admitted.admission, &path).is_ok();
-        if keep {
-            admitted.control_conns.insert(id.to_owned(), entry);
+        let mut keep_error: Option<anyhow::Error> = None;
+        if reusable {
+            if let Err(error) = crate::admission::remember(
+                &mut admitted.admission,
+                &path,
+                Some(&entry.held.handles),
+                Some(&counted),
+            ) {
+                // On-disk family may have changed or vanished during the call; avoid
+                // checkpointing or unlinking companions before closing.
+                admitted.admission.remove(&path);
+                counted.record_control_eviction();
+                entry.held.close_without_checkpoint();
+                keep_error = Some(error);
+            } else {
+                admitted.control_conns.insert(id.to_owned(), entry);
+            }
         } else {
             // Do not turn an already committed write into a reported failure.
             admitted.admission.remove(&path);
-            Self::close_without_checkpoint(entry.conn);
+            counted.record_control_eviction();
+            entry.held.close_without_checkpoint();
             if wechat_platform::use_current_user_default_owner().is_err() {
                 let _ = crate::admission::reclaim_companions(&path);
             }
@@ -411,21 +444,30 @@ impl Store {
             drop(guard);
             Self::notify_control_change(&listeners, id);
         }
+        if let Some(error) = keep_error {
+            if result.is_ok() {
+                return Err(error);
+            }
+        }
         result
     }
     pub(crate) fn open_account_control(
         &self,
         account: &str,
         path: &Path,
+        counted: &store_counts::Counted,
         cache: &admission::AdmissionCache,
+        pinned: Option<(&admission::PinnedHandles, bool)>,
     ) -> Result<Connection> {
         let (db, ()) = admission::open_prepared_with(
             path,
-            &self.counted(Database::Control),
+            counted,
             Some(cache),
+            pinned,
             ACCOUNT_SCHEMA_VERSION,
             Self::prepare_account,
             |db| {
+                let _suppress = crate::store_counts::suppress_sql();
                 db.busy_timeout(std::time::Duration::from_secs(2))?;
                 let version = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
                 if extensions_db::is_legacy_alpha_control_schema(db, version)? {
@@ -437,7 +479,8 @@ impl Store {
         Ok(db)
     }
 
-    fn prepare_account(db: &mut Connection) -> Result<()> {
+    pub(crate) fn prepare_account(db: &mut Connection) -> Result<()> {
+        let _suppress = crate::store_counts::suppress_sql();
         db.busy_timeout(std::time::Duration::from_secs(2))?;
         let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
         if extensions_db::is_legacy_alpha_control_schema(db, version)? {
@@ -551,7 +594,11 @@ impl Store {
     }
     pub fn protected_state_exists(&self) -> Result<bool> {
         for account in self.accounts()? {
-            if self.control(&account.id,|db|Ok(db.query_row("SELECT (SELECT count(*) FROM runtime WHERE key NOT GLOB 'retention-day:*')+(SELECT count(*) FROM outbox)+(SELECT count(*) FROM apply_intents)+(SELECT count(*) FROM media_sources)+(SELECT count(*) FROM media_jobs)+(SELECT count(*) FROM media_assets)+(SELECT count(*) FROM pagination_views)+(SELECT count(*) FROM message_recalls)+(SELECT count(*) FROM outgoing_recalls)+(SELECT count(*) FROM group_mutations)+(SELECT count(*) FROM contact_mutations)+(SELECT count(*) FROM message_forwards)+(SELECT count(*) FROM moment_comments)+(SELECT count(*) FROM moment_posts)+(SELECT count(*) FROM call_sessions)+(SELECT count(*) FROM call_actions)",[],|r|r.get::<_,i64>(0))?>0))? {return Ok(true);}
+            if self.control(&account.id, |db| {
+                Ok(db.query_row(crate::prefix_sql::PROTECTED_STATE_EXISTS, [], |r| r.get(0))?)
+            })? {
+                return Ok(true);
+            }
         }
         Ok(false)
     }
@@ -618,17 +665,22 @@ impl Store {
             codes::INVALID_RUNTIME_QUERY
         );
         self.control(account, |db| {
-            let mut query = db.prepare("SELECT key,value FROM runtime WHERE substr(key,1,length(?1))=?1 ORDER BY key LIMIT ?2")?;
-            let rows = query.query_map(params![prefix, limit as i64], |row| Ok((row.get(0)?, row.get(1)?)))?;
-            Ok(rows.collect::<rusqlite::Result<_>>()?)
+            let map_row = |row: &rusqlite::Row<'_>| Ok((row.get(0)?, row.get(1)?));
+            if let Some(end) = crate::prefix_upper_bound(prefix) {
+                let mut q = db.prepare(crate::prefix_sql::RUNTIME_PREFIX_BOUNDED)?;
+                let rows = q.query_map(params![prefix, end, limit as i64], map_row)?;
+                Ok(rows.collect::<rusqlite::Result<_>>()?)
+            } else {
+                let mut q = db.prepare(crate::prefix_sql::RUNTIME_PREFIX_UNBOUNDED)?;
+                let rows = q.query_map(params![prefix, limit as i64], map_row)?;
+                Ok(rows.collect::<rusqlite::Result<_>>()?)
+            }
         })
     }
     /// Queued BigXml expansion jobs, ordered oldest first, without starving behind backoff keys.
     pub fn big_xml_jobs(&self, account: &str) -> Result<Vec<(String, Vec<u8>)>> {
         self.control(account, |db| {
-            let mut query = db.prepare(
-                "SELECT key,value FROM runtime WHERE substr(key,1,15)='big-xml-expand:' ORDER BY rowid LIMIT 1000",
-            )?;
+            let mut query = db.prepare(crate::prefix_sql::BIG_XML_JOBS)?;
             let rows = query.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
@@ -891,6 +943,13 @@ impl Store {
             stream,
             origin,
         } = staged;
+        debug_assert!(
+            matches!(
+                stream,
+                "message" | "contact" | "openim" | "stickers" | "sticker_packs" | "moments"
+            ),
+            "unknown apply_intents stream `{stream}`; update APPLY_INTENT_STREAMS_SQL"
+        );
         let cursor_key = match stream {
             "contact" => "contact-received-cursor",
             "openim" => "openim-received-cursor",
@@ -911,20 +970,17 @@ impl Store {
     }
     pub fn pending_reads(&self, account: &str) -> Result<usize> {
         self.control(account, |db| {
-            Ok(db.query_row(
-                "SELECT count(*) FROM runtime WHERE key LIKE 'read-pending:%'",
-                [],
-                |r| r.get::<_, i64>(0),
-            )? as usize)
+            Ok(
+                db.query_row(crate::prefix_sql::PENDING_READS, [], |r| r.get::<_, i64>(0))?
+                    as usize,
+            )
         })
     }
     pub fn pending_sync_count(&self, account: &str) -> Result<usize> {
         self.control(account, |db| {
-            Ok(db.query_row(
-                "SELECT count(*) FROM apply_intents WHERE state!='projected'",
-                [],
-                |r| r.get::<_, i64>(0),
-            )? as usize)
+            Ok(db.query_row(crate::queries::PENDING_SYNC_COUNT, [], |r| {
+                r.get::<_, i64>(0)
+            })? as usize)
         })
     }
     pub fn block_sync(&self, account: &str, id: &str) -> Result<()> {
@@ -936,11 +992,9 @@ impl Store {
     /// Sync batches held back by a command that couldn't be applied.
     pub fn blocked_sync_count(&self, account: &str) -> Result<usize> {
         self.control(account, |db| {
-            Ok(db.query_row(
-                "SELECT count(*) FROM apply_intents WHERE state='blocked'",
-                [],
-                |r| r.get::<_, i64>(0),
-            )? as usize)
+            Ok(db.query_row(crate::queries::BLOCKED_SYNC_COUNT, [], |r| {
+                r.get::<_, i64>(0)
+            })? as usize)
         })
     }
     /// Make blocked batches pending again. Counted under the caller's line.
@@ -948,12 +1002,8 @@ impl Store {
     #[track_caller]
     pub fn retry_blocked(&self, account: &str) -> Result<()> {
         self.control(account, |db| {
-            let sql = "SELECT EXISTS(SELECT 1 FROM apply_intents WHERE state='blocked')";
-            if db.query_row(sql, [], |r| r.get(0))? {
-                db.execute(
-                    "UPDATE apply_intents SET state='pending' WHERE state='blocked'",
-                    [],
-                )?;
+            if db.query_row(crate::queries::HAS_BLOCKED_SYNC, [], |r| r.get(0))? {
+                db.execute(crate::queries::RETRY_BLOCKED_SYNC, [])?;
             }
             Ok(())
         })

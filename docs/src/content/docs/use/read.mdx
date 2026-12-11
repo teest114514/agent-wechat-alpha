@@ -90,10 +90,17 @@ Search ignores letter case, and every word must match, so `invoice march` finds 
 
 ## Read a shared article
 
-When a message carries a link to an Official Account article (`mp.weixin.qq.com`), you can read the article itself as Markdown. Use the message ID from `wx messages list --json`.
+When a message carries a link to an Official Account article (`mp.weixin.qq.com`), you can read the article itself: in the app, or as Markdown from the CLI and the API.
 
 <Tabs syncKey="client">
+<TabItem label="App">
+
+Select **Read** under the article's card. The article opens in the app with its title, account, author and publish time. **Open original** opens the page in your browser, as clicking the card does.
+
+</TabItem>
 <TabItem label="CLI">
+
+Use the message ID from `wx messages list --json`.
 
 ```bash
 wx messages article MESSAGE_ID
@@ -129,6 +136,7 @@ The daemon opens the page the way WeChat does, signed in as your account, and re
 - **Only article links are read.** A message with no link, or a link to another site, answers `article_link_required` (HTTP 409).
 - **A page with no article answers `article_unavailable` (HTTP 502):** a deleted article, a page that asks for verification, or a site that can't be reached. `article_upstream_rejected` means WeChat refused to open the page for this account.
 - **Each read asks WeChat once per page**, the same request the app makes when you tap the link.
+- **In the app, pictures load directly over HTTPS from WeChat's image hosts (`mmbiz.qpic.cn`, `mmbiz.qlogo.cn`)**, without sending a referrer. Pictures on other hosts in the desktop app, or any picture that doesn't load, are shown as links to open in your browser.
 </Aside>
 
 ## Pin chats
@@ -276,6 +284,8 @@ This marks the whole chat read on your other devices too. If the chat changed si
 wx favorites list
 wx favorites list --type link --tag Work
 wx favorites get FAVORITE_ID
+wx favorites media FAVORITE_ID --output ./saved-photo.jpg
+wx favorites download FAVORITE_ID --output ./favorite.zip
 wx favorites tags list
 ```
 
@@ -285,13 +295,17 @@ wx favorites tags list
 ```bash
 curl -H "Authorization: Bearer $TOKEN" "$WX/accounts/$ACCOUNT/favorites?type=link"
 curl -H "Authorization: Bearer $TOKEN" "$WX/accounts/$ACCOUNT/favorites/FAVORITE_ID"
+curl -H "Authorization: Bearer $TOKEN" "$WX/accounts/$ACCOUNT/favorites/FAVORITE_ID/items/DATA_ID/media"
+curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"assetId":null,"quality":"original"}' \
+  "$WX/accounts/$ACCOUNT/favorites/FAVORITE_ID/items/DATA_ID/media-transfers"
 curl -H "Authorization: Bearer $TOKEN" "$WX/accounts/$ACCOUNT/favorite-tags"
 ```
 
 </TabItem>
 </Tabs>
 
-Favorites are read from WeChat after the account connects, whenever WeChat reports a change, and in the background each time you list the first page, so a list can be a moment behind your phone. A favorite shows `status: "pending"` until its details arrive. Attachments are described (name, format, size) but can't be downloaded yet.
+Favorites are read from WeChat after the account connects, whenever WeChat reports a change, and in the background each time you list the first page, so a list can be a moment behind your phone. A favorite shows `status: "pending"` until its details arrive. Each entry in `dataItems` carries its `dataId` and `htmlId`; in the CLI, use `wx favorites media` to inspect or save a single attachment (pass `--item DATA_ID` when a favorite has more than one) and `wx favorites download` to download every attachment from one or more favorites (including note bodies) as a raw file, ZIP archive or directory. Over the HTTP API, list and download pictures, videos, short videos (sights), files and note bodies (`htmlId: "WeNoteHtmlFile"`, served as `text/html` or `text/markdown`) through `/favorites/FAVORITE_ID/items/DATA_ID/media` and `/media-transfers`, then poll `/media-jobs/JOB_ID` and read verified bytes from `/media/ASSET_ID/content` (including byte-range requests). Note bodies are prefetched in the background after details arrive; other attachments download on request and are cached in the official profile's Favorites cache when the profile key is available.
 
 ### Add, edit, remove and tag favorites
 
@@ -419,4 +433,12 @@ curl -H "Authorization: Bearer $TOKEN" "$WX/accounts/$ACCOUNT/moment-notices?unr
 
 Each notice says whether it is a `like`, `comment`, `reply` or `mention`, who sent it, the post's ID and whether it is unread. Pass `next` as `--before` (`before=` in the HTTP API) for older notices. Notices of a post you muted arrive already read, and a deleted comment's notice disappears.
 
-To react as notices arrive instead of listing them again, follow the [event stream](#follow-new-messages). Each stored notice arrives once as a `moment_notice.committed` event whose `data` is the notice as the list shows it, with the same `id`. When a deleted comment takes a notice off the list, a `moment_notice.removed` event names its `id`, `momentId` and `commentId`; ignore an `id` you haven't seen. To answer a comment, see [React to Moments](/use/send/#react-to-moments).
+To mark all unread Moments notices read and sync that read state to your other devices (with `read-state` scope):
+
+```bash
+curl -X POST -H "Authorization: Bearer $TOKEN" "$WX/accounts/$ACCOUNT/moment-notices/read"
+```
+
+Repeating the request is safe and takes no idempotency key. When another device marks Moments notices read, the daemon updates the profile too.
+
+To react as notices arrive instead of listing them again, follow the [event stream](#follow-new-messages). Each stored notice arrives once as a `moment_notice.committed` event whose `data` is the notice as the list shows it, with the same `id`. When a deleted comment takes a notice off the list, a `moment_notice.removed` event names its `id`, `momentId` and `commentId`; ignore an `id` you haven't seen. When Moments notices are marked read locally (with unread notices updated) or from another device, `moment_notice.read` carries `origin`, `upTo` and `updated`. To answer a comment, see [React to Moments](/use/send/#react-to-moments).

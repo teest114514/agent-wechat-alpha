@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod alpha;
+mod call_notifications;
 mod calls;
 mod config;
 mod credentials;
@@ -9,6 +10,7 @@ mod hub;
 mod i18n;
 #[cfg(target_os = "macos")]
 mod macos_notifications;
+mod media_stream;
 mod notification_sound;
 mod notifications;
 mod performance;
@@ -16,9 +18,11 @@ mod preview_http;
 mod screenshot;
 mod transport;
 mod wechat_capture;
+#[cfg(any(windows, test))]
+mod windows_notifications;
 
 use anyhow::{bail, Context, Result};
-use config::{Config, Connection};
+use config::{local_wanted, Config, Connection};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -228,12 +232,6 @@ impl Deref for Desktop {
 /// How long an ending app waits for its hub to stop.
 #[cfg(unix)]
 const EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
-/// Whether this device's hub should run: while "This device" is selected, or
-/// while another hub is selected if the user chose to keep it running.
-fn local_wanted(config: &Config) -> bool {
-    config.connections.iter().any(|connection| connection.local)
-        && (config.active.as_deref() == Some("local") || config.keep_local_hub_running)
-}
 fn stderr_indicates_profile_conflict(stderr_tail: &str) -> bool {
     let lower = stderr_tail.to_ascii_lowercase();
     [
@@ -312,6 +310,7 @@ impl Desktop {
         binaries: PathBuf,
         alpha: alpha::AlphaDesktop,
     ) -> Self {
+        let notifications = notifications::Notifications::from_config(&config);
         Self(Arc::new(DesktopState {
             app,
             inner: Mutex::new(Inner {
@@ -329,7 +328,7 @@ impl Desktop {
             requests: Arc::new(Mutex::new(HashMap::new())),
             quit: AtomicU8::new(0),
             hub_pid: AtomicU32::new(0),
-            notifications: notifications::Notifications::default(),
+            notifications,
             calls: calls::CallManager::default(),
             alpha,
         }))
@@ -1543,10 +1542,7 @@ fn request_quit(app: tauri::AppHandle) {
     });
 }
 fn show_main_window(app: &tauri::AppHandle) {
-    let app_for_clear = app.clone();
-    tauri::async_runtime::spawn(async move {
-        notifications::clear_all_call_alerts(&app_for_clear.state::<Desktop>()).await;
-    });
+    notifications::dismiss_call_alerts(app);
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
         let _ = window.show();
@@ -1558,6 +1554,7 @@ fn main() {
     let startup_began = std::time::Instant::now();
     let _ = wechat_platform::use_current_user_default_owner();
     tauri::Builder::default()
+        .register_asynchronous_uri_scheme_protocol("wxmedia", media_stream::protocol)
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
             show_main_window(app);
         }))
@@ -1641,12 +1638,10 @@ fn main() {
             tauri::WindowEvent::CloseRequested { api, .. } => {
                 api.prevent_close();
                 let _ = window.hide();
+                notifications::set_window_focused(window.app_handle(), false);
             }
-            tauri::WindowEvent::Focused(true) => {
-                let app = window.app_handle().clone();
-                tauri::async_runtime::spawn(async move {
-                    notifications::clear_all_call_alerts(&app.state::<Desktop>()).await;
-                });
+            tauri::WindowEvent::Focused(focused) => {
+                notifications::set_window_focused(window.app_handle(), *focused);
             }
             _ => {}
         })

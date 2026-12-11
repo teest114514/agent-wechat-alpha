@@ -32,6 +32,8 @@ use readback::{read_back_uploaded_file, Readback};
 mod chat_history_items;
 #[path = "media_content.rs"]
 mod content;
+#[path = "media_favorites.rs"]
+pub(crate) mod favorites;
 pub(crate) use content::VerifiedContent;
 #[path = "media_discovery.rs"]
 mod discovery;
@@ -44,6 +46,9 @@ mod identity;
 mod listing;
 #[path = "media_plan_compaction.rs"]
 mod plan_compaction;
+pub(crate) use plan_compaction::plan_bytes;
+#[path = "media_offline_trim.rs"]
+mod offline_trim;
 #[path = "media_send.rs"]
 mod send;
 #[path = "media_send_projection.rs"]
@@ -68,6 +73,7 @@ mod sticker_projection;
 mod sticker_send;
 #[path = "sticker_sync.rs"]
 mod sticker_sync;
+pub use offline_trim::{preview_account_trim_offline, trim_account_store_offline};
 #[path = "media_storage.rs"]
 mod storage;
 #[path = "media_video.rs"]
@@ -151,6 +157,14 @@ enum DownloadPlan {
     ChatHistoryCdn {
         descriptor: MediaDescriptor,
         retry: Option<MediaQuality>,
+    },
+    /// One copy of a Favorites item attachment (`/downloadstorage` or `/downloadstoragev4`).
+    FavoriteCdn {
+        descriptor: wechat_protocol::favorites::FavoriteDownloadDescriptor,
+        #[serde(default)]
+        note_body: bool,
+        #[serde(default)]
+        markdown: bool,
     },
     /// Enterprise WeChat (WeCom) encrypted HTTP media (`tpurl`/`tphdurl`/`tpthumburl`/`tpvideourl`).
     TpHttp {
@@ -661,7 +675,7 @@ impl Core {
             asset.reason = Some("sticker_preparation_expired".into());
             asset.content_url = None;
         }
-        if row.message_id.is_some() {
+        if row.message_id.is_some() || asset.favorite_id.is_some() {
             asset.advertised_byte_length =
                 automatic::advertised_length(&self.asset_plan(account, &row)?.plan);
         }
@@ -1024,13 +1038,22 @@ impl Core {
     }
     pub fn media_assets(&self, account: &str, message_id: &str) -> Result<Vec<MediaAsset>> {
         let reader = self.profile_reader_owned(account)?;
-        self.media_assets_with_reader(account, message_id, &reader)
+        self.media_assets_with_options(account, message_id, &reader, true)
     }
-    fn media_assets_with_reader(
+    pub(super) fn media_assets_for_auto_queue(
+        &self,
+        account: &str,
+        message_id: &str,
+    ) -> Result<Vec<MediaAsset>> {
+        let reader = self.profile_reader_owned(account)?;
+        self.media_assets_with_options(account, message_id, &reader, false)
+    }
+    fn media_assets_with_options(
         &self,
         account: &str,
         message_id: &str,
         reader: &wechat_profile::ProfileReader,
+        restore_profile_voice: bool,
     ) -> Result<Vec<MediaAsset>> {
         self.ensure_message_not_recalled_with_reader(account, message_id, reader)?;
         let own = self.profile_username(account)?;
@@ -1072,6 +1095,7 @@ impl Core {
             item: None,
             sidecar_only,
             limit,
+            restore_profile_voice,
         };
         let mut out = vec![];
         for (kind, variant, plan, filename) in plans {
@@ -1691,20 +1715,27 @@ impl Core {
             "failed"
         }
         .into();
+        let favorite_download = row.kind == "download" && row.data.get("favoriteId").is_some();
         row.retryable = !uncertain
             && row.phase != "rejected"
             && row.attempts < 3
-            && matches!(
-                code,
-                "transport_unavailable"
-                    | "media_worker_stopping"
-                    | "worker_interrupted"
-                    | "media_cancelled"
-                    | "media_disconnected"
-                    | "auth_required"
-                    | "channels_download_failed"
-                    | "channels_integrity_failed"
-            );
+            && if favorite_download {
+                matches!(row.state.as_str(), "failed" | "cancelled")
+                    && (code == "media_cancelled"
+                        || favorites::favorite_failure_retryable(Some(code)))
+            } else {
+                matches!(
+                    code,
+                    "transport_unavailable"
+                        | "media_worker_stopping"
+                        | "worker_interrupted"
+                        | "media_cancelled"
+                        | "media_disconnected"
+                        | "auth_required"
+                        | "channels_download_failed"
+                        | "channels_integrity_failed"
+                )
+            };
         row.error_code = Some(code.into());
         if matches!(
             row.kind.as_str(),
@@ -1786,6 +1817,11 @@ impl Core {
             DownloadPlan::ChatHistoryCdn { descriptor, retry } => {
                 self.download_chat_history_item(job, permit, descriptor, retry)?
             }
+            DownloadPlan::FavoriteCdn {
+                descriptor,
+                note_body,
+                markdown,
+            } => self.download_favorite_media(job, permit, descriptor, note_body, markdown)?,
             DownloadPlan::TpHttp { descriptor } => {
                 self.download_tp_http_media(job, permit, descriptor)?
             }
@@ -1874,6 +1910,9 @@ impl Core {
         )
     }
     fn repair_cached_asset(&self, account: &str, mut asset: MediaAsset) -> Result<MediaAsset> {
+        if asset.favorite_id.is_some() {
+            return self.repair_favorite_cached_asset(account, asset);
+        }
         self.authorize_media_record(account, &self.store.media_asset(account, &asset.id)?)?;
         if asset.state != "available"
             || ["complete", "unsupported"].contains(&asset.official_writeback.as_str())
@@ -2400,7 +2439,12 @@ fn renews_failed_download(kind: MediaKind) -> bool {
 /// The stored asset mirrors its job's retryability. A new request can still renew a failed
 /// download of a renewable kind, so the API reports it as retryable.
 fn report_renewal(asset: &mut MediaAsset) {
-    if asset.state == "failed" && renews_failed_download(asset.kind) {
+    if asset.state != "failed" {
+        return;
+    }
+    if asset.favorite_id.is_some() {
+        asset.retryable = favorites::favorite_failure_retryable(asset.reason.as_deref());
+    } else if renews_failed_download(asset.kind) {
         asset.retryable = true;
     }
 }
@@ -4922,6 +4966,7 @@ mod tests {
             id: "asset_synthetic".into(),
             account_id: "one".into(),
             message_id: None,
+            favorite_id: None,
             item_id: None,
             kind: MediaKind::File,
             variant: MediaVariant::Original,

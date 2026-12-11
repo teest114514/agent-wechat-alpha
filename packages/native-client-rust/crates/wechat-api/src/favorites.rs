@@ -22,6 +22,18 @@ pub(super) fn routes() -> Router<App> {
             get(item).patch(update_tags).delete(delete),
         )
         .api_route("/v1/accounts/{a}/favorites/{id}/note", put(set_note))
+        .api_route(
+            "/v1/accounts/{a}/favorites/{id}/channels/content",
+            get(channels_content),
+        )
+        .api_route(
+            "/v1/accounts/{a}/favorites/{id}/items/{dataId}/media",
+            get(item_media),
+        )
+        .api_route(
+            "/v1/accounts/{a}/favorites/{id}/items/{dataId}/media-transfers",
+            post(item_media_transfer),
+        )
         .api_route("/v1/accounts/{a}/favorite-tags", get(tags))
         .api_route(
             "/v1/accounts/{a}/favorite-tags/{id}",
@@ -72,7 +84,7 @@ pub(crate) struct FavoriteTagUpdate {
 }
 
 /// A favorite or tag ID from the path; anything else is not found.
-fn path_id(id: &str, missing: wechat_error::ErrorCode) -> ApiResult<u32> {
+pub(crate) fn path_id(id: &str, missing: wechat_error::ErrorCode) -> ApiResult<u32> {
     Ok(id
         .parse::<u32>()
         .ok()
@@ -137,6 +149,67 @@ async fn item(
     c.require(Some(&a), "read")?;
     let id = path_id(&id, codes::FAVORITE_NOT_FOUND)?;
     Ok(Json(app.core.favorite(&a, id).await?))
+}
+
+async fn channels_content(
+    State(app): State<App>,
+    Extension(c): Extension<Claims>,
+    method: axum::http::Method,
+    headers: HeaderMap,
+    Path((a, id)): Path<(String, String)>,
+    Query(q): Query<crate::moments::MomentMediaQuery>,
+) -> ApiResult<Response> {
+    c.require(Some(&a), "media")?;
+    let _ = &q.ticket;
+    if let Some(filename) = q.filename.as_deref() {
+        crate::media_tickets::validate_download_filename(filename)?;
+    }
+    let id = path_id(&id, codes::FAVORITE_NOT_FOUND)?;
+    let thumb = q.variant == Some(crate::moments::MomentMediaVariant::Thumb);
+    let range_request = crate::moments::media_range_request(&method, &headers);
+    let stream = app
+        .core
+        .favorite_channels_media_stream(&a, id, thumb, range_request)
+        .await?;
+    let prefix = format!("favorite-{id}-channels");
+    crate::moments::media_stream_response(
+        stream,
+        &headers,
+        method == axum::http::Method::HEAD,
+        &q,
+        &prefix,
+    )
+}
+
+async fn item_media(
+    State(app): State<App>,
+    Extension(c): Extension<Claims>,
+    Path((a, id, data_id)): Path<(String, String, String)>,
+) -> ApiResult<Json<contracts::NativeMediaAssets>> {
+    c.require(Some(&a), "media")?;
+    let id = path_id(&id, codes::FAVORITE_NOT_FOUND)?;
+    let items = app
+        .core
+        .media(&a)
+        .favorite_item_assets(id, &data_id)
+        .await?;
+    Ok(Json(contracts::NativeMediaAssets { items }))
+}
+
+async fn item_media_transfer(
+    State(app): State<App>,
+    Extension(c): Extension<Claims>,
+    Path((a, id, data_id)): Path<(String, String, String)>,
+    Json(input): Json<wechat_core::FavoriteMediaTransferRequest>,
+) -> ApiResult<(StatusCode, Json<wechat_core::media_types::MediaJob>)> {
+    c.require(Some(&a), "media")?;
+    let id = path_id(&id, codes::FAVORITE_NOT_FOUND)?;
+    let job = app
+        .core
+        .media(&a)
+        .favorite_item_transfer(id, &data_id, input)
+        .await?;
+    Ok((StatusCode::ACCEPTED, Json(job)))
 }
 
 async fn tags(

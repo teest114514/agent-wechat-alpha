@@ -48,6 +48,27 @@ pub struct TransactionCount {
     pub count: u64,
 }
 
+/// Query scan counters and distinct executed SQL statements observed by the
+/// `#960` trace hook, exposed under `store.queries` on `/wx-dev/counts`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueryReport {
+    pub fullscan_steps: Vec<Count>,
+    pub autoindex_rows: Vec<Count>,
+    pub executed_sql: Vec<wechat_store::query_plan_guard::ObservedQuery>,
+}
+
+/// Admission descriptor opens/closes, validation copies, and cached-control
+/// evictions, by label.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdmissionReport {
+    pub raw_fd_opens: Vec<Count>,
+    pub raw_fd_closes_while_open: Vec<Count>,
+    pub validation_copies: Vec<Count>,
+    pub control_evictions: Vec<Count>,
+}
+
 /// [`StoreCounts`] by label; see its fields for what each one counts.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -61,6 +82,9 @@ pub struct StoreReport {
     pub empty_writes: Vec<Count>,
     pub rollbacks: Vec<Count>,
     pub abandoned: Vec<Count>,
+    #[serde(default)]
+    pub queries: QueryReport,
+    pub admission: AdmissionReport,
 }
 
 /// [`LoopSnapshot`] by loop name, such as `push` or `eventStream`.
@@ -141,6 +165,17 @@ impl CountsReport {
                 empty_writes: counts(&store.empty_writes),
                 rollbacks: counts(&store.rollbacks),
                 abandoned: counts(&store.abandoned),
+                queries: QueryReport {
+                    fullscan_steps: counts(&store.fullscan_steps),
+                    autoindex_rows: counts(&store.autoindex_rows),
+                    executed_sql: Vec::new(),
+                },
+                admission: AdmissionReport {
+                    raw_fd_opens: counts(&store.admission.raw_fd_opens),
+                    raw_fd_closes_while_open: counts(&store.admission.raw_fd_closes_while_open),
+                    validation_copies: counts(&store.admission.validation_copies),
+                    control_evictions: counts(&store.admission.control_evictions),
+                },
             },
             account_locks: counts(account_locks),
             sync: Vec::new(),
@@ -153,12 +188,18 @@ impl CountsReport {
     pub fn of(core: &Core) -> Self {
         let before = core.loop_counts();
         let store = core.store.counts();
+        let executed_sql = core
+            .store
+            .executed_sql()
+            .iter()
+            .map(wechat_store::query_plan_guard::ObservedQuery::from)
+            .collect();
         let locks = core.account_lock_acquisitions();
         let sync = counts(&core.sync_counts());
-        Self {
-            sync,
-            ..Self::new(&before, &store, &locks, &core.loop_counts())
-        }
+        let mut report = Self::new(&before, &store, &locks, &core.loop_counts());
+        report.store.queries.executed_sql = executed_sql;
+        report.sync = sync;
+        report
     }
 }
 

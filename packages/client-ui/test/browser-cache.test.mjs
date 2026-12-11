@@ -776,8 +776,8 @@ test("a burst of 1000 message updates coalesces; the next flush changes only dir
     void cache.writeAccount("a", value);
   }
   await cache.flush();
-  assert.equal(puts.filter(n => n === "syncState").length, 1);
-  assert.equal(puts.filter(n => n === "messages").length, 1);
+  assert.equal(puts.filter((n) => n === "syncState").length, 1);
+  assert.equal(puts.filter((n) => n === "messages").length, 1);
   assert.deepEqual(dels, []);
   puts.length = 0;
   value.cursor = "1001";
@@ -826,4 +826,18 @@ test("an aborted data transaction cannot be skipped by a later checkpoint", asyn
   await cache.writeAccount("a", update);
   await cache.checkpoint("a", "4");
   assert.deepEqual(await cache.readAccount("a"), { ...update, cursor: "4" });
+});
+
+test("dismissed tips and favorites section preference persist across restarts", async (t) => {
+  const { open } = setup(t);
+  const first = open();
+  assert.equal(first.isTipDismissed("favorites.chatTip"), false);
+  first.dismissTip("favorites.chatTip");
+  first.dismissTip("favorites.chatTip");
+  first.saveView("a", { section: "favorites" });
+  await first.close();
+  const second = open();
+  assert.equal(second.isTipDismissed("favorites.chatTip"), true);
+  assert.equal(second.isTipDismissed("other.tip"), false);
+  assert.equal(second.view("a").section, "favorites");
 });

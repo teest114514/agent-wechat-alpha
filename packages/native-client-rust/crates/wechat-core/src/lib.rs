@@ -46,6 +46,7 @@ pub use music_cards::{LinkMusic, MusicSendRequest, SUBTYPE_MUSIC_VIDEO};
 mod locations;
 pub use locations::{LocationCard, LocationCoordinateSystem};
 mod media;
+pub use media::{preview_account_trim_offline, trim_account_store_offline};
 mod media_handle;
 pub use media_handle::MediaAccount;
 mod message_enrichment;
@@ -61,6 +62,10 @@ mod moments_album;
 mod moments_comments;
 pub use moments_comments::MomentCommentInput;
 mod moments_media;
+pub use moments_media::{
+    etag_matches, parse_byte_range_u64, MomentMediaRangeRequest, MomentMediaStream,
+    MomentStreamBody,
+};
 mod moments_notices;
 pub use moments_notices::MomentNoticeQuery;
 mod moments_reactions;
@@ -75,6 +80,8 @@ pub use moments_types::*;
 pub mod moments_upstream;
 mod moments_view;
 pub use mention_send::{TextMentionPosition, TextMentions};
+/// Official `htmlid` value marking a Favorites note's HTML/Markdown body entry.
+pub use wechat_protocol::favorites::NOTE_BODY_HTML_ID as FAVORITE_NOTE_BODY_HTML_ID;
 /// Official per-file size limit for Favorites notes (200 MiB).
 pub use wechat_protocol::favorites::NOTE_FILE_SIZE_LIMIT as FAVORITE_NOTE_FILE_SIZE_LIMIT;
 /// What to do with a received transfer, for [`Core::act_on_transfer`].
