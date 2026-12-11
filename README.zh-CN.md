@@ -6,6 +6,19 @@
 
 > 每次功能、架构或上游同步变动均按日期时间倒序置顶记录，方便快速掌握对 **macOS 桌面端（Tauri）**、**前端 UI**、**本地原生 Rust 后端（`wx`）** 等各层的影响范围与构建要求。
 
+### 2026-12-11 13:34 — 同步上游 v4.5.0（`711c8aa4`）并准备 v4.5.0-alpha.1 预发行（`74c0e090`）
+
+- **上游同步范围（`e8f24a3b` → `upstream/main` `711c8aa4`，含 `v4.5.0` `876a9cd4` 与 `#1223` i18n 同步）**：
+  - **前端 UI 与工作区重构**：合入 Moments 朋友圈频道与 `wxmedia:` HTTP `206` Range 流式播放（`media-tickets`、`StreamingVideo`、`ProgressiveImage`、`ChatPhotoContent`）；新增 Favorites 收藏工作区（CDN/V2 缓存、富文本笔记、提示与折叠偏好持久化）；上线 Minimized Groups 折叠群聊、`ShellWorkspace`、`MomentComposerProvider`、`orderedThreads`/`foldedThreads` 会话排序与 `PullToRefreshIndicator`；同步新版 `ContactCard`、`ContactsSidebarList`、Labels 标签工作区及拆分后的 `GroupEditDialog`（含 `savedToContacts` 流程）。
+  - **本地原生 Rust 后端与协议优化**：合入 `#1213`（`HeldControl`/`PinnedHandles` 控制句柄管理）、`#1218`（存储增长控制与 SQL 前缀查询优化）、`#1220`（`wx doctor` 存储裁剪与 `VACUUM` 维护）、`#1215`（`DelContact` 支持自动退出 `@chatroom`）、`#1192` 与 `#1188`（呼出拨号音与通话通知）、`#1223`（i18n 文案同步），对齐各包版本至 `4.5.0`。
+- **Alpha 独有功能保留与融合优化**：
+  - **扩展与实时能力完整保留**：保留 WCDB 实时同步/差异对比视图与跳转定位（`wcdb`、`revealExternal`）、`wechat-hub`、`/mcp` 服务端点、`chatlog` 扩展存储/摘要/撤回快照，以及 `ControlState` epochs/listeners 控制流保护（同步更新 `admission_tests.rs` Probe 2 锁机制，并为 `extensions_db.rs` 增加精准 `OpenOptions::new(` allowlist）。
+  - **保持自动更新器禁用**：未恢复 `updates.rs` 与 `<DesktopUpdates />`，继续保持 `config.rs` 中 `automatic_updates: false`。
+  - **UI 与状态融合**：`connection.ts` 并行保留 `openMediaPreview` 与 `mediaStreamUrl`；`contacts-sidebar-list.tsx` / `virtual-contact-list.tsx` 将 Alpha `VirtualizedContactList` 与 `matchesPeerQuery` 直接融合进上游 `ContactsSidebarList`；`group-settings-dialogs.tsx` 保留 `matchesPeerQuery` 与 `.peer-secondary` 副标题并修复 `announcementCharCount` 类型推导；`chat-sidebar.tsx` 与 `shell-workspace.tsx` 保留 `<alpha.RailSlots />`、`<alpha.PerformanceRailSlot />`、启动就绪门控、`useComposerFocus`、`reconcileContactCardSend` 及 `<alpha.Overlays />`；`media.tsx` 在 `useAssetPreview` 中内置 Alpha `buffered` 流式回退机制；`browser-cache.test.mjs` 完整保留事务批处理测试；重新生成 TS 类型与接口清单并更新 `code-size.baseline.json`（72 文件）与 `lint.baseline.json`。
+- **Linux x86_64 全量验证与 macOS 限定提示**：
+  - **已通过检查**：Native Rust（16 crates）`3,143 passed, 0 failed, 1 ignored` + `1` doc-test；Desktop Tauri `110 passed, 0 failed, 4 ignored`；Rust/Tauri `cargo fmt --check` 与 `cargo clippy --all-targets -- -D warnings` 均为 0 warnings；`shared` 与 `client-ui` 构建（2,361 模块）、`pnpm typecheck`（7/7）、`pnpm i18n check`、`i18n`（`27/27`）、`shared`（`100/100`）、`client-ui`（`764/764`）、`desktop`+`cli`（`69/69`）、`scripts/ci`（`98/98`）、`@agent-wechat/agent-wechat`（`530 passed, 1 skipped`）、`pnpm interfaces --check`、`pnpm code-size`（1,579 文件）与 `pnpm lint` 全部通过。
+  - **macOS 平台限定项**：`packages/desktop/test/wechat-key-capture.test.py` 依赖 macOS `/usr/lib/system/libcommonCrypto.dylib`（Linux 下 `9 passed, 4 skipped, 2 errored`，脚本保持未改动）；Apple Silicon（`arm64`）`.dmg` 安装包需在本地 macOS 设备构建并上传至 GitHub Draft Pre-release `v4.5.0-alpha.1`（替代早期 Draft `v4.4.0-alpha.1`）。
+
 ### 2026-12-11 01:30 — 同步上游 v4.0.0–v4.4.0（`e8f24a3b`）并准备 v4.4.0-alpha.1 预发行（`7285ea51`）
 
 - **上游同步范围（`v3.10.0` `e7c74cff` → `v4.4.0` `e8f24a3b`）**：
