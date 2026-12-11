@@ -6,6 +6,14 @@
 
 > 每次功能、架构或上游同步变动均按日期时间倒序置顶记录，方便快速掌握对 **macOS 桌面端（Tauri）**、**前端 UI**、**本地原生 Rust 后端（`wx`）** 等各层的影响范围与构建要求。
 
+### 2026-12-11 13:45 — 新增 GitHub Actions 全平台安装包自动化构建工作流（`alpha-installers.yml`）
+
+- **全平台桌面端自动打包（[alpha-installers.yml](.github/workflows/alpha-installers.yml)）**：
+  - **触发机制**：支持在推送 `v*-alpha.*` tag 时自动触发，或通过 `workflow_dispatch` 手动指定 `platforms`（`all` / `primary` / `macos` / `windows` / `linux`）、目标 `release_tag` 与 `publish_release` 开关。
+  - **覆盖目标与产物**：并行编译原生 `wx`、`@agent-wechat/shared`、`@agent-wechat/client-ui`、sidecar 媒体工具及 Tauri 桌面安装包，覆盖 **`macos-arm64`（Apple Silicon `.dmg`）**、**`windows-x64` / `windows-arm64`（NSIS `-setup.exe`）** 与 **`linux-x64` / `linux-arm64`（`.deb`，经 `validate-deb.mjs` 校验）**，并自动汇总 `SHA256SUMS.txt`、上传 Workflow Artifacts 与附加至对应 GitHub Draft/Pre-release。
+  - **免签名密钥与兼容策略**：无需 Apple Developer / Azure Signing / Tauri Updater 私钥即可完整出包；macOS 采用 ad-hoc 签名并打包为标准 `.dmg`（首次开启若触发 Gatekeeper 可执行 `xattr -cr /Applications/AgentWechat.app`）；Windows NSIS 安装包提示 SmartScreen 时可选择“更多信息”→“仍要运行”；Linux `.deb` 可通过 `sudo apt install ./AgentWechat-*.deb` 安装。
+  - **上游工作流隔离**：不修改上游 `.github/workflows/desktop.yml`、`native-release.yml` 等工作流文件（保持 `scripts/ci/cache-key.test.py` 通过），且继续禁用应用内自动更新器（`automatic_updates: false`）。
+
 ### 2026-12-11 13:34 — 同步上游 v4.5.0（`711c8aa4`）并准备 v4.5.0-alpha.1 预发行（`74c0e090`）
 
 - **上游同步范围（`e8f24a3b` → `upstream/main` `711c8aa4`，含 `v4.5.0` `876a9cd4` 与 `#1223` i18n 同步）**：

@@ -1,0 +1,368 @@
+name: Alpha Desktop Installers
+
+on:
+  push:
+    tags:
+      - 'v*-alpha.*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Optional GitHub Release tag (e.g. v4.5.0-alpha.1) to attach installers to; leave empty for workflow artifacts only
+        required: false
+        default: ''
+        type: string
+      publish_release:
+        description: Publish the target release instead of leaving it as Draft (requires release_tag)
+        required: false
+        default: false
+        type: boolean
+      platforms:
+        description: Which desktop installer platforms to build
+        required: false
+        default: all
+        type: choice
+        options:
+          - all
+          - primary
+          - macos
+          - windows
+          - linux
+
+permissions:
+  contents: read
+
+concurrency:
+  group: alpha-installers-${{ github.ref }}-${{ inputs.release_tag || 'artifacts' }}-${{ inputs.platforms || 'all' }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      release_tag: ${{ steps.plan.outputs.release_tag }}
+      label: ${{ steps.plan.outputs.label }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .node-version
+      - id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          INPUT_PLATFORMS: ${{ inputs.platforms }}
+        run: |
+          node - <<'NODE'
+          const fs = require('node:fs');
+
+          const eventName = process.env.EVENT_NAME;
+          const refName = (process.env.REF_NAME || '').trim();
+          const rawTag = eventName === 'push' ? refName : (process.env.INPUT_RELEASE_TAG || '').trim();
+
+          if (rawTag && !/^[A-Za-z0-9._-]+$/.test(rawTag)) {
+            console.error(`Invalid release_tag: ${rawTag}`);
+            process.exit(1);
+          }
+
+          const pkgVersion = JSON.parse(fs.readFileSync('packages/cli/package.json', 'utf8')).version;
+          const shaShort = (process.env.GITHUB_SHA || '').slice(0, 8);
+          const label = rawTag
+            ? (rawTag.startsWith('v') ? rawTag : `v${rawTag}`)
+            : `v${pkgVersion}-${shaShort}`;
+
+          const allPlatforms = [
+            { platform: 'macos-arm64', os: 'macos', runner: 'macos-latest', target: 'aarch64-apple-darwin', save_cache: true },
+            { platform: 'windows-x64', os: 'windows', runner: 'windows-latest', target: 'x86_64-pc-windows-msvc', save_cache: true },
+            { platform: 'windows-arm64', os: 'windows', runner: 'windows-11-arm', target: 'aarch64-pc-windows-msvc', save_cache: false },
+            { platform: 'linux-x64', os: 'linux', runner: 'ubuntu-24.04', target: 'x86_64-unknown-linux-gnu', save_cache: true },
+            { platform: 'linux-arm64', os: 'linux', runner: 'ubuntu-24.04-arm', target: 'aarch64-unknown-linux-gnu', save_cache: false },
+          ];
+
+          const choice = (process.env.INPUT_PLATFORMS || 'all').trim() || 'all';
+          const selected = allPlatforms.filter((entry) => {
+            if (choice === 'all') return true;
+            if (choice === 'primary') return ['macos-arm64', 'windows-x64', 'linux-x64'].includes(entry.platform);
+            return entry.os === choice;
+          });
+
+          if (selected.length === 0) {
+            console.error(`No platforms matched selection: ${choice}`);
+            process.exit(1);
+          }
+
+          fs.appendFileSync(
+            process.env.GITHUB_OUTPUT,
+            `release_tag=${rawTag}\nlabel=${label}\nmatrix=${JSON.stringify(selected)}\n`,
+          );
+          console.log(`Planned release_tag=${rawTag || '(none)'}, label=${label}, platforms=${selected.map((p) => p.platform).join(', ')}`);
+          NODE
+
+  build:
+    needs: plan
+    name: Build (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    env:
+      RUSTFLAGS: ${{ matrix.os == 'windows' && '-C target-feature=+crt-static' || '' }}
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .node-version
+          cache: ${{ matrix.save_cache && 'pnpm' || '' }}
+      - uses: dtolnay/rust-toolchain@stable
+        id: rust
+        with:
+          toolchain: 1.93.1
+          targets: ${{ matrix.target }}
+
+      - name: Select the Ubuntu package mirror
+        if: matrix.os == 'linux'
+        run: |
+          if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then
+            sudo sed -i 's#http://azure.archive.ubuntu.com/ubuntu#https://archive.ubuntu.com/ubuntu#g' /etc/apt/sources.list.d/ubuntu.sources
+          fi
+
+      - name: Install Linux desktop prerequisites
+        if: matrix.os == 'linux'
+        uses: ./.github/actions/apt-install
+        with:
+          packages: cmake libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libdbus-1-dev libpulse-dev patchelf
+          save: ${{ matrix.save_cache && (github.ref == 'refs/heads/dev' || startsWith(github.ref, 'refs/tags/')) }}
+
+      - name: Select native Windows compiler
+        if: matrix.os == 'windows'
+        shell: pwsh
+        run: ./scripts/ci/msvc.ps1
+
+      - name: Select Windows Perl
+        if: matrix.os == 'windows'
+        shell: pwsh
+        run: |
+          if (!(Test-Path C:\Strawberry\perl\bin\perl.exe)) { choco install strawberryperl --no-progress -y }
+          'C:\Strawberry\perl\bin' | Out-File $env:GITHUB_PATH -Append
+
+      - name: Compute Rust dependency cache keys
+        id: cache-key
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            PYTHON=python
+          else
+            PYTHON=$(command -v python3 || command -v python)
+          fi
+          "$PYTHON" scripts/ci/cache-key.py rust --github-output
+          "$PYTHON" scripts/ci/cache-key.py desktop --github-output
+
+      - name: Restore and save native CLI Rust cache
+        uses: ./.github/actions/rust-cache
+        with:
+          workspaces: packages/native-client-rust -> target
+          target-path: packages/native-client-rust/target
+          key-prefix: alpha-cli-v1-${{ matrix.runner }}-${{ matrix.target }}-${{ steps.rust.outputs.cachekey }}-${{ env.VCToolsVersion }}-${{ env.WindowsSDKVersion }}-${{ env.RUSTFLAGS }}
+          lockfile-hash: ${{ steps.cache-key.outputs.rust }}
+          shared-key: true
+          cache-on-failure: true
+          save-if: ${{ matrix.save_cache && (github.ref == 'refs/heads/dev' || startsWith(github.ref, 'refs/tags/')) }}
+
+      - name: Restore and save desktop Rust cache
+        uses: ./.github/actions/rust-cache
+        with:
+          workspaces: packages/desktop/src-tauri -> target
+          target-path: packages/desktop/src-tauri/target
+          key-prefix: alpha-desktop-v1-${{ matrix.runner }}-${{ matrix.target }}-${{ steps.rust.outputs.cachekey }}-${{ env.VCToolsVersion }}-${{ env.WindowsSDKVersion }}-${{ env.RUSTFLAGS }}
+          lockfile-hash: ${{ steps.cache-key.outputs.desktop }}
+          shared-key: true
+          cache-on-failure: true
+          save-if: ${{ matrix.save_cache && (github.ref == 'refs/heads/dev' || startsWith(github.ref, 'refs/tags/')) }}
+
+      - name: Install desktop JS dependencies and build shared package
+        run: |
+          pnpm install --frozen-lockfile --filter @agent-wechat/desktop...
+          pnpm --filter @agent-wechat/desktop build
+          pnpm --filter @agent-wechat/shared build
+
+      - name: Build native CLI
+        if: matrix.os != 'windows'
+        run: cargo build --release --locked --manifest-path packages/native-client-rust/Cargo.toml --target ${{ matrix.target }} -p wx-native
+
+      - name: Build Windows native CLI and verify static CRT
+        if: matrix.os == 'windows'
+        shell: pwsh
+        run: |
+          cargo build --release --locked --manifest-path packages/native-client-rust/Cargo.toml --target ${{ matrix.target }} -p wx-native
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $binary = "packages/native-client-rust/target/${{ matrix.target }}/release/wx.exe"
+          $dependencies = & dumpbin /DEPENDENTS $binary
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect native executable dependencies' }
+          if ($dependencies -match '(?i)(VCRUNTIME|MSVCP|libcrypto-|libssl-|libgcc|libstdc\+\+)') {
+            throw 'Release executable must not require compiler or separately installed crypto DLLs'
+          }
+
+      - name: Prepare desktop sidecars and media helpers
+        run: |
+          for attempt in 1 2 3; do
+            if pnpm --filter @agent-wechat/desktop prepare:sidecars --target ${{ matrix.target }}; then
+              exit 0
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              exit 1
+            fi
+            sleep 5
+          done
+
+      - name: Build desktop executable
+        if: matrix.os != 'windows'
+        run: pnpm --filter @agent-wechat/desktop app:build --target ${{ matrix.target }} --no-bundle
+
+      - name: Build Windows desktop executable
+        if: matrix.os == 'windows'
+        shell: pwsh
+        run: pnpm --filter @agent-wechat/desktop app:build --target ${{ matrix.target }} --no-bundle
+
+      - name: Set installer identity before bundling
+        if: matrix.os != 'macos'
+        run: node packages/desktop/scripts/bundle-type.mjs "packages/desktop/src-tauri/target/${{ matrix.target }}/release/agent-wechat${{ matrix.os == 'windows' && '.exe' || '' }}" ${{ matrix.os == 'windows' && 'nsis' || 'deb' }}
+
+      - name: Package macOS DMG installer
+        if: matrix.os == 'macos'
+        env:
+          RELEASE_LABEL: ${{ needs.plan.outputs.label }}
+        run: |
+          pnpm --filter @agent-wechat/desktop app:bundle --target ${{ matrix.target }} --bundles app
+          APP="packages/desktop/src-tauri/target/${{ matrix.target }}/release/bundle/macos/AgentWechat.app"
+          if [ ! -d "$APP" ]; then
+            echo "::error::Missing bundled macOS app at $APP"
+            exit 1
+          fi
+          ls -la "$APP/Contents/MacOS"
+          for bin in "$APP/Contents/MacOS"/*; do
+            if [ -f "$bin" ] && [ "$(basename "$bin")" != "agent-wechat" ]; then
+              codesign --force --sign - "$bin"
+            fi
+          done
+          codesign --force --sign - --entitlements packages/desktop/src-tauri/Entitlements.plist "$APP"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          STAGE="$RUNNER_TEMP/agent-wechat-dmg"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE" artifacts/installers
+          ditto "$APP" "$STAGE/AgentWechat.app"
+          ln -s /Applications "$STAGE/Applications"
+          DMG="artifacts/installers/AgentWechat-${RELEASE_LABEL}-${{ matrix.platform }}.dmg"
+          hdiutil create -volname AgentWechat -srcfolder "$STAGE" -ov -format UDZO "$DMG"
+
+      - name: Package Windows NSIS installer
+        if: matrix.os == 'windows'
+        shell: pwsh
+        run: pnpm --filter @agent-wechat/desktop app:bundle --target ${{ matrix.target }} --bundles nsis --no-sign
+
+      - name: Stage Windows NSIS installer
+        if: matrix.os == 'windows'
+        env:
+          RELEASE_LABEL: ${{ needs.plan.outputs.label }}
+        run: |
+          shopt -s nullglob
+          exes=(packages/desktop/src-tauri/target/${{ matrix.target }}/release/bundle/nsis/*.exe)
+          if [ "${#exes[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly 1 Windows NSIS installer, found ${#exes[@]}"
+            exit 1
+          fi
+          mkdir -p artifacts/installers
+          cp "${exes[0]}" "artifacts/installers/AgentWechat-${RELEASE_LABEL}-${{ matrix.platform }}-setup.exe"
+
+      - name: Package and validate Linux DEB installer
+        if: matrix.os == 'linux'
+        env:
+          RELEASE_LABEL: ${{ needs.plan.outputs.label }}
+        run: |
+          pnpm --filter @agent-wechat/desktop app:bundle --target ${{ matrix.target }} --bundles deb
+          shopt -s nullglob
+          debs=(packages/desktop/src-tauri/target/${{ matrix.target }}/release/bundle/deb/*.deb)
+          if [ "${#debs[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly 1 Linux DEB installer, found ${#debs[@]}"
+            exit 1
+          fi
+          node packages/desktop/test/validate-deb.mjs "${debs[0]}"
+          mkdir -p artifacts/installers
+          cp "${debs[0]}" "artifacts/installers/AgentWechat-${RELEASE_LABEL}-${{ matrix.platform }}.deb"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: alpha-installer-${{ matrix.platform }}
+          path: artifacts/installers/*
+          if-no-files-found: error
+
+  publish:
+    needs: [plan, build]
+    name: Collect checksums and publish installers
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: alpha-installer-*
+          path: artifacts/release
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt and write build summary
+        env:
+          RELEASE_LABEL: ${{ needs.plan.outputs.label }}
+        run: |
+          cd artifacts/release
+          sha256sum * > "$RUNNER_TEMP/SHA256SUMS.txt"
+          mv "$RUNNER_TEMP/SHA256SUMS.txt" SHA256SUMS.txt
+          ls -lh
+          cat SHA256SUMS.txt
+          {
+            echo "### Alpha Desktop Installers (\`${RELEASE_LABEL}\`)"
+            echo '```'
+            ls -lh
+            echo ""
+            cat SHA256SUMS.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: alpha-installers-${{ needs.plan.outputs.label }}
+          path: artifacts/release/*
+          if-no-files-found: error
+
+      - name: Attach installers to GitHub Release
+        if: needs.plan.outputs.release_tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.plan.outputs.release_tag }}
+          PUBLISH_RELEASE: ${{ inputs.publish_release }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" artifacts/release/* --repo "$GITHUB_REPOSITORY" --clobber
+            if [ "$PUBLISH_RELEASE" = "true" ]; then
+              gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease
+            fi
+          else
+            flags=(--repo "$GITHUB_REPOSITORY" --prerelease --title "AgentWechat $RELEASE_TAG (macOS / Windows / Linux)" --generate-notes)
+            if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+              flags+=(--target "$GITHUB_SHA")
+              if [ "$PUBLISH_RELEASE" != "true" ]; then
+                flags+=(--draft)
+              fi
+            fi
+            gh release create "$RELEASE_TAG" artifacts/release/* "${flags[@]}"
+          fi
