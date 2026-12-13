@@ -42,7 +42,7 @@ pub(crate) fn favorite_download_fields(
 
 /// True when a non-zero Favorites download reply should be retried with the
 /// session's backoff and endpoint failover policy.
-fn is_retryable_favorite_reply(reply: &CdnFields, retcode: i64) -> bool {
+pub(super) fn is_retryable_favorite_reply(reply: &CdnFields, retcode: i64) -> bool {
     if is_favorite_media_expired_code(retcode) {
         return false;
     }
@@ -381,6 +381,194 @@ impl CdnClient {
             }
             ServiceRejected::check_wide(Service::CdnDownload, retcode)?;
         }
+    }
+
+    async fn post_favorite_range_once(
+        &self,
+        descriptor: &FavoriteDownloadDescriptor,
+        session: &mut AsyncCdnSession<'_>,
+        start: u64,
+        end: u64,
+    ) -> Result<(u32, CdnFields)> {
+        let mut server_attempt = 0usize;
+        loop {
+            let seq = super::cdn_range::next_range_sequence();
+            let fields = favorite_download_fields(
+                &self.config,
+                descriptor,
+                seq,
+                usize::try_from(start)?,
+                usize::try_from(end)?,
+            );
+            let reply = session
+                .post(descriptor.route_path(), &fields, || Ok(()))
+                .await?;
+            let retcode = integer(&reply, "retcode")?;
+            if retcode == 0 {
+                return Ok((seq, reply));
+            }
+            if is_retryable_favorite_reply(&reply, retcode) {
+                if let Some(delay) = session.backoff(server_attempt) {
+                    server_attempt += 1;
+                    session.switch_endpoint();
+                    session.wait(delay, &mut || Ok(())).await?;
+                    continue;
+                }
+            }
+            if start > 0 && !crate::favorites::is_favorite_media_expired_code(retcode) {
+                return Err(super::cdn_range::RangeUnsupported::new(format!(
+                    "Favorites CDN rejected offset {start} with retcode {retcode}"
+                ))
+                .into());
+            }
+            ServiceRejected::check_wide(Service::CdnDownload, retcode)?;
+        }
+    }
+
+    /// Probe a Favorites storage CDN object (`/downloadstorage` or
+    /// `/downloadstoragev4`) to learn its exact plaintext byte length and up to
+    /// 64 KiB of decrypted leading bytes.
+    pub async fn probe_favorite_range_async(
+        &self,
+        descriptor: &FavoriteDownloadDescriptor,
+        http: &dyn HttpTransport,
+        clock: &dyn Clock,
+    ) -> Result<super::cdn_range::CdnRangeProbe> {
+        use super::cdn_range::{
+            build_variant_tag, check_cdn_chunk_bounds, CdnRangeProbe, RANGE_HEAD_PROBE_BYTES,
+        };
+        use crate::crypto::{aes_128_ecb_decrypt, aes_128_ecb_decrypt_no_pad};
+        descriptor.validate()?;
+        let is_image = descriptor.thumbnail || descriptor.kind == FavoriteDownloadKind::Image;
+        let plaintext_limit = if is_image {
+            MAX_NATIVE_UPLOAD_BYTES as u64
+        } else {
+            MAX_LARGE_FILE_BYTES as u64
+        };
+        if let Some(expected) = descriptor.expected_bytes {
+            ensure!(
+                expected <= plaintext_limit,
+                if is_image {
+                    "image_size_limit"
+                } else {
+                    "Advertised media size outside limit"
+                }
+            );
+        }
+        let expected_ciphertext = descriptor.expected_bytes.map(|n| (n / 16 + 1) * 16);
+        let ciphertext_limit = (plaintext_limit / 16 + 1) * 16;
+        let mut session = self.async_session(http, clock);
+
+        let (seq0, reply0) = self
+            .post_favorite_range_once(descriptor, &mut session, 0, RANGE_HEAD_PROBE_BYTES - 1)
+            .await?;
+        let (total_cipher, data0) = check_cdn_chunk_bounds(
+            &reply0,
+            seq0,
+            0,
+            RANGE_HEAD_PROBE_BYTES - 1,
+            ciphertext_limit,
+            None,
+            false,
+        )?;
+        if let Some(expected_ct) = expected_ciphertext {
+            ensure!(
+                total_cipher == expected_ct,
+                "Advertised media size mismatch"
+            );
+        }
+        let (total_plain, head_bytes) = if data0.len() as u64 == total_cipher {
+            let plain = aes_128_ecb_decrypt(&descriptor.aes_key, data0)?;
+            (plain.len() as u64, plain)
+        } else {
+            let head = aes_128_ecb_decrypt_no_pad(&descriptor.aes_key, data0)?.to_vec();
+            let eof_start = total_cipher - 16;
+            let (seq1, reply1) = self
+                .post_favorite_range_once(descriptor, &mut session, eof_start, total_cipher - 1)
+                .await?;
+            let (_, eof_ct) = check_cdn_chunk_bounds(
+                &reply1,
+                seq1,
+                eof_start,
+                total_cipher - 1,
+                ciphertext_limit,
+                Some(total_cipher),
+                false,
+            )?;
+            let unpadded = aes_128_ecb_decrypt(&descriptor.aes_key, eof_ct)?;
+            (eof_start + unpadded.len() as u64, head)
+        };
+        ensure!(
+            total_plain > 0 && total_plain <= plaintext_limit,
+            "Advertised media size outside limit"
+        );
+        if let Some(expected) = descriptor.expected_bytes {
+            ensure!(total_plain == expected, "Advertised media size mismatch");
+        }
+        let variant_tag = build_variant_tag("fav", total_cipher, total_plain, false, None, None);
+        Ok(CdnRangeProbe {
+            total_plaintext_bytes: total_plain,
+            total_ciphertext_bytes: total_cipher,
+            variant_tag,
+            server_selected: false,
+            substituted_filetype: None,
+            server_md5: None,
+            head_bytes,
+        })
+    }
+
+    /// Stream one inclusive plaintext byte range `[start, end_inclusive]` of a
+    /// previously probed Favorites storage CDN object into `sink`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn stream_favorite_range_async(
+        &self,
+        descriptor: &FavoriteDownloadDescriptor,
+        probe: &super::cdn_range::CdnRangeProbe,
+        start: u64,
+        end_inclusive: u64,
+        http: &dyn HttpTransport,
+        clock: &dyn Clock,
+        sink: &mut (impl AsyncDownloadSink + ?Sized),
+    ) -> Result<u64> {
+        use super::cdn_range::{
+            stream_pipelined_cdn_ranges, validate_requested_range, CdnRangePipelineConfig,
+        };
+        descriptor.validate()?;
+        validate_requested_range(start, end_inclusive, probe.total_plaintext_bytes)?;
+        let plaintext_limit =
+            if descriptor.thumbnail || descriptor.kind == FavoriteDownloadKind::Image {
+                MAX_NATIVE_UPLOAD_BYTES as u64
+            } else {
+                MAX_LARGE_FILE_BYTES as u64
+            };
+        let cfg = CdnRangePipelineConfig {
+            path: descriptor.route_path(),
+            chunk_bytes: descriptor.chunk_bytes() as u64,
+            ciphertext_limit: (plaintext_limit / 16 + 1) * 16,
+            strict_seq: false,
+            aes_key: &descriptor.aes_key,
+        };
+        stream_pipelined_cdn_ranges(
+            self,
+            &cfg,
+            probe,
+            start,
+            end_inclusive,
+            http,
+            clock,
+            sink,
+            |seq, s, e| {
+                Ok(favorite_download_fields(
+                    &self.config,
+                    descriptor,
+                    seq,
+                    usize::try_from(s)?,
+                    usize::try_from(e)?,
+                ))
+            },
+            |_| Ok(()),
+        )
+        .await
     }
 }
 

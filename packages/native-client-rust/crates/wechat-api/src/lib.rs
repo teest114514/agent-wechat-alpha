@@ -29,6 +29,7 @@ mod media;
 mod media_tickets;
 mod moments;
 mod read_state;
+mod red_packets;
 mod routing;
 #[cfg(test)]
 mod schema_listing;
@@ -974,6 +975,7 @@ pub fn router(core: Arc<Core>, token: &str) -> Router {
         .merge(favorites::routes())
         .merge(actions::routes())
         .merge(transfers::routes())
+        .merge(red_packets::routes())
         .merge(forwards::routes())
         .merge(groups::routes())
         .merge(contact_requests::routes())

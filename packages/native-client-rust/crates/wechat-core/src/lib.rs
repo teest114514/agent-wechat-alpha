@@ -10,8 +10,10 @@ pub mod call_types;
 
 pub mod calls;
 mod catalog_search;
+mod channels_stream;
 mod contact_cards;
 mod contact_profile;
+mod video_stream;
 pub use contact_cards::ContactCardSendRequest;
 pub use contact_profile::{ContactRegion, ContactSource, ContactSourceKind};
 mod contact_sort;
@@ -67,6 +69,7 @@ pub use moments_media::{
     MomentStreamBody,
 };
 mod moments_notices;
+mod moments_video_stream;
 pub use moments_notices::MomentNoticeQuery;
 mod moments_reactions;
 mod moments_sync;
@@ -88,6 +91,11 @@ pub use wechat_protocol::favorites::NOTE_FILE_SIZE_LIMIT as FAVORITE_NOTE_FILE_S
 pub use wechat_protocol::payments::TransferAction;
 mod transfer_result;
 pub use transfer_result::{TransferActionOutcome, TransferActionResult, TransferRefusal};
+mod red_packet_result;
+pub use red_packet_result::{
+    RedPacketClaimRecord, RedPacketDetail, RedPacketKind, RedPacketOpenOutcome,
+    RedPacketOpenResult, RedPacketQuery, RedPacketRefusal, RedPacketView,
+};
 pub mod media_types;
 #[cfg(test)]
 mod native_compat_tests;

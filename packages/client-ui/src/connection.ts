@@ -39,6 +39,7 @@ export type ConnectOptions = {
 export type Connection = {
   desktopId?: string;
   desktopLocal?: boolean;
+  desktopMediaStreamBaseUrl?: string;
   session: HubSession;
   chatlog: ChatlogExtensionsClient;
   cache: BrowserCache;

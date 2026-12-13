@@ -44,6 +44,13 @@ export function ConversationMessages({
   openMessageSenderCard: (senderId: string, groupId?: string) => void;
   setRequestSelection: (selection: RequestSelection) => void;
 }) {
+  const pendingSends = state.sends.filter((s) => s.threadId === state.selected && !s.dismissed && s.intent?.state !== "cancelled");
+  const emptyNotice =
+    !state.loading && state.selected && wcdb.isEmpty && pendingSends.length === 0 ? (
+      <ConversationItem messageId="empty-chat">
+        <p className="empty-chat">{t("main.startConversation")}</p>
+      </ConversationItem>
+    ) : null;
   return (
     <>
       <alpha.TimelineLegend overlay={wcdb} />
@@ -132,24 +139,23 @@ export function ConversationMessages({
                 );
               }}
             />
-            {state.sends
-              .filter((s) => s.threadId === state.selected && !s.dismissed && s.intent?.state !== "cancelled")
-              .map((s) => (
-                <ConversationItem key={s.key} messageId={`pending:${s.key}`}>
-                  <Pending
-                    send={s}
-                    check={() => session.checkSend(s.key)}
-                    cancel={() => session.cancelSend(s.key)}
-                    dismiss={() => session.dismissSend(s.key)}
-                  />
-                </ConversationItem>
-              ))}
-            <ConversationItem messageId="pending-media">
-              {state.account && (
-                <PendingAttachments key={state.account} connection={connection} account={state.account} threadId={state.selected} messages={state.messages} />
-              )}
-              {!state.loading && state.selected && wcdb.isEmpty && <p className="empty-chat">{t("main.startConversation")}</p>}
-            </ConversationItem>
+            {pendingSends.map((s) => (
+              <ConversationItem key={s.key} messageId={`pending:${s.key}`}>
+                <Pending send={s} check={() => session.checkSend(s.key)} cancel={() => session.cancelSend(s.key)} dismiss={() => session.dismissSend(s.key)} />
+              </ConversationItem>
+            ))}
+            {state.account ? (
+              <PendingAttachments
+                key={state.account}
+                connection={connection}
+                account={state.account}
+                threadId={state.selected}
+                messages={state.messages}
+                empty={emptyNotice}
+              />
+            ) : (
+              emptyNotice
+            )}
           </>
         )}
       </ConversationScroll>
