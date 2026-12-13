@@ -6,6 +6,21 @@
 
 > 每次功能、架构或上游同步变动均按日期时间倒序置顶记录，方便快速掌握对 **macOS 桌面端（Tauri）**、**前端 UI**、**本地原生 Rust 后端（`wx`）** 等各层的影响范围与构建要求。
 
+### 2026-12-14 03:16 — 同步上游 v4.6.0–v4.7.1（`4b6e78eb`）（`b60414c5`）
+
+- **上游同步范围（`711c8aa4` `v4.5.0` → `upstream/main` `4b6e78eb`，涵盖 `v4.6.0`–`v4.7.1` 与 `#1246`）**：
+  - **普通微信红包支持（`#1241`、`#1243`、`#1244`）**：贯通协议层、HTTP API（`red_packets.rs` / `RedPacketQuery` / `RedPacketView` / `RedPacketOpenResult`）、`wx` CLI 与前端 `RedPacketCard` / `RedPacketDialog`，支持普通红包的封面状态检查、拆开与详情回溯。
+  - **环回 HTTP 流式媒体代理与视频优化（`#1225`、`#1232`）**：桌面端新增 `media_stream.rs` 本地环回 HTTP/1.1 代理（`http://127.0.0.1:<port>/<token>/v1/...`）替代旧的 `wxmedia:` 自定义协议，并接入 Channels singleflight/ticket 缓存、O(1) 内存视频文件落盘下载及分段 Range 流水线；`tauri.conf.json` CSP 升级放行 `http://127.0.0.1:*`。
+  - **长截图限额提升与体验修复**：允许最高 `32,768 px` 单边纵长截图编解码与发送（`#1226`、`#1227`、`#1229`）；图片加载/待发条挂载时保持滚动至最新消息（`#1234`）；1:1 私聊顶栏按钮右对齐（`#1236`）；刷新主 README 演示与 `--allow-scripts` CLI 安装指引（`#1239`、`#1240`）；修复 Windows 模拟器登录轮询超时（`#1246`）；对齐版本至 `4.7.1`（`client-ui` `0.15.1`）。
+- **Alpha 独有功能保留与融合优化**：
+  - **扩展与实时能力完整保留**：保留 WCDB 实时同步/差异视图与跳转定位（`wcdb`、`revealExternal`）、`wechat-hub`、`/mcp` 服务端点、`chatlog` 扩展库/摘要/关键字推送/撤回快照、`ChatlogExtensionsClient`、`ControlState` 保护，以及 `media_download.rs` 表情贴纸备选解码。
+  - **桌面端与 UI 融合**：`preview_http.rs` 与新 `media_stream.rs` 协同运行，并清理 `tauri.macos.conf.json` 中已过时的 `wxmedia:` CSP 覆盖；`connection.ts` 与 `desktop.ts` 并行保留 `openMediaPreview`/`desktopLocal` 与 `desktopMediaStreamBaseUrl`/`desktopMediaStreamUrl`/`tryDesktopMediaStreamUrl`；`media.tsx` 将 Alpha `buffered` 流式兜底融入上游原子状态版 `useAssetPreview`，同时保留 `fallbackStickerNode`；`conversation-messages.tsx` 融合 `<alpha.Timeline>`、`wcdb.isEmpty` 与上游 `pendingSends` / `PendingAttachments`；保留通讯录/群设置扩展、截图、性能监视器及 [alpha-installers.yml](.github/workflows/alpha-installers.yml)；重新生成 `native.generated.ts` 与 HTTP 接口清单并更新 `code-size.baseline.json`。
+  - **保持自动更新器禁用**：继续移除 `updates.rs`、`tauri-plugin-updater`、`plugins.updater` 与 `<DesktopUpdates />`，保持 `config.rs` 中 `automatic_updates: false`。
+- **Linux x86_64 全量验证**：
+  - **Native Rust（16 crates）**：`3,210 passed, 0 failed, 1 ignored`（`history_latency_benchmark`）+ `2` doc-tests（`wechat_protocol` + `wechat_hub`）；`cargo fmt --check` 与 `cargo clippy --all-targets -- -D warnings` 均为 `0 warnings`。
+  - **Desktop Tauri（`packages/desktop/src-tauri`）**：`110 passed, 0 failed, 4 ignored`；`cargo fmt --check` 与 `cargo clippy --all-targets -- -D warnings` 均为 `0 warnings`。
+  - **JS / TS / UI / i18n / CI**：`shared` & `client-ui` 构建（`2,365` 模块）、`pnpm typecheck`（`7/7`）、`pnpm i18n check`、`i18n`（`27/27`）、`shared`（`100/100`）、`client-ui`（`775/775`）、`desktop`+`cli`（`69/69`）、`scripts/ci`（`98/98`）、`cache-key.test.py`（`19/19`，`1 skipped`）、`@agent-wechat/agent-wechat`（`530 passed, 1 skipped`）、`pnpm interfaces --check`、`pnpm code-size`（`1,579` 文件）及 `pnpm lint` 全部通过。（`packages/desktop/test/wechat-key-capture.test.py` 保持未改动，依赖 macOS `libcommonCrypto.dylib`。）
+
 ### 2026-12-11 13:45 — 新增 GitHub Actions 全平台安装包自动化构建工作流（`alpha-installers.yml`）
 
 - **全平台桌面端自动打包（[alpha-installers.yml](.github/workflows/alpha-installers.yml)）**：
